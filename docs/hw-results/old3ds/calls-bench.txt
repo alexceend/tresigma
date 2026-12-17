@@ -1,0 +1,28 @@
+calib: 40M instr = 100255054 ticks (2.506 tick/instr)
+   =373.9 ms at 268.11MHz
+memcal: 1M cache-line misses = 15.113 tick/instr
+16>16k 16k c9 20ms: enc 20.68 dec 0.51 plc 0.59 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 105.9%%  actual 16.0 kbps  state enc 29244B dec 18344B  heap +47KB
+16>16k 24k c9 20ms: enc 22.54 dec 0.55 plc 0.63 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 115.4%%  actual 24.0 kbps  state enc 29244B dec 18344B  heap +46KB
+16>16k 24k c5 20ms: enc 12.29 dec 0.53 plc 0.61 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 64.1%%  actual 24.0 kbps  state enc 29244B dec 18344B  heap +47KB
+16>16k 24k c2 20ms: enc 10.46 dec 0.52 plc 0.60 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 54.9%%  actual 24.0 kbps  state enc 29244B dec 18344B  heap +47KB
+16>16k 16k c1 20ms: enc 5.05 dec 0.49 plc 0.57 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 27.7%%  actual 16.0 kbps  state enc 29244B dec 18344B  heap +47KB
+16>16k 16k c0 20ms: enc 5.06 dec 0.48 plc 0.57 S100H0C0
+   cpu%% (ideal 1 CPI) enc+dec = 27.7%%  actual 16.0 kbps  state enc 29244B dec 18344B  heap +47KB
+48>48k 32k c9 20ms: enc 15.42 dec 2.19 plc 2.21 S0H100C0
+   cpu%% (ideal 1 CPI) enc+dec = 88.1%%  actual 32.0 kbps  state enc 29244B dec 18344B  heap +47KB
+48>48k 32k c9 60ms: enc 45.13 dec 6.59 plc 6.63 S0H100C0
+   cpu%% (ideal 1 CPI) enc+dec = 86.2%%  actual 32.0 kbps  state enc 29244B dec 18344B  heap +47KB
+48>16k 32k c9 20ms: enc 15.41 dec 1.88 plc 1.90 S0H100C0
+   cpu%% (ideal 1 CPI) enc+dec = 86.5%%  actual 32.0 kbps  state enc 29244B dec 18344B  heap +47KB
+48>16k 32k c9 60ms: enc 45.13 dec 5.64 plc 5.68 S0H100C0
+   cpu%% (ideal 1 CPI) enc+dec = 84.6%%  actual 32.0 kbps  state enc 29244B dec 18344B  heap +46KB
+48>48k 24k c5 20ms: enc 10.44 dec 2.13 plc 2.16 S0H100C0
+   cpu%% (ideal 1 CPI) enc+dec = 62.8%%  actual 24.0 kbps  state enc 29244B dec 18344B  heap +46KB
+len60: gcm256 61us gcm128 54us cm+sha1 60us rc-cm+sha1 144us
+len240: gcm256 182us gcm128 160us cm+sha1 126us rc-cm+sha1 231us
+STUN: skipped (flag file)
