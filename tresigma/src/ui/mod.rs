@@ -169,7 +169,7 @@ impl<B: Backend> App<B> {
     fn draw_list(&self, top: &mut Canvas, bot: &mut Canvas) {
         top.clear(BG);
         top.fill(0, 0, 400, 22, PANEL);
-        top.text(8, 3, "tresigma", FG);
+        top.text(8, 3, "tresigma", ACC);
         let st = self.be.status();
         let w = Canvas::width(&st).min(250);
         top.text_fit(392 - w, 3, &st, 250, DIM);
@@ -184,7 +184,7 @@ impl<B: Backend> App<B> {
         }
         top.fill(0, 184, 400, 1, DIM);
         if let Some(t) = self.threads.get(self.sel) {
-            top.text(8, 188, &t.name, OKC);
+            top.text(8, 188, &t.name, ACC);
             for (i, l) in wrap(&t.last, 384).iter().take(2).enumerate() { top.text(8, 205 + i as i32 * LINE, l, FG); }
         }
 
@@ -193,7 +193,7 @@ impl<B: Backend> App<B> {
         for (k, t) in self.threads.iter().enumerate().skip(first).take(BOT_ROWS) {
             let y = (k - first) as i32 * LIST_ROW;
             let pressed = inr((0, y, 288, LIST_ROW), self.touch);
-            bot.rrect(2, y + 2, 284, LIST_ROW - 4, if pressed { SEL } else if k == self.sel { [0x26, 0x3a, 0x5e] } else { PANEL });
+            bot.rrect(2, y + 2, 284, LIST_ROW - 4, if pressed { SEL } else if k == self.sel { ROWSEL } else { PANEL });
             bot.text_fit(10, y + 6, &t.name, 200, FG);
             bot.text_fit(10, y + 24, &t.last, 230, DIM);
             bot.text(236, y + 6, &hhmm(t.ts), DIM);
@@ -220,8 +220,9 @@ impl<B: Backend> App<B> {
             let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw) + 16;
             let x = if m.from_me { 400 - 14 - w } else { 8 };
             top.rrect(x, y, w, h, if m.from_me { MINE } else { THEIRS });
-            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + i as i32 * LINE, l, FG); }
-            top.text(x + w - 8 - tw, y + h - 17, &hhmm(m.ts), [0xc4, 0xcc, 0xda]);
+            let tc = if m.from_me { ONMINE } else { FG };
+            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + i as i32 * LINE, l, tc); }
+            top.text(x + w - 8 - tw, y + h - 17, &hhmm(m.ts), if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
         }
         let tot = Self::total_h(c);
         if tot > 214 { // scrollbar
