@@ -22,6 +22,7 @@ pub mod prekeys;
 pub mod receive;
 pub mod send;
 pub mod store;
+pub mod wire;
 
 #[derive(Debug)]
 pub enum Error {
@@ -50,4 +51,9 @@ impl From<libsignal_protocol::SignalProtocolError> for Error {
     fn from(e: libsignal_protocol::SignalProtocolError) -> Self {
         Error::Protocol(e)
     }
+}
+
+/// Checked u32 -> DeviceId (a server-supplied id above 255 must be an error, not a silent wrap to another device).
+pub fn device_id(v: u32) -> Result<libsignal_protocol::DeviceId, String> {
+    u8::try_from(v).ok().and_then(|b| libsignal_protocol::DeviceId::new(b).ok()).ok_or_else(|| format!("invalid device id {v}"))
 }
