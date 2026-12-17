@@ -37,10 +37,8 @@ const R_DN: R4 = (288, 120, 32, 120);
 const R_DRAFT: R4 = (4, 6, 312, 66);
 const R_SEND: R4 = (4, 84, 152, 40);
 const R_WRITE: R4 = (164, 84, 152, 40);
-const R_SUP: R4 = (4, 134, 74, 40);
-const R_SDN: R4 = (82, 134, 74, 40);
-const R_ATT: R4 = (164, 134, 74, 40);
-const R_NXT: R4 = (242, 134, 74, 40);
+const R_ATT: R4 = (4, 134, 152, 40);
+const R_NXT: R4 = (164, 134, 152, 40);
 const R_BACK: R4 = (4, 190, 312, 40);
 const BUBBLE_W: i32 = 250;
 const TOAST_FRAMES: u32 = 360;
@@ -290,8 +288,6 @@ impl<B: Backend> App<B> {
                 if h.contains(KeyPad::DPAD_DOWN) { self.scroll_by(-8); }
                 if d.contains(KeyPad::L) { self.scroll_by(180); }
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
-                if inr(R_SUP, t) { self.scroll_by(8); }
-                if inr(R_SDN, t) { self.scroll_by(-8); }
                 if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
                 if d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t))) { self.typing = true; }
@@ -512,7 +508,7 @@ impl<B: Backend> App<B> {
         let ok = !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_SUP, "Subir", FG), (R_SDN, "Bajar", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG)] {
+        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG)] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }
