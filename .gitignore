@@ -1,0 +1,8 @@
+build/
+target/
+*.elf
+*.3dsx
+*.smdh
+*.lst
+vendor/
+phase0/wolfssl/

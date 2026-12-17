@@ -1,0 +1,11 @@
+[package]
+name = "sigtest"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+libsignal-protocol = { path = "/tmp/claude-1000/scratch/libsignal/rust/protocol" }
+rand = "0.9"
+futures-util = { version = "0.3", default-features = false }
+rand_core = "0.9"

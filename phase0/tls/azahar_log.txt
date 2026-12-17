@@ -1,0 +1,24 @@
+socInit: 0x00000000
+  [start] heap used=1041K linearFree=31193K
+CA parse: 0
+clock: Thu Dec 17 15:06:05 2026
+== storage.signal.org
+  DNS ok 74.125.71.121
+  TCP ok
+  TLS ok: TLSv1.2 TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256
+  cert verify flags=0x0 (OK, chain to Signal CA)
+  [after handshake] heap used=1083K linearFree=31193K
+  HTTP: HTTP/1.1 404 Not Found
+== cdn.signal.org
+  DNS ok 65.8.202.79
+  TCP ok
+  TLS ok: TLSv1.2 TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256
+  cert verify flags=0x0 (OK, chain to Signal CA)
+  [after handshake] heap used=1088K linearFree=31193K
+  HTTP: HTTP/1.1 403 Forbidden
+== chat.signal.org
+  DNS ok 76.223.92.165
+  TCP ok
+  HANDSHAKE FAIL -0x3C80 PK - Key algorithm is unsupported (only RSA and EC are supported)
+  [end] heap used=1047K linearFree=31193K
+DONE - press START
