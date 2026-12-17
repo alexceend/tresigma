@@ -84,7 +84,13 @@ mod simdemo {
                 2 if sf == 130 => { tap = Some((290, 219)); stage = 3; sf = 0; } // Enviar
                 3 if sf > 10 && app.be.status().starts_with("No enviado") => { log("send failed"); break; }
                 3 if app.be.messages(1).len() >= 3 && sf > 30 => { snap = Some("5_chat_sent_received"); stage = 4; sf = 0; }
-                4 if sf == 20 => { break; }
+                4 if sf == 5 => { app.be.sim_call(0); stage = 5; sf = 0; } // Bob rings: auto-declined
+                5 if app.toast.is_some() && app.be.messages(1).len() >= 4 && sf > 10 => { snap = Some("6_call_toast"); stage = 6; sf = 0; }
+                6 if sf == 5 => { app.be.sim_call(1); } // phone syncs a missed call
+                6 if app.be.messages(1).len() >= 5 && app.toast.is_none() && sf > 20 => { snap = Some("7_call_history"); stage = 7; sf = 0; }
+                7 if sf == 5 => { tap = Some((160, 210)); } // Atras
+                7 if sf == 25 => { snap = Some("8_list_call"); stage = 8; sf = 0; }
+                8 if sf == 20 => { break; }
                 _ => {}
             }
             if let Some(t) = tap { touch = t; hold = 3; inp.tdown = true; }

@@ -175,8 +175,13 @@ pub struct RealBackend {
     own: String,
     pending: Vec<(String, String, u64)>,
     err: Option<String>,
+    toasts: Vec<String>,
     last_ts: u64,
     status: String,
+}
+
+fn short_name(own: &str, aci: &str) -> String {
+    if aci == own { "Notas (yo)".into() } else { aci.chars().take(8).collect() } // shortcut: no contact sync, so the short ACI is the name
 }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
@@ -216,7 +221,7 @@ impl RealBackend {
             Some(Err(_)) => (Phase::Dead("account.json ilegible (no se toca)".into()), String::new()),
             Some(Ok(a)) => { let own = a.aci.clone(); match open_engine(dir, a) { Ok(e) => (Phase::Run(Box::new(e)), own), Err(e) => (Phase::Dead(e), own) } }
         };
-        let be = RealBackend { dir, phase, db, ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own, pending: vec![], err: None, last_ts: 0, status: String::new() };
+        let be = RealBackend { dir, phase, db, ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own, pending: vec![], err: None, toasts: vec![], last_ts: 0, status: String::new() };
         for (aci, last) in be.db.threads().unwrap_or_default() { be.read.borrow_mut().insert(aci, last.ts); }
         be
     }
@@ -226,9 +231,7 @@ impl RealBackend {
         (v.iter().position(|x| x == aci).unwrap_or_else(|| { v.push(aci.into()); v.len() - 1 }) + 1) as u32
     }
     fn aci(&self, id: u32) -> Option<String> { self.ids.borrow().get((id as usize).wrapping_sub(1)).cloned() }
-    fn name(&self, aci: &str) -> String {
-        if aci == self.own { "Notas (yo)".into() } else { aci.chars().take(8).collect() } // shortcut: no contact sync, so the short ACI is the name
-    }
+    fn name(&self, aci: &str) -> String { short_name(&self.own, aci) }
     fn unread(&self, aci: &str, last_ts: u64) -> u32 {
         let r = self.read.borrow().get(aci).copied().unwrap_or(0);
         if last_ts <= r { return 0; }
@@ -246,19 +249,29 @@ impl RealBackend {
     }
 }
 
+#[cfg(feature = "sim-primary")]
+impl RealBackend {
+    /// Scripted peers for the simulated session: 0 = Bob rings us, 1 = our phone syncs a missed call with Bob.
+    pub fn sim_call(&mut self, what: u8) {
+        let Phase::Run(e) = &mut self.phase else { return };
+        let ts = now_ms();
+        match what { 0 => e.net.push_peer_call_offer(777, ts, Duration::ZERO), _ => e.net.push_phone_call_event(778, ts + 1, true, false, Duration::ZERO) }
+    }
+}
+
 impl Backend for RealBackend {
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), last: last.body.replace('\n', " "), ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+            id: self.id(&aci), name: self.name(&aci), last: last.call.map_or(last.body.as_str(), |c| c.label()).replace('\n', " "), ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
         }).collect()
     }
     fn messages(&self, id: u32) -> Vec<Msg> {
         let Some(aci) = self.aci(id) else { return vec![] };
         let all = self.db.load(&aci).unwrap_or_default();
         if let Some(t) = all.iter().filter(|m| !m.outgoing).map(|m| m.ts).max() { self.read.borrow_mut().insert(aci.clone(), t); }
-        all.into_iter().map(|m| (m.outgoing, m.body, m.ts))
-            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| (true, p.1.clone(), p.2)))
-            .map(|(from_me, text, ts)| Msg { from_me, text, ts: ts / 1000 }).collect()
+        all.into_iter().map(|m| (m.outgoing, m.call.map_or(m.body, |c| c.label().into()), m.ts, m.call.is_some()))
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| (true, p.1.clone(), p.2, false)))
+            .map(|(from_me, text, ts, call)| Msg { from_me, text, ts: ts / 1000, call }).collect()
     }
     fn send_text(&mut self, id: u32, text: &str) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
@@ -267,6 +280,7 @@ impl Backend for RealBackend {
         e.enqueue(&aci, text, self.last_ts);
     }
     fn status(&self) -> String { self.status.clone() }
+    fn take_toast(&mut self) -> Option<String> { if self.toasts.is_empty() { None } else { Some(self.toasts.remove(0)) } }
     fn link_url(&self) -> Option<String> { if let Phase::Link(l) = &self.phase { l.url.clone() } else { None } }
     fn linked(&self) -> bool { !matches!(self.phase, Phase::Link(_)) }
     fn tick(&mut self) -> bool {
@@ -289,6 +303,11 @@ impl Backend for RealBackend {
                     match n {
                         Notice::Changed => changed = true,
                         Notice::Sent(ts) => { self.pending.retain(|p| p.2 != ts); self.err = None; }
+                        Notice::IncomingCall { from, video, declined, .. } => {
+                            let who = short_name(&self.own, &from);
+                            self.toasts.push(format!("{} de {who}{}", if video { "Videollamada entrante" } else { "Llamada entrante" }, if declined { " - rechazada automaticamente" } else { " - suena en tu movil" }));
+                            changed = true;
+                        }
                         Notice::Failed(ts, why) => { self.pending.retain(|p| p.2 != ts); self.err = Some(format!("No enviado: {why}")); changed = true; }
                     }
                 }

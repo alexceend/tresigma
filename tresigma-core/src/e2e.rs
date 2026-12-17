@@ -100,7 +100,7 @@ pub fn deliver(from: &Acct, to: &Acct, dest_aci: &str, body: &send::OutgoingBody
 }
 
 pub fn recv(to: &mut Acct, roots: &[PublicKey], f: &[u8]) -> (Event, Option<Vec<u8>>) {
-    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: roots, now: SystemTime::now() };
+    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: roots, now: SystemTime::now(), auto_decline: true };
     let h = receive::handle_frame(&mut to.store, &mut to.db, &ctx, &mut rand::rng(), f).unwrap();
     (h.event, h.response)
 }
@@ -274,7 +274,7 @@ fn envelope_edge_cases() {
     let f = frame(&Envelope { r#type: Some(1), source_service_id: Some(BOB.into()), source_device_id: Some(1), content: Some(vec![1, 2, 3]), ..Default::default() }, 7);
     assert!(matches!(recv(&mut alice, &[], &f), (Event::Undecryptable(_), Some(_))));
     // garbage frame: error, no ack
-    let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &[], now: SystemTime::now() };
+    let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: true };
     assert!(receive::handle_frame(&mut alice.store, &mut alice.db, &ctx, &mut rng, &[0xff, 0xff]).is_err());
     // a response frame (keepalive reply) is surfaced and not answered
     let r = WebSocketMessage { r#type: Some(2), response: Some(WebSocketResponseMessage { id: Some(101), status: Some(200), ..Default::default() }), ..Default::default() }.encode_to_vec();
@@ -308,11 +308,11 @@ fn message_db_bounds_and_dedupe() {
     let t = Tmp::new("db");
     let store = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
     let mut db = MessageDb::new(store.shared());
-    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}") }).unwrap()); }
-    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into() }).unwrap());
+    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}"), call: None }).unwrap()); }
+    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into(), call: None }).unwrap());
     let all = db.load(BOB).unwrap();
     assert_eq!((all.len(), all[0].body.as_str(), all[199].body.as_str()), (200, "m50", "m249"));
-    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into() }).is_err());
+    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into(), call: None }).is_err());
 }
 
 #[test]
@@ -369,4 +369,146 @@ fn peak_heap_estimates() {
     let (_, enc) = heap::peak(|| send_text(&mut bob, &alice, None, "again", 3));
     let (_, up) = heap::peak(|| prekeys::build_upload(&mut alice.store, &mut rng, 100, 100).unwrap());
     println!("PEAK open_store={open} receive_prekey_msg={first} receive_ratchet_msg={reply} encrypt={enc} upload_100ec_100kyber={up}");
+}
+
+// ---- call fallback -------------------------------------------------------------------------------
+
+use crate::{call::{self, CallState}, proto::{call_message as cmsg, sync_message::call_event as ce}};
+
+fn call_frame(from: &mut Acct, to: &Acct, ts: u64, cm: Option<CallMessage>, sync: Option<sync_message::CallEvent>, id: u64) -> Vec<u8> {
+    let c = Content { call_message: cm, sync_message: sync.map(|e| SyncMessage { call_event: Some(e), ..Default::default() }), ..Default::default() };
+    let mut rng = rand::rng();
+    let local = from.local();
+    let devs = vec![DeviceId::new(to.dev as u8).unwrap()];
+    if !send::missing_sessions(&from.store, to.aci, &devs).unwrap().is_empty() {
+        let b = send::parse_bundles(&bundle_json(to, None)).unwrap();
+        send::process_bundles(&mut from.store, &mut rng, &local, to.aci, &b, SystemTime::now()).unwrap();
+    }
+    let body = send::encrypt(&mut from.store, &mut rng, &local, to.aci, &devs, &c.encode_to_vec(), ts, SystemTime::now()).unwrap();
+    deliver(from, to, to.aci, &body, id).unwrap()
+}
+fn offer(call_id: u64, video: bool, dest_dev: Option<u32>) -> CallMessage {
+    CallMessage {
+        offer: Some(cmsg::Offer { id: Some(call_id), r#type: Some(if video { cmsg::offer::Type::OfferVideoCall } else { cmsg::offer::Type::OfferAudioCall } as i32), opaque: Some(vec![9; 40]) }),
+        destination_device_id: dest_dev, ..Default::default()
+    }
+}
+fn hangup(call_id: u64, ty: cmsg::hangup::Type) -> CallMessage { CallMessage { hangup: Some(cmsg::Hangup { id: Some(call_id), r#type: Some(ty as i32), device_id: Some(1) }), ..Default::default() } }
+fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 }
+fn recv_with(to: &mut Acct, auto: bool, f: &[u8]) -> Event {
+    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: auto };
+    receive::handle_frame(&mut to.store, &mut to.db, &ctx, &mut rand::rng(), f).unwrap().event
+}
+fn last_call(a: &Acct, t: &str) -> (Option<CallState>, String) { let m = a.db.load(t).unwrap().pop().unwrap(); (m.call, m.body) }
+
+#[test]
+fn offer_is_declined_with_normal_hangup_and_recorded() {
+    let mut rng = rand::rng();
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let t = now_ms();
+    let f = call_frame(&mut bob, &alice, t, Some(offer(42, false, Some(2))), None, 1);
+    let Event::IncomingCall { from, call_id, ts, video, declined, reply } = recv_with(&mut alice, true, &f) else { panic!("not an incoming call") };
+    assert_eq!((from.as_str(), call_id, ts, video, declined), (BOB, 42, t, false, true));
+    // the reply is what a RingRTC callee sends: CallMessage.hangup{id, type NORMAL, no device id}
+    let c = Content::decode(&*reply.unwrap()).unwrap().call_message.unwrap().hangup.unwrap();
+    assert_eq!((c.id, c.r#type, c.device_id), (Some(42), Some(cmsg::hangup::Type::HangupNormal as i32), None));
+    assert_eq!(last_call(&alice, BOB), (Some(CallState::Declined), "42".into()));
+    // server redelivers the same offer: silent, not a second line
+    let f2 = call_frame(&mut bob, &alice, t, Some(offer(42, false, None)), None, 2);
+    assert!(matches!(recv_with(&mut alice, true, &f2), Event::Ignored(_)));
+    assert_eq!(alice.db.load(BOB).unwrap().len(), 1);
+    // the caller's own hangup afterwards does not turn "rechazada" into "perdida"
+    let f3 = call_frame(&mut bob, &alice, t + 1, Some(hangup(42, cmsg::hangup::Type::HangupNormal)), None, 3);
+    assert!(matches!(recv_with(&mut alice, true, &f3), Event::Ignored(_)));
+    assert_eq!(last_call(&alice, BOB).0, Some(CallState::Declined));
+    // survives a restart
+    alice.reload();
+    assert_eq!(last_call(&alice, BOB).0, Some(CallState::Declined));
+}
+
+#[test]
+fn ringing_then_caller_hangs_up_is_missed_and_video_is_flagged() {
+    let mut rng = rand::rng();
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let t = now_ms();
+    let f = call_frame(&mut bob, &alice, t, Some(offer(7, true, None)), None, 1);
+    // auto-decline off: recorded as ringing, no reply to send
+    assert!(matches!(recv_with(&mut alice, false, &f), Event::IncomingCall { video: true, declined: false, reply: None, .. }));
+    assert_eq!(last_call(&alice, BOB).0, Some(CallState::Ringing));
+    let f = call_frame(&mut bob, &alice, t + 9_000, Some(hangup(7, cmsg::hangup::Type::HangupNormal)), None, 2);
+    assert_eq!(recv_with(&mut alice, false, &f), Event::CallLog { thread: BOB.into(), call_id: 7, state: CallState::Missed });
+    assert_eq!(last_call(&alice, BOB).0, Some(CallState::Missed));
+    // a hangup for a call we never saw is dropped, no phantom line
+    let f = call_frame(&mut bob, &alice, t + 10_000, Some(hangup(8, cmsg::hangup::Type::HangupNormal)), None, 3);
+    assert!(matches!(recv_with(&mut alice, false, &f), Event::Ignored(_)));
+    assert_eq!(alice.db.load(BOB).unwrap().len(), 1);
+}
+
+#[test]
+fn stale_offer_and_offers_for_other_devices_and_non_offers() {
+    let mut rng = rand::rng();
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let f = call_frame(&mut bob, &alice, now_ms() - call::OFFER_TTL_MS - 5_000, Some(offer(1, false, None)), None, 1);
+    assert_eq!(recv_with(&mut alice, true, &f), Event::CallLog { thread: BOB.into(), call_id: 1, state: CallState::Missed });
+    // addressed to device 5, we are device 2
+    let f = call_frame(&mut bob, &alice, now_ms(), Some(offer(2, false, Some(5))), None, 2);
+    assert!(matches!(recv_with(&mut alice, true, &f), Event::Ignored("call message for another device")));
+    // answer / ice / busy are not ours to interpret
+    let ice = CallMessage { ice_update: vec![cmsg::IceUpdate { id: Some(3), opaque: Some(vec![1]) }], ..Default::default() };
+    let f = call_frame(&mut bob, &alice, now_ms(), Some(ice), None, 3);
+    assert!(matches!(recv_with(&mut alice, true, &f), Event::Ignored("call ice update")));
+    assert_eq!(alice.db.load(BOB).unwrap().len(), 1);
+}
+
+#[test]
+fn sync_call_events_from_the_phone() {
+    let mut rng = rand::rng();
+    let id = IdentityKeyPair::generate(&mut rng);
+    let mut phone = new_acct(ALICE, 1, id);
+    let mut alice = new_acct(ALICE, 2, id);
+    let t = now_ms();
+    let ev = |call_id, dir: ce::Direction, e: ce::Event, ty: ce::Type, conv: Vec<u8>| sync_message::CallEvent {
+        conversation_id: Some(conv), call_id: Some(call_id), timestamp: Some(t), r#type: Some(ty as i32), direction: Some(dir as i32), event: Some(e as i32) };
+    let bob_bin = crate::sim_net::uuid_bytes(BOB);
+    for (n, (dir, e, want)) in [(ce::Direction::Incoming, ce::Event::NotAccepted, CallState::Missed), (ce::Direction::Incoming, ce::Event::Accepted, CallState::Answered),
+        (ce::Direction::Outgoing, ce::Event::Accepted, CallState::Outgoing), (ce::Direction::Outgoing, ce::Event::NotAccepted, CallState::OutgoingMissed)].into_iter().enumerate() {
+        let f = call_frame(&mut phone, &alice, t, None, Some(ev(100 + n as u64, dir, e, ce::Type::AudioCall, bob_bin.clone())), n as u64);
+        assert_eq!(recv_with(&mut alice, true, &f), Event::CallLog { thread: BOB.into(), call_id: 100 + n as u64, state: want });
+        assert_eq!(last_call(&alice, BOB), (Some(want), (100 + n).to_string()));
+    }
+    assert!(alice.db.load(BOB).unwrap().last().unwrap().outgoing, "outgoing events are on our side of the thread");
+    // the same event again, group calls, DELETE and unknown conversations leave history alone
+    let before = alice.db.load(BOB).unwrap().len();
+    for e in [ev(103, ce::Direction::Outgoing, ce::Event::NotAccepted, ce::Type::AudioCall, bob_bin.clone()), ev(200, ce::Direction::Incoming, ce::Event::NotAccepted, ce::Type::GroupCall, bob_bin.clone()),
+              ev(201, ce::Direction::Incoming, ce::Event::Delete, ce::Type::AudioCall, bob_bin.clone()), ev(202, ce::Direction::Incoming, ce::Event::NotAccepted, ce::Type::AudioCall, vec![1, 2, 3])] {
+        let f = call_frame(&mut phone, &alice, t, None, Some(e), 9);
+        assert!(matches!(recv_with(&mut alice, true, &f), Event::Ignored(_)));
+    }
+    assert_eq!(alice.db.load(BOB).unwrap().len(), before);
+    // our own offer-time line is upgraded by the phone's word: declined here, then the phone logs it as missed -> stays declined; answered -> answered
+    let f = call_frame(&mut phone, &alice, t, None, Some(ev(300, ce::Direction::Incoming, ce::Event::Accepted, ce::Type::VideoCall, bob_bin.clone())), 10);
+    assert!(matches!(recv_with(&mut alice, true, &f), Event::CallLog { state: CallState::Answered, .. }));
+    // a peer cannot forge sync: same message from Bob is rejected
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let f = call_frame(&mut bob, &alice, t, None, Some(ev(400, ce::Direction::Incoming, ce::Event::NotAccepted, ce::Type::AudioCall, bob_bin)), 11);
+    assert!(matches!(recv_with(&mut alice, true, &f), Event::Ignored("sync message from a non-own device")));
+}
+
+#[test]
+fn settings_file_and_call_state_roundtrip() {
+    let t = Tmp::new("set");
+    let store = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
+    assert!(store.setting_bool("calls.auto_decline", true));
+    store.shared().borrow_mut().write("settings", b"x=1\ncalls.auto_decline = false\n").unwrap();
+    assert!(!store.setting_bool("calls.auto_decline", true));
+    assert!(store.setting_bool("other", true));
+    let mut db = MessageDb::new(store.shared());
+    db.upsert_call(BOB, 1, 5, CallState::Declined, Upsert::Offer).unwrap();
+    // phone says missed, but we did decline it: stays declined
+    assert!(!db.upsert_call(BOB, 1, 5, CallState::Missed, Upsert::Sync).unwrap());
+    assert!(db.upsert_call(BOB, 1, 5, CallState::Answered, Upsert::Sync).unwrap());
+    assert_eq!(db.load(BOB).unwrap()[0].call, Some(CallState::Answered));
 }
