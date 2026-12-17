@@ -1,0 +1,29 @@
+[package]
+name = "tresigma-media"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aes = "0.9"
+cbc = "0.2"
+hmac = "0.13"
+sha2 = "0.11"
+jpeg-decoder = { path = "third_party/jpeg-decoder", default-features = false }
+png = "0.18"
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs", optional = true }
+
+[features]
+demo = ["dep:ctru-rs"]
+
+[[bin]]
+name = "media-demo"
+path = "src/demo.rs"
+required-features = ["demo"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+[dev-dependencies]
+jpeg-encoder = "0.6"
+hex = "0.4"
