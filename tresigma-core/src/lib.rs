@@ -6,6 +6,7 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 pub mod attach;
+pub mod call;
 pub mod device_name;
 pub mod engine;
 #[cfg(test)]

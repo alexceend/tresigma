@@ -2,7 +2,8 @@
 //! Wire formats: docs/linking-protocol.md section 2 (LSR messagepipe.rs / cipher.rs). Unverified against the live server.
 use crate::{
     proto::{envelope, web_socket_message, Content, Envelope, SyncMessage, WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage},
-    store::{block_on, is_storage_error, unpad, Message, MessageDb, Storage, Store},
+    call::{self, CallState},
+    store::{block_on, is_storage_error, unpad, Message, MessageDb, Storage, Store, Upsert},
     Error,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -26,6 +27,8 @@ pub struct Ctx<'a> {
     pub device_id: u32,
     pub trust_roots: &'a [PublicKey],
     pub now: SystemTime,
+    /// `calls.auto_decline`: hang up on incoming offers (a RingRTC callee's `Hangup::Normal`) instead of leaving them ringing on the phone.
+    pub auto_decline: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -34,6 +37,10 @@ pub enum Event {
     QueueEmpty,
     /// A text message was stored in `thread` (the peer's ACI). `sender` is who sent it (== our ACI for sync transcripts).
     Text { thread: String, sender: String, sender_device: u32, message: Message, new: bool },
+    /// A fresh 1:1 call offer was recorded in `from`'s thread. `reply` (if `declined`) is the unpadded Hangup `Content` to send back.
+    IncomingCall { from: String, call_id: u64, ts: u64, video: bool, declined: bool, reply: Option<Vec<u8>> },
+    /// A call history line in `thread` changed (missed, answered elsewhere, outgoing, stale offer).
+    CallLog { thread: String, call_id: u64, state: CallState },
     /// Something we deliberately do not handle (receipts, typing, groups, ...), with the reason.
     Ignored(&'static str),
     /// Acked but not decryptable (duplicate, no session, bad MAC...). The app may send a retry request later.
@@ -135,13 +142,36 @@ fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>
     (!body.is_empty() || att.is_some()).then_some((body, att))
 }
 
-/// Parsed `Content`: (thread, outgoing, body, timestamp), or why it is ignored.
-fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<(String, bool, String, u64, Option<Vec<u8>>), &'static str> {
+enum Parsed {
+    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>> },
+    Offer { thread: String, id: u64, video: bool, ts: u64 },
+    Hangup { thread: String, id: u64, ts: u64, ty: call::hangup::Type },
+    CallSync { thread: String, id: u64, ts: u64, state: CallState },
+}
+
+/// Parsed `Content`, or why it is ignored.
+fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<Parsed, &'static str> {
     let c = Content::decode(&*unpad(plain).map_err(|_| "bad padding")?).map_err(|_| "bad Content protobuf")?;
     if let Some(d) = c.data_message {
         if d.group_v2.is_some() { return Err("group message"); }
         let (body, att) = text_and_att(&d).ok_or("data message without text")?;
-        return Ok((sender.to_string(), false, body, d.timestamp.unwrap_or(env_ts), att));
+        return Ok(Parsed::Text { thread: sender.to_string(), outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att });
+    }
+    if let Some(cm) = c.call_message {
+        // our own account's call messages (accepted/declined elsewhere) are covered by the phone's sync CallEvent
+        if sender == ctx.aci { return Err("call message from our own account"); }
+        // offers are sent per device; one for another of our devices is not ours to answer
+        if cm.destination_device_id.is_some_and(|d| d != 0 && d != ctx.device_id) { return Err("call message for another device"); }
+        let thread = sender.to_string();
+        if let Some(o) = cm.offer {
+            let video = o.r#type == Some(call::offer::Type::OfferVideoCall as i32);
+            return Ok(Parsed::Offer { thread, id: o.id.ok_or("offer without call id")?, video, ts: env_ts });
+        }
+        if let Some(h) = cm.hangup {
+            let ty = call::hangup::Type::try_from(h.r#type.unwrap_or(0)).map_err(|_| "hangup with unknown type")?;
+            return Ok(Parsed::Hangup { thread, id: h.id.ok_or("hangup without call id")?, ts: env_ts, ty });
+        }
+        return Err(if cm.busy.is_some() { "call busy" } else if cm.answer.is_some() { "call answer" } else if !cm.ice_update.is_empty() { "call ice update" } else { "unsupported call message" });
     }
     if let Some(SyncMessage { sent: Some(sent), .. }) = c.sync_message {
         // only our own account may speak sync, and never our own device
@@ -150,7 +180,15 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         if m.group_v2.is_some() { return Err("group sync transcript"); }
         let (body, att) = text_and_att(&m).ok_or("sync transcript without text")?;
         let dest = svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?;
-        return Ok((dest, true, body, sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att));
+        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts: sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att });
+    }
+    if let Some(SyncMessage { call_event: Some(e), .. }) = &c.sync_message {
+        if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
+        let state = call::from_sync(e).ok_or("call event that is not a 1:1 call outcome")?;
+        // conversationId: service id binary (16-byte ACI, or prefixed) per the proto comment; a string is tolerated
+        let id = e.conversation_id.as_deref().ok_or("call event without conversation")?;
+        let thread = svc(&std::str::from_utf8(id).ok().map(String::from), &Some(id.to_vec())).and_then(|s| aci_str(&s)).ok_or("call event for a non-ACI conversation")?;
+        return Ok(Parsed::CallSync { thread, id: e.call_id.ok_or("call event without call id")?, ts: e.timestamp.unwrap_or(env_ts), state });
     }
     Err(if c.sync_message.is_some() { "other sync message" } else if c.receipt_message.is_some() { "receipt" } else if c.typing_message.is_some() { "typing" } else { "unsupported content" })
 }
@@ -183,10 +221,28 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain))) => match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
             Err(why) => done(Event::Ignored(why)),
-            Ok((thread, outgoing, body, ts, att)) => {
-                let message = Message { ts, outgoing, body, att };
+            Ok(Parsed::Text { thread, outgoing, body, ts, att }) => {
+                let message = Message { ts, outgoing, body, att, call: None };
                 let new = db.append(&thread, &message)?;
                 done(Event::Text { thread, sender, sender_device: dev, message, new })
+            }
+            Ok(Parsed::Offer { thread, id, video, ts }) => {
+                let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                if now.saturating_sub(ts) > call::OFFER_TTL_MS {
+                    let new = db.upsert_call(&thread, id, ts, CallState::Missed, Upsert::Offer)?;
+                    return done(if new { Event::CallLog { thread, call_id: id, state: CallState::Missed } } else { Event::Ignored("stale call offer (duplicate)") });
+                }
+                let state = if ctx.auto_decline { CallState::Declined } else { CallState::Ringing };
+                if !db.upsert_call(&thread, id, ts, state, Upsert::Offer)? { return done(Event::Ignored("duplicate call offer")); }
+                let reply = ctx.auto_decline.then(|| call::hangup_content(id, call::hangup::Type::HangupNormal, ctx.device_id));
+                done(Event::IncomingCall { from: thread, call_id: id, ts, video, declined: ctx.auto_decline, reply })
+            }
+            Ok(Parsed::Hangup { thread, id, ts, ty }) => {
+                let state = call::after_hangup(ty);
+                if db.upsert_call(&thread, id, ts, state, Upsert::Hangup)? { done(Event::CallLog { thread, call_id: id, state }) } else { done(Event::Ignored("hangup without a ringing call")) }
+            }
+            Ok(Parsed::CallSync { thread, id, ts, state }) => {
+                if db.upsert_call(&thread, id, ts, state, Upsert::Sync)? { done(Event::CallLog { thread, call_id: id, state }) } else { done(Event::Ignored("call event already recorded")) }
             }
         },
     }
@@ -196,7 +252,7 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
 mod tests {
     use super::*;
     use crate::proto::{attachment_pointer::AttachmentIdentifier, AttachmentPointer, DataMessage};
-    fn ctx() -> Ctx<'static> { Ctx { aci: "me", device_id: 2, trust_roots: &[], now: SystemTime::now() } }
+    fn ctx() -> Ctx<'static> { Ctx { aci: "me", device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: false } }
     fn att_content(body: Option<&str>) -> Vec<u8> {
         let a = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), flags: Some(1), ..Default::default() };
         let d = DataMessage { body: body.map(Into::into), timestamp: Some(5), attachments: vec![a.clone(), a], ..Default::default() };
@@ -204,18 +260,41 @@ mod tests {
     }
     #[test]
     fn attachment_only_message_is_kept_with_first_pointer() {
-        let (thread, out, body, ts, att) = interpret(&ctx(), "bob", 1, 9, att_content(None)).unwrap();
+        let Parsed::Text { thread, outgoing: out, body, ts, att } = interpret(&ctx(), "bob", 1, 9, att_content(None)).unwrap() else { panic!() };
         assert_eq!((thread.as_str(), out, body.as_str(), ts), ("bob", false, "", 5));
         let p = crate::attach::parse(&att.unwrap()).unwrap();
         assert_eq!((p.flags, p.attachment_identifier), (Some(1), Some(AttachmentIdentifier::CdnKey("k".into()))));
         assert!(interpret(&ctx(), "bob", 1, 9, crate::store::pad(Content { data_message: Some(DataMessage::default()), ..Default::default() }.encode_to_vec())).is_err());
     }
     #[test]
+    fn call_state_and_attachment_bits_are_independent() {
+        use crate::call::CallState;
+        let t = crate::e2e::Tmp::new("bits");
+        let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
+        let all = [CallState::Ringing, CallState::Missed, CallState::Declined, CallState::Answered, CallState::Outgoing, CallState::OutgoingMissed];
+        let mut ts = 0;
+        for (n, c) in std::iter::once(None).chain(all.iter().map(|c| Some(*c))).enumerate() {
+            for att in [None, Some(vec![9u8; 5])] {
+                for out in [false, true] {
+                    ts += 1;
+                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c }).unwrap());
+                }
+            }
+        }
+        let v = db.load("t").unwrap();
+        assert_eq!(v.len(), 28);
+        let mut i = 0;
+        for c in std::iter::once(None).chain(all.iter().map(|c| Some(*c))) { for att in [None, Some(vec![9u8; 5])] { for out in [false, true] {
+            assert_eq!((v[i].call, &v[i].att, v[i].outgoing), (c, &att, out), "record {i}");
+            i += 1;
+        } } }
+    }
+    #[test]
     fn message_db_keeps_pointer() {
         let t = crate::e2e::Tmp::new("attdb");
         let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
-        assert!(db.append("t", &Message { ts: 1, outgoing: false, body: "".into(), att: Some(vec![1, 2, 3]) }).unwrap());
-        db.append("t", &Message { ts: 2, outgoing: true, body: "x".into(), att: None }).unwrap();
+        assert!(db.append("t", &Message { ts: 1, outgoing: false, body: "".into(), att: Some(vec![1, 2, 3]), call: None }).unwrap());
+        db.append("t", &Message { ts: 2, outgoing: true, body: "x".into(), att: None, call: None }).unwrap();
         let v = db.load("t").unwrap();
         assert_eq!((v[0].att.clone(), v[1].att.clone(), v[1].body.as_str()), (Some(vec![1, 2, 3]), None, "x"));
     }

@@ -85,12 +85,50 @@ message SyncMessage {
   }
   optional Sent sent = 1;
   optional bytes padding = 8;
+  optional CallEvent callEvent = 19;
+
+  message CallEvent {
+    enum Type { UNKNOWN_TYPE = 0; AUDIO_CALL = 1; VIDEO_CALL = 2; GROUP_CALL = 3; AD_HOC_CALL = 4; }
+    enum Direction { UNKNOWN_DIRECTION = 0; INCOMING = 1; OUTGOING = 2; }
+    enum Event { UNKNOWN_EVENT = 0; ACCEPTED = 1; NOT_ACCEPTED = 2; DELETE = 3; OBSERVED = 4; }
+    optional bytes conversationId = 1;
+    optional uint64 callId = 2;
+    optional uint64 timestamp = 3;
+    optional Type type = 4;
+    optional Direction direction = 5;
+    optional Event event = 6;
+  }
+}
+
+// Field numbers: libsignal-service-rs e4b545d protobuf/SignalService.proto:123-186. `opaque` blobs are RingRTC's, never parsed here.
+message CallMessage {
+  message Offer {
+    enum Type { OFFER_AUDIO_CALL = 0; OFFER_VIDEO_CALL = 1; }
+    optional uint64 id = 1;
+    optional Type type = 3;
+    optional bytes opaque = 4;
+  }
+  message Answer { optional uint64 id = 1; optional bytes opaque = 3; }
+  message IceUpdate { optional uint64 id = 1; optional bytes opaque = 5; }
+  message Busy { optional uint64 id = 1; }
+  message Hangup {
+    enum Type { HANGUP_NORMAL = 0; HANGUP_ACCEPTED = 1; HANGUP_DECLINED = 2; HANGUP_BUSY = 3; HANGUP_NEED_PERMISSION = 4; }
+    optional uint64 id = 1;
+    optional Type type = 2;
+    optional uint32 deviceId = 3;
+  }
+  optional Offer offer = 1;
+  optional Answer answer = 2;
+  repeated IceUpdate iceUpdate = 3;
+  optional Busy busy = 5;
+  optional Hangup hangup = 7;
+  optional uint32 destinationDeviceId = 9;
 }
 
 message Content {
   optional DataMessage dataMessage = 1;
   optional SyncMessage syncMessage = 2;
-  optional bytes callMessage = 3;
+  optional CallMessage callMessage = 3;
   optional bytes nullMessage = 4;
   optional bytes receiptMessage = 5;
   optional bytes typingMessage = 6;

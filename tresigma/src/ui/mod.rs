@@ -39,6 +39,7 @@ const R_ATT: R4 = (164, 134, 74, 40);
 const R_NXT: R4 = (242, 134, 74, 40);
 const R_BACK: R4 = (4, 190, 312, 40);
 const BUBBLE_W: i32 = 250;
+const TOAST_FRAMES: u32 = 360; // ~6 s at 60 fps
 
 struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
@@ -62,13 +63,15 @@ pub struct App<B: Backend> {
     touch: Option<(i32, i32)>,
     qr: Option<(Vec<Color>, usize)>,
     qr_url: Option<String>,
+    /// Top-screen toast (incoming call) and its remaining frames.
+    pub toast: Option<(String, u32)>,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None };
         a.refresh_qr();
         a
     }
@@ -138,6 +141,8 @@ impl<B: Backend> App<B> {
         if inp.down.contains(KeyPad::START) { return false; }
         if inp.any() { self.dirty = 2; }
         self.touch = inp.touch;
+        if let Some(t) = self.be.take_toast() { self.toast = Some((t, TOAST_FRAMES)); self.dirty = 2; }
+        if let Some((_, n)) = &mut self.toast { *n -= 1; if *n == 0 { self.toast = None; self.dirty = 2; } }
         if self.be.tick() {
             self.dirty = 2;
             self.threads = self.be.list_threads();
@@ -199,6 +204,19 @@ impl<B: Backend> App<B> {
             Scr::Viewer => self.draw_viewer(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
+        if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }
+    }
+
+    /// Modal banner over the top screen: phone glyph-less, accent bar on the left, wrapped text.
+    fn draw_toast(top: &mut Canvas, text: &str) {
+        let lines = wrap(text, 330);
+        let h = lines.len() as i32 * LINE + 16;
+        let y = 70;
+        top.set_clip(0, 240);
+        top.rrect(20, y - 3, 360, h + 6, ACC);
+        top.rrect(22, y - 1, 356, h + 2, PANEL);
+        top.fill(26, y + 3, 4, h - 6, ACC);
+        for (i, l) in lines.iter().enumerate() { top.text(40, y + 8 + i as i32 * LINE, l, FG); }
     }
 
     fn draw_link(&self, top: &mut Canvas, bot: &mut Canvas) {
@@ -270,6 +288,14 @@ impl<B: Backend> App<B> {
             bottom = y - 6;
             if y + h < 22 { break; }
             if y >= 240 { continue; }
+            if m.call {
+                let t = format!("{} {}", m.text, hhmm(m.ts));
+                let w = Canvas::width(&t) + 20;
+                let x = (400 - w) / 2;
+                top.rrect(x, y + 2, w, h - 4, PANEL);
+                top.text(x + 10, y + (h - LINE) / 2, &t, if m.text.contains("perdida") || m.text.contains("rechazada") { WARN } else { DIM });
+                continue;
+            }
             let tw = Canvas::width(&hhmm(m.ts));
             let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
             let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw) + 16;

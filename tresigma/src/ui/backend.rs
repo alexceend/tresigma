@@ -6,7 +6,8 @@ use tresigma_media::Rgb;
 #[derive(Clone)]
 pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32 }
 #[derive(Clone)]
-pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64 }
+/// `call`: a call-history line ("Llamada perdida"), drawn as a centred system line instead of a bubble.
+pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64, pub call: bool, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64 }
 /// Attachment metadata for a bubble (no blob). `thumb` is filled once the user has opened it in this session.
 #[derive(Clone)]
 pub struct AttInfo { pub kind: Kind, pub dur_ms: u32, pub bars: Vec<u8>, pub w: u32, pub h: u32, pub thumb: Option<Rc<Rgb>> }
@@ -39,6 +40,8 @@ pub trait Backend {
     /// Called once per frame to poll the network/store.
     /// Returns true when something changed (new message, link state...).
     fn tick(&mut self) -> bool { false }
+    /// A one-shot notice for the top-screen toast (incoming call), if one is pending.
+    fn take_toast(&mut self) -> Option<String> { None }
 }
 
 /// In-memory data for the demo / UI work without a Signal account.
@@ -48,7 +51,7 @@ impl Mock {
     pub fn new() -> Self {
         let t0 = 1_766_000_000u64 / 86400 * 86400 + 9 * 3600 + 5 * 60;
         let c = |id, name: &str, un, msgs: &[(bool, &str)]| {
-            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, att: None, ms: 0 }).collect();
+            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false, att: None, ms: 0 }).collect();
             let l = m.last().unwrap().clone();
             (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un }, m)
         };
@@ -72,7 +75,7 @@ impl Backend for Mock {
         self.now += 60;
         let now = self.now;
         if let Some(t) = self.threads.iter_mut().find(|t| t.0.id == id) {
-            t.1.push(Msg { from_me: true, text: text.into(), ts: now, att: None, ms: 0 });
+            t.1.push(Msg { from_me: true, text: text.into(), ts: now, call: false, att: None, ms: 0 });
             t.0.last = text.into(); t.0.ts = now; t.0.unread = 0;
         }
     }

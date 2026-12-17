@@ -43,6 +43,7 @@ Si b o c fallan: parar y reportar.
 - Veredicto: GO-con-limites para voz 1:1, condicionado a una prueba en hardware real. Old 3DS solo con perfil de envio degradado (Opus 16 kHz, complejidad 0-1, paquetes de 20 ms, ICE solo-relay): 27% de un nucleo a CPI=1, estimado 30-54% real. El perfil por defecto de Signal (48 kHz, c9, 60 ms) es NO-GO en Old 3DS. New 3DS: holgado (estimado 14-26%).
 - Bloqueos: (1) RingRTC no es portable (envuelve libwebrtc C++ de Signal): habria que escribir STUN/TURN/ICE, SRTP y RTP-data desde cero; (2) medios con AES-256-GCM (clave por X25519+HKDF, NO DTLS-SRTP) y control por RTP PT 101; (3) WiFi 802.11b/g con jitter sin medir; (4) un solo nucleo en Old 3DS; (5) los parametros SDP estan fuera del repo RingRTC: hace falta capturar una llamada real.
 - Fallback viable ya: mostrar llamada entrante desde el Offer, responder Hangup/Busy y guardar historial desde sync messages, sin audio.
+- Fallback sin audio IMPLEMENTADO (rama feat/calls-fallback): Offer -> toast en pantalla superior + Hangup(NORMAL) al llamante (lo que envia un callee RingRTC; ajuste `calls.auto_decline` en `settings`, por defecto true), historial (rechazada/perdida/atendida en otro dispositivo/saliente) desde Hangup y sync CallEvent. Capturas en docs/screens/calls/fallback_*.png. Sin probar contra el servidor real.
 - Siguiente en esta linea solo tras una medicion en hardware real.
 
 ## Orden y dependencias

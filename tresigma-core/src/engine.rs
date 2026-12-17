@@ -42,9 +42,12 @@ pub enum Notice {
     /// Outgoing message `ts` was delivered and stored.
     Sent(u64),
     Failed(u64, String),
+    /// A 1:1 call offer arrived (and was hung up on if `declined`): show it.
+    IncomingCall { from: String, call_id: u64, video: bool, declined: bool },
 }
 
-struct Out { dest: String, text: String, ts: u64, tries: u32 }
+/// `raw` = ready-made `Content` (call replies): sent to `dest` only, no history line, no sync copy.
+struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>> }
 
 fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -66,6 +69,8 @@ pub struct Engine<S: Storage, N: Net> {
     pub db: MessageDb<S>,
     /// Non-fatal problems (prekey upload refused, sync transcript failed...), last one only.
     pub warn: String,
+    /// `calls.auto_decline` from the `settings` file (default false: hanging up from the 3DS also ends the call on the phone).
+    pub auto_decline: bool,
     /// First reconnect delay; doubles up to 60 s.
     pub min_backoff: Duration,
     roots: Vec<PublicKey>,
@@ -87,8 +92,9 @@ pub struct Engine<S: Storage, N: Net> {
 impl<S: Storage, N: Net> Engine<S, N> {
     pub fn new(store: Store<S>, acct: Account, net: N) -> Self {
         let now = Instant::now();
+        let auto_decline = store.setting_bool("calls.auto_decline", false);
         Engine {
-            net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), min_backoff: Duration::from_secs(1),
+            net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
@@ -135,7 +141,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn dl_cancel(&mut self) { if self.dl.take().is_some() { self.net.dl_close(); } }
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
-        self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0 });
+        self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0, raw: None });
     }
 
     fn drop_conn(&mut self, why: String) {
@@ -179,7 +185,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) {
-        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now() };
+        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline };
         match receive::handle_frame(&mut self.store, &mut self.db, &ctx, rng, f) {
             // Err = storage failure or garbage: no ack, the server redelivers.
             Err(e) => self.warn = format!("recepcion: {e}"),
@@ -187,6 +193,15 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 match h.event {
                     Event::Text { new: true, .. } => { n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; } }
                     Event::QueueEmpty => self.want_keys = true,
+                    Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
+                        if let Some(r) = reply {
+                            let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                            self.outbox.push_back(Out { dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r) });
+                        }
+                        n.push(Notice::IncomingCall { from, call_id, video, declined });
+                        n.push(Notice::Changed);
+                    }
+                    Event::CallLog { .. } => n.push(Notice::Changed),
                     _ => {}
                 }
                 if let Some(r) = h.response {
@@ -240,13 +255,17 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     fn send_one<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &Out) -> Result<(), String> {
         let own = self.acct.aci.clone();
+        if let Some(raw) = &o.raw {
+            self.deliver(rng, &o.dest, raw, o.ts, false)?;
+            return Ok(());
+        }
         if o.dest == own {
             self.deliver(rng, &own, &send::sync_sent_content(&own, &o.text, o.ts), o.ts, true)?;
         } else if self.deliver(rng, &o.dest, &send::text_content(&o.text, o.ts), o.ts, false)? {
             // delivered; our other devices get a transcript (failure is only a warning)
             if let Err(e) = self.deliver(rng, &own, &send::sync_sent_content(&o.dest, &o.text, o.ts), o.ts, true) { self.warn = format!("sync: {e}"); }
         }
-        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), att: None }).map_err(es)?;
+        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), att: None, call: None }).map_err(es)?;
         Ok(())
     }
 
@@ -285,6 +304,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if let Err(e) = self.keys(rng) { self.warn = e; }
         } else if let Some(mut o) = self.outbox.pop_front() {
             match self.send_one(rng, &o) {
+                Ok(()) if o.raw.is_some() => {}
+                Err(e) if o.raw.is_some() => {
+                    o.tries += 1;
+                    if !self.up && o.tries < MAX_TRIES { self.outbox.push_front(o); } else { self.warn = format!("llamada: {e}"); }
+                }
                 Ok(()) => { n.push(Notice::Sent(o.ts)); n.push(Notice::Changed); }
                 Err(e) => {
                     o.tries += 1;

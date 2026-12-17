@@ -18,6 +18,9 @@ use std::{collections::{HashMap, VecDeque}, io, time::{Duration, Instant, System
 
 pub const BOB_ACI: &str = "bbbbbbbb-2222-4222-8333-555555555555";
 
+/// 16-byte binary form of an ACI string (what `CallEvent.conversationId` carries for a 1:1 conversation).
+pub fn uuid_bytes(aci: &str) -> Vec<u8> { (0..32).step_by(2).map(|i| u8::from_str_radix(&aci.replace('-', "")[i..i + 2], 16).unwrap()).collect() }
+
 #[derive(Default)]
 pub struct MemStorage(pub HashMap<String, Vec<u8>>);
 impl Storage for MemStorage {
@@ -79,6 +82,7 @@ pub struct FakeNet {
     rng: rand::rngs::StdRng,
     bob: Peer,
     phone: Peer,
+    our_bundle: PreKeyBundle,
     out: VecDeque<(Instant, Vec<u8>)>,
     first: Option<Vec<u8>>,
     next_id: u64,
@@ -94,6 +98,8 @@ pub struct FakeNet {
     pub fail_connects: u32,
     /// Observations for tests.
     pub log: Vec<String>,
+    /// What Bob (as the callee-side mirror) saw of our call replies: `hangup <call id>`.
+    pub bob_calls: Vec<String>,
     pub acks: Vec<u64>,
     pub uploaded: (usize, usize),
     pub connects: u32,
@@ -128,9 +134,9 @@ impl FakeNet {
         let bundle = PreKeyBundle::new(a.registration_id, DeviceId::new(a.device_id as u8).unwrap(), None, spk.id().unwrap(), spk.public_key().unwrap(),
             spk.signature().unwrap(), kpk.id().unwrap(), kpk.public_key().unwrap(), kpk.signature().unwrap(), *ours.identity_key()).unwrap();
         let mut f = FakeNet {
-            our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, out: VecDeque::new(), first: None, next_id: 1, connected: false,
+            our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
-            log: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false,
+            log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false,
         };
         block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
         f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", 1_700_000_000_000));
@@ -138,16 +144,18 @@ impl FakeNet {
     }
 
     /// Bob -> us frame (encrypts with Bob's session).
-    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { self.peer_content_frame(&send::text_content(text, ts), ts) }
+    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { self.frame_from(true, &send::text_content(text, ts), ts) }
 
-    fn peer_content_frame(&mut self, content: &[u8], ts: u64) -> Vec<u8> {
+    /// `bob` (else our phone, device 1 of our ACI) -> us frame for arbitrary unpadded `Content`.
+    fn frame_from(&mut self, bob: bool, content: &[u8], ts: u64) -> Vec<u8> {
         let (our, dev) = (self.our_aci.clone(), self.our_dev);
-        let local = self.bob.local();
-        let body = send::encrypt(&mut self.bob.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], content, ts, SystemTime::now()).unwrap();
+        let who = if bob { &mut self.bob } else { &mut self.phone };
+        let (local, src) = (who.local(), who.aci.clone());
+        let body = send::encrypt(&mut who.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], content, ts, SystemTime::now()).unwrap();
         let ty = if body.messages[0].r#type == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet };
         self.next_id += 1;
         msg_frame(&Envelope {
-            r#type: Some(ty as i32), source_service_id: Some(BOB_ACI.into()), source_device_id: Some(1), destination_service_id: Some(our),
+            r#type: Some(ty as i32), source_service_id: Some(src), source_device_id: Some(1), destination_service_id: Some(our),
             client_timestamp: Some(ts), content: Some(B64.decode(&body.messages[0].content).unwrap()), ..Default::default()
         }, self.next_id)
     }
@@ -172,9 +180,37 @@ impl FakeNet {
             self.cdn.insert(format!("/attachments/{id}"), blob);
             let ts = 1_700_000_001_000 + n as u64 * 1000;
             let c = Content { data_message: Some(DataMessage { body: (!body.is_empty()).then(|| body.into()), timestamp: Some(ts), attachments: vec![ptr], ..Default::default() }), ..Default::default() }.encode_to_vec();
-            let f = self.peer_content_frame(&c, ts);
+            let f = self.frame_from(true, &c, ts);
             self.extra.push(f);
         }
+    }
+
+    /// Bob rings us (1:1 audio offer; the RingRTC blob is a dummy, we never read it).
+    pub fn push_peer_call_offer(&mut self, call_id: u64, ts: u64, delay: Duration) {
+        use crate::proto::{call_message::{offer, Offer}, CallMessage, Content};
+        let c = Content { call_message: Some(CallMessage { offer: Some(Offer { id: Some(call_id), r#type: Some(offer::Type::OfferAudioCall as i32), opaque: Some(vec![1, 2, 3]) }), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        // mirror of Bob's own call state, so that our Hangup shows up as a CallLog on his side
+        self.bob.db.upsert_call(&self.our_aci, call_id, ts, crate::call::CallState::Ringing, crate::store::Upsert::Offer).unwrap();
+        let f = self.frame_from(true, &c, ts);
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone syncs how a 1:1 call with Bob ended.
+    pub fn push_phone_call_event(&mut self, call_id: u64, ts: u64, incoming: bool, accepted: bool, delay: Duration) {
+        use crate::proto::{sync_message::{call_event as ce, CallEvent}, Content, SyncMessage};
+        if block_on(self.phone.store.session.load_session(&ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap()))).unwrap().is_none() {
+            // first phone -> us message: PQXDH against our last-resort keys, like Bob's
+            let b = self.our_bundle.clone();
+            block_on(process_prekey_bundle(&ProtocolAddress::new(self.our_aci.clone(), b.device_id().unwrap()), &self.phone.local(), &mut self.phone.store.session, &mut self.phone.store.identity, &b, SystemTime::now(), &mut self.rng)).unwrap();
+        }
+        let e = CallEvent {
+            conversation_id: Some(uuid_bytes(BOB_ACI)), call_id: Some(call_id), timestamp: Some(ts), r#type: Some(ce::Type::AudioCall as i32),
+            direction: Some(if incoming { ce::Direction::Incoming } else { ce::Direction::Outgoing } as i32),
+            event: Some(if accepted { ce::Event::Accepted } else { ce::Event::NotAccepted } as i32),
+        };
+        let c = Content { sync_message: Some(SyncMessage { call_event: Some(e), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, ts);
+        self.out.push_back((Instant::now() + delay, f));
     }
 
     /// Queue an extra Bob message (tests).
@@ -217,9 +253,13 @@ impl FakeNet {
             let frame = msg_frame(&env, 1);
             let rng = &mut self.rng;
             let p = if aci == BOB_ACI { &mut self.bob } else { &mut self.phone };
-            let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now() };
+            let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: true };
             match receive::handle_frame(&mut p.store, &mut p.db, &ctx, rng, &frame) {
-                Ok(h) => if let Event::Text { message, new: true, .. } = h.event { if aci == BOB_ACI { replies.push(message.body); } },
+                Ok(h) => match h.event {
+                    Event::Text { message, new: true, .. } if aci == BOB_ACI => replies.push(message.body),
+                    Event::CallLog { call_id, .. } if aci == BOB_ACI => self.bob_calls.push(format!("hangup {call_id}")),
+                    _ => {}
+                },
                 Err(_) => return (500, vec![]),
             }
         }
@@ -361,6 +401,42 @@ mod tests {
         // ratchet keeps going
         e.enqueue(BOB_ACI, "otra", 1_700_000_200_000);
         run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 5);
+    }
+
+    fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 }
+
+    #[test]
+    fn incoming_call_is_declined_recorded_and_reported() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.auto_decline = true; // opt-in: the default is false
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        let t = now_ms();
+        e.net.push_peer_call_offer(777, t, Duration::ZERO);
+        let n = run_until(&mut e, &mut rng, |e| !e.net.bob_calls.is_empty());
+        assert!(n.contains(&Notice::IncomingCall { from: BOB_ACI.into(), call_id: 777, video: false, declined: true }), "{n:?}");
+        // our Hangup(NORMAL) was encrypted for Bob, who decoded it as a hangup of call 777; nothing went to our own devices
+        assert_eq!(e.net.bob_calls, ["hangup 777"]);
+        assert!(!e.net.log.iter().any(|l| l.ends_with(&e.acct.aci)), "no call traffic to own account: {:?}", e.net.log);
+        let line = e.db.load(BOB_ACI).unwrap().pop().unwrap();
+        assert_eq!((line.call, line.body.as_str(), line.outgoing), (Some(crate::call::CallState::Declined), "777", false));
+        // phone later reports a missed call 778 (sync CallEvent, binary conversation id)
+        e.net.push_phone_call_event(778, t + 5, true, false, Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).unwrap().len() == 3);
+        assert_eq!(e.db.load(BOB_ACI).unwrap().pop().unwrap().call, Some(crate::call::CallState::Missed));
+    }
+
+    #[test]
+    fn auto_decline_off_leaves_it_ringing() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.auto_decline = false;
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        e.net.push_peer_call_offer(5, now_ms(), Duration::ZERO);
+        let n = run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).unwrap().len() == 2);
+        assert!(n.contains(&Notice::IncomingCall { from: BOB_ACI.into(), call_id: 5, video: false, declined: false }));
+        ticks(&mut e, &mut rng, 5);
+        assert!(e.net.bob_calls.is_empty() && !e.net.log.iter().any(|l| l.starts_with("PUT /v1/messages")), "no reply sent: {:?}", e.net.log);
     }
 
     #[test]

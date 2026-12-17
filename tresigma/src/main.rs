@@ -102,8 +102,16 @@ mod simdemo {
                 6 if sf == 26 => { press = Some(KeyPad::X); stage = 7; sf = 0; log("open voice"); } // voice note
                 7 if matches!(app.be.att_status(), ui::backend::AttStatus::Audio { pos_ms, .. } if pos_ms > 2500) => { snap = Some("9_voice_playing"); press = Some(KeyPad::X); stage = 8; sf = 0; } // X again = pause
                 8 if sf == 20 => { snap = Some("10_voice_paused"); }
-                8 if sf == 60 => { break; }
+                8 if sf == 60 => { stage = 20; sf = 0; }
                 5 | 7 if sf > 60 * 60 => { log("attachment stage timeout"); break; }
+                                20 if sf == 2 => { press = Some(KeyPad::R); } // back to the newest messages
+                20 if sf == 5 => { app.be.sim_call(0); stage = 21; sf = 0; } // Bob rings: auto-declined
+                21 if app.toast.is_some() && app.be.messages(1).len() >= 6 && sf > 10 => { snap = Some("6_call_toast"); stage = 22; sf = 0; }
+                22 if sf == 5 || sf == 18 => { press = Some(KeyPad::R); if sf == 5 { app.be.sim_call(1); } }
+                22 if app.be.messages(1).len() >= 7 && app.toast.is_none() && sf > 20 => { snap = Some("7_call_history"); stage = 23; sf = 0; }
+                23 if sf == 5 => { tap = Some((160, 210)); } // Atras
+                23 if sf == 25 => { snap = Some("8_list_call"); stage = 24; sf = 0; }
+                24 if sf == 20 => { break; }
                 _ => {}
             }
             if let Some(k) = press { inp.down |= k; }

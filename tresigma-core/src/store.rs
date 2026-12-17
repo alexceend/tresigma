@@ -263,6 +263,13 @@ impl<S: Storage> Store<S> {
         Ok(s)
     }
 
+    /// `key=value` lines in the `settings` file (written by hand or by the app); anything but `true`/`false` is the default.
+    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
+        let b = get(&self.st, "settings").ok().flatten().unwrap_or_default();
+        String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key)
+            .map_or(default, |(_, v)| match v.trim() { "true" => true, "false" => false, _ => default })
+    }
+
     pub fn shared(&self) -> Shared<S> { self.st.clone() }
 
     /// Device ids we hold a session for, for one account.
@@ -300,13 +307,19 @@ pub struct Message {
     /// Sender-side timestamp in ms; with `outgoing` it identifies the message (dedupe key).
     pub ts: u64,
     pub outgoing: bool,
+    /// For a call-history entry the call id in decimal (the key `upsert_call` updates by); the text otherwise.
     pub body: String,
+    /// `Some` = system line in the thread ("Llamada perdida"), not a text.
+    pub call: Option<crate::call::CallState>,
     /// Encoded `AttachmentPointer` (metadata only; the blob is never stored).
     pub att: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Upsert { Offer, Hangup, Sync }
+
 /// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
-/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bit1 = attachment) | len u32 BE | body | [att len u16 BE | pointer].
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment) | len u32 BE | body | [att len u16 BE | pointer].
 pub struct MessageDb<S>(Shared<S>);
 
 impl<S: Storage> MessageDb<S> {
@@ -327,13 +340,13 @@ impl<S: Storage> MessageDb<S> {
             let n = u32::from_be_bytes(r[9..13].try_into().unwrap()) as usize;
             if r.len() < 13 + n { break; }
             let (mut end, mut att) = (13 + n, None);
-            if r[8] & 2 != 0 {
+            if r[8] & 0x10 != 0 {
                 let Some(l) = r.get(end..end + 2).map(|x| u16::from_be_bytes([x[0], x[1]]) as usize) else { break };
                 let Some(a) = r.get(end + 2..end + 2 + l) else { break };
                 att = Some(a.to_vec());
                 end += 2 + l;
             }
-            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att });
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att });
             r = &r[end..];
         }
         Ok(out)
@@ -351,16 +364,37 @@ impl<S: Storage> MessageDb<S> {
             m.body.truncate(n);
         }
         all.push(m);
+        self.save(thread, &all)?;
+        Ok(true)
+    }
+
+    fn save(&self, thread: &str, all: &[Message]) -> Result<(), Error> {
         let skip = all.len().saturating_sub(MAX_THREAD_MESSAGES);
         let mut out = vec![];
         for m in &all[skip..] {
             out.extend_from_slice(&m.ts.to_be_bytes());
-            out.push(m.outgoing as u8 | 2 * m.att.is_some() as u8);
+            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8);
             out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
             out.extend_from_slice(m.body.as_bytes());
             if let Some(a) = &m.att { out.extend_from_slice(&(a.len() as u16).to_be_bytes()); out.extend_from_slice(a); }
         }
-        put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))?;
+        put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    /// Insert or update the history line of call `id` (see `Upsert`). Returns whether anything changed.
+    pub fn upsert_call(&mut self, thread: &str, id: u64, ts: u64, state: crate::call::CallState, how: Upsert) -> Result<bool, Error> {
+        use crate::call::CallState::*;
+        let mut all = self.load(thread)?;
+        let key = id.to_string();
+        match (all.iter_mut().find(|m| m.call.is_some() && m.body == key), how) {
+            (Some(m), _) if m.call == Some(state) => return Ok(false),
+            (Some(m), Upsert::Sync) if !(m.call == Some(Declined) && state == Missed) => m.call = Some(state), // phone's word wins, except that we did decline it
+            (Some(m), Upsert::Hangup) if m.call == Some(Ringing) => m.call = Some(state),
+            (Some(_), _) => return Ok(false),
+            (None, Upsert::Hangup) => return Ok(false), // hangup for a call we never saw an offer for
+            (None, _) => all.push(Message { ts, outgoing: state.outgoing(), body: key, call: Some(state), att: None }),
+        }
+        self.save(thread, &all)?;
         Ok(true)
     }
 
