@@ -45,6 +45,6 @@ MARKERS='SIM-provisioning-code|aaaaaaaa-1111-4222|bbbbbbbb-1111-4222|tresigma-si
 if strings -a "$ELF" | grep -E "$MARKERS"; then fail "simulator strings in $ELF"; fi
 
 # 3. dependency policy (optional tools)
-if command -v cargo-deny >/dev/null; then (cd tresigma && cargo deny --all-features check) ; else echo "check-release: cargo-deny not installed, skipped"; fi
+if command -v cargo-deny >/dev/null; then (cd tresigma && cargo deny --all-features --config ../deny.toml check) ; else echo "check-release: cargo-deny not installed, skipped"; fi
 if command -v cargo-audit >/dev/null; then (cd tresigma && cargo audit) ; else echo "check-release: cargo-audit not installed, skipped"; fi
 echo "check-release: OK ($ELF clean)"

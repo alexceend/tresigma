@@ -76,12 +76,13 @@ pub fn parse(d: &[u8]) -> Option<M4a> {
             // high word must be 0: a >4 GiB offset cannot address a file we hold in memory
             (0..m).map(|i| { let o = at(8, i, 8)?; if u32be(c, o)? != 0 { return None; } u32be(c, o + 4).map(|v| v as usize) }).collect::<Option<_>>()?
         };
-        // every frame is >= 1 byte (fixed != 0) or has a 4-byte table entry, so n is bounded by the input, never by the header alone
-        let mut frames = Vec::with_capacity(n.min(d.len())); let mut s = 0usize;
+        // frames of a real file do not share bytes: cap the running sum of sizes (and the count) by the file length, otherwise a fixed-size
+        // stsz plus a huge stsc run and many stco entries pointing at the same bytes would push n frames regardless of the file size
+        let mut frames = Vec::with_capacity(n.min(d.len())); let (mut s, mut total) = (0usize, 0usize);
         for (ci, &base) in offs.iter().enumerate() {
             let per = runs.iter().rev().find(|(f, _)| *f <= ci + 1)?.1;
             let mut o = base;
-            for _ in 0..per { if s >= n { break; } let z = size(s)?; if o.checked_add(z)? > d.len() { return None; } frames.push((o, z)); o += z; s += 1; }
+            for _ in 0..per { if s >= n { break; } let z = size(s)?; if o.checked_add(z)? > d.len() { return None; } total = total.checked_add(z.max(1))?; if total > d.len() { return None; } frames.push((o, z)); o += z; s += 1; }
         }
         return Some(M4a { asc, frames });
     }
@@ -130,6 +131,30 @@ mod tests {
         assert_eq!(super::at(usize::MAX - 3, 1, 4), None);
         // 4) fixed-size stsz with a giant n: capacity is bounded by the file, and o+z overflow is caught
         let _ = super::parse(&mutate_all(&d));
+    }
+
+    #[test]
+    fn shared_bytes_layout_is_capped() {
+        // fixed-size stsz (n = u32::MAX, size 1), one stsc run of d.len() samples/chunk, 8 stco entries at offset 0:
+        // every chunk ends exactly at EOF, so without a running-size cap this pushes 8 * d.len() frames
+        let len = 4096u32;
+        let mut stsz = vec![0, 0, 0, 0, 0, 0, 0, 1]; stsz.extend(u32::MAX.to_be_bytes());
+        let mut stsc = vec![0, 0, 0, 0, 0, 0, 0, 1]; stsc.extend([0, 0, 0, 1]); stsc.extend(len.to_be_bytes()); stsc.extend([0, 0, 0, 1]);
+        let mut stco = vec![0, 0, 0, 0, 0, 0, 0, 8]; for _ in 0..8 { stco.extend(0u32.to_be_bytes()); }
+        let mut esds = vec![0u8; 4]; esds.extend([0x05, 2, 0x12, 0x10]);
+        let mut mp4a = vec![0u8; 28]; mp4a.extend(bx(b"esds", &esds));
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1]; stsd.extend(bx(b"mp4a", &mp4a));
+        let stbl = [bx(b"stsd", &stsd), bx(b"stsz", &stsz), bx(b"stsc", &stsc), bx(b"stco", &stco)].concat();
+        let file = [bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))))), vec![0; len as usize - 100]].concat();
+        let sizes_ok = file.len() <= len as usize + 400;
+        assert!(sizes_ok);
+        assert!(super::parse(&file).is_none(), "must reject frames that reuse the same bytes");
+        // sanity: the same layout with one chunk of 10 one-byte frames is accepted
+        let mut stsc2 = stsc.clone(); stsc2[12..16].copy_from_slice(&10u32.to_be_bytes());
+        let mut stco2 = vec![0, 0, 0, 0, 0, 0, 0, 1]; stco2.extend(0u32.to_be_bytes());
+        let stbl2 = [bx(b"stsd", &stsd), bx(b"stsz", &stsz), bx(b"stsc", &stsc2), bx(b"stco", &stco2)].concat();
+        let ok = [bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl2))))), vec![0; 100]].concat();
+        assert_eq!(super::parse(&ok).map(|m| m.frames.len()), Some(10));
     }
 
     fn mutate_all(d: &[u8]) -> Vec<u8> { let mut x = d.to_vec(); for w in x.chunks_mut(97) { w[0] = 0xff; } x }

@@ -15,6 +15,7 @@
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ecp.h"
+#include "mbedtls/sha1.h"
 
 // Two independent connections share the DRBG and CA: slot 0 = websocket (and one-shot HTTPS), slot 1 = CDN download.
 typedef struct { mbedtls_ssl_context ssl; mbedtls_ssl_config conf; int fd, up, timeout; } conn_t;
@@ -123,3 +124,6 @@ void ts_close(void) { tc_close(0); }
 int ts_connect(const char *host, const unsigned char *cader, unsigned calen) { return tc_connect(0, host, cader, calen); }
 int ts_read(unsigned char *b, int n, int timeout_ms) { return tc_read(0, b, n, timeout_ms); }
 int ts_write(const unsigned char *b, int n) { return tc_write(0, b, n); }
+
+// SHA-1 for the RFC 6455 Sec-WebSocket-Accept check (not used for any security property beyond that handshake echo).
+int ts_sha1(const unsigned char *b, unsigned n, unsigned char out[20]) { return mbedtls_sha1_ret(b, n, out); }

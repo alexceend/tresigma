@@ -320,6 +320,11 @@ impl Backend for RealBackend {
             },
             Phase::Run(e) => {
                 changed |= self.media.tick(Some(&mut **e));
+                // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick
+                if OsRng.try_fill_bytes(&mut [0u8; 32]).is_err() {
+                    if self.err.is_none() { self.err = Some("RNG no disponible".into()); changed = true; }
+                    return self.set_status() | changed;
+                }
                 for n in e.tick(&mut OsRng.unwrap_err(), 0) {
                     match n {
                         Notice::Changed => changed = true,

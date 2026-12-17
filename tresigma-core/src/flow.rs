@@ -25,7 +25,8 @@ pub struct Account {
     pub aci_kyber_last_resort: String,
     // Not persisted on purpose: the AEP, the profile key and all PNI private material (identity, signed pre-key,
     // Kyber last-resort) are never read by the app. Older account.json files that still carry those fields load
-    // fine (serde ignores unknown fields) and the next save drops them.
+    // fine (serde ignores unknown fields), but nothing rewrites an existing file (save_account refuses to overwrite),
+    // so only newly linked devices stop storing them. Receiving PNI-addressed messages would need a relink: only the ACI store exists today.
 }
 
 impl Account {
@@ -171,7 +172,7 @@ mod tests {
             "pni_signed_pre_key":"t","aci_kyber_last_resort":"k","pni_kyber_last_resort":"l"}"#;
         let a = Account::from_json(old).unwrap();
         assert_eq!((a.aci.as_str(), a.device_id, a.registration_id), ("a", 2, 5));
-        let out = String::from_utf8(a.to_json()).unwrap();
+        let out = String::from_utf8(a.to_json()).unwrap(); // a re-serialised Account (a new link) has none of them
         for gone in ["account_entropy_pool", "profile_key", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
             assert!(!out.contains(gone), "{gone} still persisted");
         }
@@ -185,7 +186,7 @@ mod tests {
         assert!(matches!(r(&with(b"3\r\nabc\r\n0\r\n\r\n")), Ok(Some((200, b))) if b == b"abc"));
         assert!(r(&with(b"100001\r\n")).is_err()); // > 1 MiB
         assert!(r(&with(b"+3\r\nabc\r\n0\r\n\r\n")).is_err());
-        assert!(r(&with(b"100000000A\r\n")).is_err()); // 1<<32 | 10 hex: would wrap to 10 on a 32-bit usize
+        assert!(r(&with(b"100000000A\r\n")).is_err()); // 1<<32 | 10 (rejected by the digit-count guard; from_str_radix itself errors on overflow)
         assert!(r(&with(b"\r\n")).is_err());
         let big = [vec![b'A'; 0], b"80000\r\n".to_vec(), vec![0; 0x80000], b"\r\n".to_vec(), b"80001\r\n".to_vec()].concat();
         assert!(r(&with(&big)).is_err()); // cumulative cap

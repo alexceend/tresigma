@@ -15,6 +15,7 @@ extern "C" {
     pub fn tc_write(h: c_int, b: *const c_uchar, n: c_int) -> c_int;
     pub fn tc_close(h: c_int);
     fn ts_err() -> *const c_char;
+    fn ts_sha1(b: *const c_uchar, n: c_uint, out: *mut c_uchar) -> c_int;
 }
 pub static CA: &[u8] = include_bytes!("../signal_root_ca.der");
 pub type R<T> = Result<T, String>;
@@ -63,7 +64,8 @@ impl Ws {
         let h = format!("{host}\0");
         if unsafe { ts_connect(h.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { return Err(tls_err()); }
         let mut k = [0u8; 16]; rand_bytes(&mut k);
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: tresigma/0.1\r\n\r\n", b64(&k, true));
+        let key = b64(&k, true);
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: tresigma/0.1\r\n\r\n");
         if unsafe { ts_write(req.as_ptr(), req.len() as c_int) } != 0 { return Err(tls_err()); }
         let mut w = Ws { inb: vec![], msg: Default::default() };
         let t0 = Instant::now();
@@ -75,6 +77,11 @@ impl Ws {
         let head = String::from_utf8_lossy(&w.inb[..end]).into_owned();
         w.inb.drain(..end);
         if !head.starts_with("HTTP/1.1 101") { return Err(format!("upgrade refused: {}", head.lines().next().unwrap_or(""))); }
+        // RFC 6455 4.1: Sec-WebSocket-Accept = base64(SHA-1(key + GUID))
+        let want = { let m = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"); let mut h = [0u8; 20];
+            if unsafe { ts_sha1(m.as_ptr(), m.len() as c_uint, h.as_mut_ptr()) } != 0 { return Err("sha1 failed".into()); } b64(&h, true) };
+        let got = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("sec-websocket-accept")).map(|(_, v)| v.trim()));
+        if got != Some(want.as_str()) { return Err("bad Sec-WebSocket-Accept".into()); }
         Ok(w)
     }
     pub fn send(&self, op: u8, d: &[u8]) -> R<()> {
