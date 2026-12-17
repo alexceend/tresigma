@@ -189,6 +189,7 @@ pub struct RealBackend {
     toasts: Vec<String>,
     last_ts: u64,
     status: String,
+    last_diag: String,
     media: Media,
 }
 
@@ -211,6 +212,13 @@ pub fn save_account(st: &mut Enc, a: &Account) -> std::io::Result<()> {
     }
     st.write("account.json.tmp", &a.to_json())?;
     st.rename("account.json.tmp", "account.json")
+}
+
+/// Append one state line to `<dir>/diag.txt` (error strings only; anything after "password=" is cut as a belt-and-braces redaction).
+fn diag_log(dir: &str, line: &str) {
+    use std::io::Write;
+    let line = line.split("password=").next().unwrap_or("");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/diag.txt")) { let _ = writeln!(f, "{line}"); }
 }
 
 fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
@@ -239,7 +247,7 @@ impl RealBackend {
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
             .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(5.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
-        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), toasts: vec![], media: Media::new() }
+        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new() }
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }
@@ -388,6 +396,8 @@ impl Backend for RealBackend {
             },
             Phase::Run(e) => {
                 changed |= self.media.tick(Some(&mut **e));
+                let d = e.diag();
+                if d != self.last_diag { diag_log(self.dir, &d); self.last_diag = d; }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick
                 if OsRng.try_fill_bytes(&mut [0u8; 32]).is_err() {
                     if self.err.is_none() { self.err = Some("RNG no disponible".into()); changed = true; }

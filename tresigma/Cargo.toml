@@ -32,3 +32,6 @@ cc = "1"
 opt-level = "s"
 lto = true
 panic = "abort" # a panic is a crash either way on 3DS; abort drops the unwinding tables and never runs code in a corrupt state
+
+[package.metadata.cargo-3ds]
+icon = "icon.png"

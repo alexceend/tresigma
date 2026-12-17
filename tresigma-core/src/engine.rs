@@ -109,6 +109,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         else { "Reconectando..." }
     }
     pub fn online(&self) -> bool { self.up }
+    /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?}", self.up, self.fails, self.last_err, self.warn) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
