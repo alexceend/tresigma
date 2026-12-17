@@ -1,0 +1,61 @@
+//! What the UI needs from the messaging layer. The real store implements `Backend` later.
+use std::cell::Cell;
+
+#[derive(Clone)]
+pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32 }
+#[derive(Clone)]
+pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64 }
+
+pub trait Backend {
+    fn list_threads(&self) -> Vec<Thread>;
+    fn messages(&self, thread: u32) -> Vec<Msg>;
+    fn send_text(&mut self, thread: u32, text: &str);
+    fn status(&self) -> String;
+    /// `sgnl://linkdevice?...` to show as QR while unlinked.
+    fn link_url(&self) -> Option<String> { None }
+    fn linked(&self) -> bool { true }
+    /// Called once per frame to poll the network/store.
+    /// Returns true when something changed (new message, link state...).
+    fn tick(&mut self) -> bool { false }
+}
+
+/// In-memory data for the demo / UI work without a Signal account.
+pub struct Mock { threads: Vec<(Thread, Vec<Msg>)>, ticks: Cell<u32>, now: u64 }
+
+impl Mock {
+    pub fn new() -> Self {
+        let t0 = 1_766_000_000u64 / 86400 * 86400 + 9 * 3600 + 5 * 60;
+        let c = |id, name: &str, un, msgs: &[(bool, &str)]| {
+            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600 }).collect();
+            let l = m.last().unwrap().clone();
+            (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un }, m)
+        };
+        let threads = vec![
+            c(1, "Mamá", 2, &[(false, "¿Ya llegaste a casa?"), (true, "Sí, mamá, hace un rato. ¡Ya cené también!"), (false, "Qué bien. Mañana te llamo con calma, que tengo que contarte lo del viaje a Cádiz."), (false, "Ah, y no olvides el cumpleaños de la abuela"), (true, "Tranquila, ya lo apunté."), (false, "Un beso fuerte, cariño. Descansa y abrígate que mañana refresca.")]),
+            c(2, "Grupo Senderismo", 0, &[(false, "Quedamos a las 8:00 en la estación"), (false, "Llevad agua y bocadillo, la ruta son 18 km"), (true, "Allí estaré. ¿Alguien tiene sitio en el coche?"), (false, "Yo, dos plazas libres")]),
+            c(3, "Álvaro Núñez", 1, &[(true, "¿Has visto el partido de ayer?"), (false, "¡Increíble! Ñoño el portero, eh"), (false, "Mañana lo comentamos con unas cañas")]),
+            c(4, "Banco", 0, &[(false, "Su código de verificación es 482913")]),
+            c(5, "Lucía", 0, &[(true, "Mándame la foto cuando puedas"), (false, "Vale, te la paso luego desde el ordenador")]),
+            c(6, "Pedro (trabajo)", 0, &[(false, "Reunión movida a las 16:30"), (true, "Perfecto, gracias por avisar")]),
+            c(7, "Familia", 5, &[(false, "¡Feliz Navidad a todos!"), (false, "Comemos en casa de la tía a las 14:00")]),
+        ];
+        Mock { threads, ticks: Cell::new(0), now: t0 + 3600 }
+    }
+}
+
+impl Backend for Mock {
+    fn list_threads(&self) -> Vec<Thread> { self.threads.iter().map(|t| t.0.clone()).collect() }
+    fn messages(&self, id: u32) -> Vec<Msg> { self.threads.iter().find(|t| t.0.id == id).map_or(vec![], |t| t.1.clone()) }
+    fn send_text(&mut self, id: u32, text: &str) {
+        self.now += 60;
+        let now = self.now;
+        if let Some(t) = self.threads.iter_mut().find(|t| t.0.id == id) {
+            t.1.push(Msg { from_me: true, text: text.into(), ts: now });
+            t.0.last = text.into(); t.0.ts = now; t.0.unread = 0;
+        }
+    }
+    fn status(&self) -> String { if self.linked() { "Mock: sin conexion (datos de prueba)".into() } else { "Esperando escaneo del QR...".into() } }
+    fn link_url(&self) -> Option<String> { Some("sgnl://linkdevice?uuid=mock-0000-1111&pub_key=BQmockmockmockmockmockmockmockmockmockmockmo".into()) }
+    fn linked(&self) -> bool { self.ticks.get() > 60 }
+    fn tick(&mut self) -> bool { let t = self.ticks.get().saturating_add(1); self.ticks.set(t); t == 61 }
+}

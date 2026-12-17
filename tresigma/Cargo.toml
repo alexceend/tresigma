@@ -11,7 +11,14 @@ rand = "0.9"
 tresigma-core = { path = "../tresigma-core" }
 rand_core = "0.9"
 
+[[bin]]
+name = "tresigma-ui"
+path = "src/ui/demo.rs"
+required-features = ["ui-demo"]
+
 [features]
+# UI demo: mock backend + scripted input playback (src/ui/demo.rs).
+ui-demo = []
 # Test only: fake primary device + stubbed PUT /v1/devices/link (never in release builds).
 sim-primary = ["tresigma-core/sim-primary"]
 
