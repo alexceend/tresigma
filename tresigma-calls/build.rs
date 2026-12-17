@@ -18,7 +18,7 @@ fn main() {
         .include(format!("{opus}/silk/fixed")).include(&opus)
         .include(format!("{pl}/include")).include("/opt/devkitpro/libctru/include")
         .flag("-march=armv6k").flag("-mtune=mpcore").flag("-mfloat-abi=hard").flag("-mtp=soft")
-        .define("OPUS_BUILD", None).define("FIXED_POINT", None).define("USE_ALLOCA", None)
+        .define("OPUS_BUILD", None).define("OPUS_ARM_INLINE_ASM", None).define("OPUS_ARM_INLINE_EDSP", None).define("OPUS_ARM_INLINE_MEDIA", None).define("FIXED_POINT", None).define("USE_ALLOCA", None)
         .define("PACKAGE_VERSION", "\"git\"").define("HAVE_LRINTF", None).define("HAVE_LRINT", None)
         .warnings(false).opt_level(2);
     for (mk, vars) in [("celt_sources.mk", &["CELT_SOURCES"][..]), ("silk_sources.mk", &["SILK_SOURCES", "SILK_SOURCES_FIXED"]),

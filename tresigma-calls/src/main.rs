@@ -20,6 +20,7 @@ extern "C" {
     fn ob_memloop(buf: *mut u8, n: u32);
     fn ob_init(rate: i32, drate: i32, br: i32, cplx: i32, fms: i32, esz: *mut i32, dsz: *mut i32) -> i32;
     fn ob_fsamp() -> i32;
+    fn ob_modes(i: i32) -> i32;
     fn ob_encode(pcm: *const i16, nf: i32) -> i32;
     fn ob_decode(nf: i32, plc_every: i32, out: *mut i16) -> i32;
     fn ob_free();
@@ -65,14 +66,14 @@ fn opus_bench(o: &mut Out, rate: i32, drate: i32, br: i32, cplx: i32, fms: i32) 
     unsafe {
         ob_encode(pcm.as_ptr(), 2); ob_decode(2, 0, out.as_mut_ptr()); // warm caches/state
         let t0 = ob_ticks(); let bytes = ob_encode(pcm.as_ptr(), nf);
-        let t1 = ob_ticks(); ob_decode(nf, 0, out.as_mut_ptr());
+        let t1 = ob_ticks(); let md = (ob_modes(0), ob_modes(1), ob_modes(2)); ob_decode(nf, 0, out.as_mut_ptr());
         let t2 = ob_ticks(); ob_decode(nf, 5, out.as_mut_ptr());
         let t3 = ob_ticks();
         let per = nf as f64;
         let (en, de, pl) = (ms(t1 - t0) / per, ms(t2 - t1) / per, ms(t3 - t2) / per);
         let fr = fms as f64;
         let kbps = bytes as f64 * 8.0 / (nf as f64 * fr);
-        o.t(format!("{}>{}k {}k c{} {}ms: enc {:.2} dec {:.2} plc20% {:.2} ms/fr", rate / 1000, drate / 1000, br / 1000, cplx, fms, en, de, pl));
+        o.t(format!("{}>{}k {}k c{} {}ms: enc {:.2} dec {:.2} plc {:.2} S{}H{}C{}", rate / 1000, drate / 1000, br / 1000, cplx, fms, en, de, pl, md.0, md.1, md.2));
         o.log += &format!("   cpu%% (ideal 1 CPI) enc+dec = {:.1}%%  actual {:.1} kbps  state enc {}B dec {}B  heap +{}KB\n",
             (en + de) / fr * 100.0, kbps, e, d, h1 - h0);
         ob_free();
@@ -158,7 +159,8 @@ fn main() {
     mark("opus");
     crypto(&mut o);
     mark("crypto");
-    stun(&mut o);
+    // STUN is a one-shot network probe: skipped when the host created this flag file (study allowed 1 request).
+    if std::path::Path::new("sdmc:/3ds/tresigma/calls_nostun").exists() { o.b("STUN: skipped (flag file)".into()); } else { stun(&mut o); }
     mark("end");
 
     let _ = std::fs::write(format!("{DIR}/bench.txt"), &o.log);

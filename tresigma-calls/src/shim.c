@@ -16,7 +16,7 @@ void ob_loop(uint32_t n) { __asm__ volatile("1: subs %0,%0,#1\n bne 1b" : "+r"(n
 #define MAXF 160
 static OpusEncoder *enc; static OpusDecoder *dec;
 static unsigned char pk[MAXF][1300]; static int pl[MAXF];
-static int fs_, fsamp, dsamp;
+static int fs_, fsamp, dsamp; static int modes[3]; // SILK/hybrid/CELT frame counts
 
 int ob_init(int rate, int drate, int bitrate, int cplx, int fms, int *esz, int *dsz) {
     int e; fs_ = rate; fsamp = rate * fms / 1000; dsamp = drate * fms / 1000;
@@ -26,6 +26,7 @@ int ob_init(int rate, int drate, int bitrate, int cplx, int fms, int *esz, int *
     opus_encoder_ctl(enc, OPUS_SET_BITRATE(bitrate));
     opus_encoder_ctl(enc, OPUS_SET_COMPLEXITY(cplx));
     opus_encoder_ctl(enc, OPUS_SET_VBR(0));          // RingRTC default: CBR
+    opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
     opus_encoder_ctl(enc, OPUS_SET_DTX(0));          // off so the bench never skips frames
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(1));
     opus_encoder_ctl(enc, OPUS_SET_PACKET_LOSS_PERC(5));
@@ -33,9 +34,10 @@ int ob_init(int rate, int drate, int bitrate, int cplx, int fms, int *esz, int *
     return 0;
 }
 int ob_fsamp(void) { return fsamp; }
+int ob_modes(int i) { return modes[i]; }
 int ob_encode(const short *pcm, int nf) {
-    int tot = 0;
-    for (int i = 0; i < nf; i++) { pl[i] = opus_encode(enc, pcm + i * fsamp, fsamp, pk[i], 1300); if (pl[i] < 0) return pl[i]; tot += pl[i]; }
+    int tot = 0; modes[0] = modes[1] = modes[2] = 0;
+    for (int i = 0; i < nf; i++) { pl[i] = opus_encode(enc, pcm + i * fsamp, fsamp, pk[i], 1300); if (pl[i] < 0) return pl[i]; tot += pl[i]; int c = pk[i][0] >> 3; modes[c < 12 ? 0 : c < 16 ? 1 : 2]++; }
     return tot;
 }
 // plc_every>0: every Nth packet is "lost" and concealed (PLC) instead of decoded.
