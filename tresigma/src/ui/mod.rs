@@ -10,6 +10,8 @@ use backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread};
 use std::{sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 use zeroize::{Zeroize, Zeroizing};
 use tresigma_core::attach::Kind;
+/// App icon, 18x18 RGB888 pre-composited on the header PANEL colour.
+static LOGO: &[u8; 18 * 18 * 3] = include_bytes!("logo18.rgb");
 use ctru::prelude::*;
 use gfx::*;
 use kbd::{Kbd, KbdEv};
@@ -307,7 +309,7 @@ impl<B: Backend> App<B> {
     fn draw_lock(&self, top: &mut Canvas, bot: &mut Canvas, st: LockState) {
         top.clear(BG);
         top.fill(0, 0, 400, 22, PANEL);
-        top.text(8, 3, "tresigma", ACC);
+        top.blit(4, 2, 18, 18, LOGO); top.text(26, 3, "tresigma", ACC);
         let (x, y) = (176, 30);
         top.fill(x + 8, y, 32, 4, DIM);
         top.fill(x + 8, y, 4, 24, DIM);
@@ -375,7 +377,7 @@ impl<B: Backend> App<B> {
     fn draw_list(&self, top: &mut Canvas, bot: &mut Canvas) {
         top.clear(BG);
         top.fill(0, 0, 400, 22, PANEL);
-        top.text(8, 3, "tresigma", ACC);
+        top.blit(4, 2, 18, 18, LOGO); top.text(26, 3, "tresigma", ACC);
         let st = self.be.status();
         let w = Canvas::width(&st).min(250);
         top.text_fit(392 - w, 3, &st, 250, DIM);
