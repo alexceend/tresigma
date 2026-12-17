@@ -2,6 +2,7 @@
 name = "tresigma"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
@@ -29,3 +30,4 @@ cc = "1"
 [profile.release]
 opt-level = "s"
 lto = true
+panic = "abort" # a panic is a crash either way on 3DS; abort drops the unwinding tables and never runs code in a corrupt state

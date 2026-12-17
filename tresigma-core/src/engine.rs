@@ -11,7 +11,7 @@ use crate::{
     send::{self, Outcome},
     store::{Message, MessageDb, Storage, Store},
 };
-use libsignal_protocol::{DeviceId, ProtocolAddress, PublicKey};
+use libsignal_protocol::{ProtocolAddress, PublicKey};
 use prost::Message as _;
 use std::{collections::VecDeque, time::{Duration, Instant, SystemTime}};
 
@@ -223,7 +223,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// Encrypt `content` for `dest`'s devices (fetching bundles / retrying on 409 and 410) and PUT it. Returns the server's needsSync.
     fn deliver<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, dest: &str, content: &[u8], ts: u64, skip_own: bool) -> Result<bool, String> {
         let skip = skip_own.then_some(self.acct.device_id);
-        let local = ProtocolAddress::new(self.acct.aci.clone(), DeviceId::new(self.acct.device_id as u8).map_err(es)?);
+        let local = ProtocolAddress::new(self.acct.aci.clone(), crate::device_id(self.acct.device_id)?);
         let mut devs = send::target_devices(&self.store, dest, skip).map_err(es)?;
         for _ in 0..4 {
             for d in send::missing_sessions(&self.store, dest, &devs).map_err(es)? {

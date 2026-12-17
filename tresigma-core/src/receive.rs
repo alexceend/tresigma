@@ -8,7 +8,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use libsignal_protocol::{
-    message_decrypt_prekey, message_decrypt_signal, sealed_sender_decrypt_to_usmc, CiphertextMessageType, DeviceId, PreKeySignalMessage,
+    message_decrypt_prekey, message_decrypt_signal, sealed_sender_decrypt_to_usmc, CiphertextMessageType, PreKeySignalMessage,
     ProtocolAddress, PublicKey, ServiceId, SignalMessage, SignalProtocolError, Timestamp,
 };
 use prost::Message as _;
@@ -86,12 +86,12 @@ fn aci_str(s: &ServiceId) -> Option<String> {
 fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, ctx: &Ctx, env: &Envelope, rng: &mut R,
 ) -> Result<Result<(String, u32, Vec<u8>), &'static str>, SignalProtocolError> {
-    let local = ProtocolAddress::new(ctx.aci.to_string(), DeviceId::new(ctx.device_id as u8).map_err(|_| SignalProtocolError::InvalidArgument("device id".into()))?);
+    let local = ProtocolAddress::new(ctx.aci.to_string(), crate::device_id(ctx.device_id).map_err(SignalProtocolError::InvalidArgument)?);
     let content = env.content.as_deref().unwrap_or_default();
     let ty = envelope::Type::try_from(env.r#type.unwrap_or(0)).unwrap_or(envelope::Type::Unknown);
     let from_env = || -> Result<ProtocolAddress, SignalProtocolError> {
         let id = svc(&env.source_service_id, &env.source_service_id_binary).and_then(|s| aci_str(&s)).ok_or_else(|| SignalProtocolError::InvalidArgument("source".into()))?;
-        let dev = DeviceId::new(env.source_device_id.unwrap_or(0) as u8).map_err(|_| SignalProtocolError::InvalidArgument("source device".into()))?;
+        let dev = crate::device_id(env.source_device_id.unwrap_or(0)).map_err(SignalProtocolError::InvalidArgument)?;
         Ok(ProtocolAddress::new(id, dev))
     };
     let (sender, plain) = match ty {

@@ -20,15 +20,13 @@ pub struct Account {
     pub device_id: u32,
     pub password: String,
     pub registration_id: u32,
-    pub pni_registration_id: u32,
-    pub profile_key: String,
-    pub account_entropy_pool: Option<String>,
     pub aci_identity: String,
-    pub pni_identity: String,
     pub aci_signed_pre_key: String,
-    pub pni_signed_pre_key: String,
     pub aci_kyber_last_resort: String,
-    pub pni_kyber_last_resort: String,
+    // Not persisted on purpose: the AEP, the profile key and all PNI private material (identity, signed pre-key,
+    // Kyber last-resort) are never read by the app. Older account.json files that still carry those fields load
+    // fine (serde ignores unknown fields), but nothing rewrites an existing file (save_account refuses to overwrite),
+    // so only newly linked devices stop storing them. Receiving PNI-addressed messages would need a relink: only the ACI store exists today.
 }
 
 impl Account {
@@ -95,8 +93,10 @@ pub fn parse_response(raw: &[u8], eof: bool) -> Result<Option<(u16, Vec<u8>)>, E
         let (mut out, mut rest) = (vec![], body);
         loop {
             let Some(p) = rest.windows(2).position(|w| w == b"\r\n") else { return if eof { Err(bad()) } else { Ok(None) } };
-            let n = usize::from_str_radix(std::str::from_utf8(&rest[..p]).map_err(|_| bad())?.split(';').next().unwrap().trim(), 16).map_err(|_| bad())?;
-            if n > 1 << 20 { return Err(bad()); }
+            let sz = std::str::from_utf8(&rest[..p]).map_err(|_| bad())?.split(';').next().unwrap().trim();
+            if sz.is_empty() || sz.len() > 6 || !sz.bytes().all(|c| c.is_ascii_hexdigit()) { return Err(bad()); } // no "+", no 32-bit wrap
+            let n = usize::from_str_radix(sz, 16).map_err(|_| bad())?;
+            if n > 1 << 20 || out.len() + n > 1 << 20 { return Err(bad()); }
             if rest.len() < p + 2 + n + 2 { return if eof { Err(bad()) } else { Ok(None) }; }
             if n == 0 { return Ok(Some((status, out))); }
             out.extend_from_slice(&rest[p + 2..p + 2 + n]);
@@ -133,7 +133,6 @@ pub fn complete_link<R: rand::Rng + rand::CryptoRng>(
     let aci_id = identity(m.aci_identity_key_public.as_ref(), m.aci_identity_key_private.as_ref(), "aci identity")?;
     let pni_id = identity(m.pni_identity_key_public.as_ref(), m.pni_identity_key_private.as_ref(), "pni identity")?;
     let code = m.provisioning_code.clone().filter(|c| !c.is_empty()).ok_or(Error::BadMessage("provisioningCode"))?;
-    let profile_key = m.profile_key.clone().ok_or(Error::BadMessage("profileKey"))?;
     let aci = m.aci.clone().filter(|s| !s.is_empty()).ok_or(Error::BadMessage("aci"))?.to_lowercase();
     let (password, reg, pni_reg) = (alnum(rng, 24), rng.random_range(1..16381u32), rng.random_range(1..16381u32));
     let (req, keys) = link::build(rng, &link::LinkInput {
@@ -156,14 +155,40 @@ pub fn complete_link<R: rand::Rng + rand::CryptoRng>(
         device_id: r.device_id,
         password,
         registration_id: reg,
-        pni_registration_id: pni_reg,
-        profile_key: b(&profile_key),
-        account_entropy_pool: m.account_entropy_pool.clone(),
         aci_identity: b(&aci_id.serialize()),
-        pni_identity: b(&pni_id.serialize()),
         aci_signed_pre_key: b(&keys.aci_signed.serialize()?),
-        pni_signed_pre_key: b(&keys.pni_signed.serialize()?),
         aci_kyber_last_resort: b(&keys.aci_kyber.serialize()?),
-        pni_kyber_last_resort: b(&keys.pni_kyber.serialize()?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_account_file_still_loads_and_drops_unused_secrets() {
+        let old = br#"{"number":null,"aci":"a","pni":"p","device_id":2,"password":"pw","registration_id":5,"pni_registration_id":6,
+            "profile_key":"cGs=","account_entropy_pool":"aep","aci_identity":"i","pni_identity":"j","aci_signed_pre_key":"s",
+            "pni_signed_pre_key":"t","aci_kyber_last_resort":"k","pni_kyber_last_resort":"l"}"#;
+        let a = Account::from_json(old).unwrap();
+        assert_eq!((a.aci.as_str(), a.device_id, a.registration_id), ("a", 2, 5));
+        let out = String::from_utf8(a.to_json()).unwrap(); // a re-serialised Account (a new link) has none of them
+        for gone in ["account_entropy_pool", "profile_key", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
+            assert!(!out.contains(gone), "{gone} still persisted");
+        }
+    }
+
+    #[test]
+    fn chunked_limits() {
+        let r = |b: &[u8]| parse_response(b, true);
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let with = |c: &[u8]| [&head[..], c].concat();
+        assert!(matches!(r(&with(b"3\r\nabc\r\n0\r\n\r\n")), Ok(Some((200, b))) if b == b"abc"));
+        assert!(r(&with(b"100001\r\n")).is_err()); // > 1 MiB
+        assert!(r(&with(b"+3\r\nabc\r\n0\r\n\r\n")).is_err());
+        assert!(r(&with(b"100000000A\r\n")).is_err()); // 1<<32 | 10 (rejected by the digit-count guard; from_str_radix itself errors on overflow)
+        assert!(r(&with(b"\r\n")).is_err());
+        let big = [vec![b'A'; 0], b"80000\r\n".to_vec(), vec![0; 0x80000], b"\r\n".to_vec(), b"80001\r\n".to_vec()].concat();
+        assert!(r(&with(&big)).is_err()); // cumulative cap
+    }
 }
