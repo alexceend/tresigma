@@ -1,0 +1,3 @@
+# peak-heap test uses a global allocator counter; parallel tests inflate it
+[env]
+RUST_TEST_THREADS = "1"
