@@ -52,6 +52,11 @@ pub fn plan(p: &AttachmentPointer) -> Result<(&'static str, Vec<u8>), String> {
     Ok((h, format!("GET {} HTTP/1.0\r\nHost: {h}\r\nUser-Agent: tresigma/0.1\r\nAccept: */*\r\n\r\n", path(p)?).into_bytes()))
 }
 
+/// `GET <path> HTTP/1.0` to a CDN host (profile avatars: `/profiles/...`; `path` must already be charset-checked).
+pub fn get_request(host: &str, path: &str) -> Vec<u8> {
+    format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: tresigma/0.1\r\nAccept: */*\r\n\r\n").into_bytes()
+}
+
 /// Incremental HTTP response reader with a hard body cap. Requires 200 and no chunked encoding (we ask for HTTP/1.0).
 pub struct Http { buf: Vec<u8>, head: bool, want: Option<usize>, cap: usize }
 impl Http {

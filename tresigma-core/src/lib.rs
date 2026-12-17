@@ -20,6 +20,7 @@ pub mod sim_net;
 pub mod link;
 pub mod provisioning;
 pub mod prekeys;
+pub mod profile;
 pub mod receive;
 pub mod send;
 pub mod store;

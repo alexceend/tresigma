@@ -110,6 +110,22 @@ pub struct FakeNet {
     dl: Option<(Vec<u8>, usize)>,
     /// Corrupt the next served blob (tests).
     pub cdn_flip: bool,
+    /// Profile keys of Bob and of our own account (the one the simulated ProvisionMessage carries).
+    pub bob_key: [u8; 32],
+    pub our_key: [u8; 32],
+    /// Receipts our engine sent to Bob, as Bob's own receive path decoded them: (level 1 delivery / 2 read, timestamps).
+    pub bob_rcpts: Vec<(u8, Vec<u64>)>,
+    /// Answer 404 to Bob's profile fetch (a contact without a profile) / serve a WebP avatar nobody can decode.
+    pub bob_no_profile: bool,
+    pub bob_webp: bool,
+    /// Base for the simulated message timestamps (recent, so that read receipts fall inside the engine's window).
+    pub t0: u64,
+}
+pub fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 }
+/// `Content{DataMessage{body, timestamp, profileKey}}` as a real client sends it.
+fn text_with_key(body: &str, ts: u64, key: &[u8]) -> Vec<u8> {
+    use crate::proto::{Content, DataMessage};
+    Content { data_message: Some(DataMessage { body: Some(body.into()), timestamp: Some(ts), profile_key: Some(key.to_vec()), ..Default::default() }), ..Default::default() }.encode_to_vec()
 }
 
 /// Total ADTS stream length in seconds (walks the frame headers).
@@ -137,14 +153,20 @@ impl FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false,
+            bob_key: [0x55; 32], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000,
         };
+        static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
+        static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
+        f.cdn.insert("/profiles/sim-bob".into(), crate::profile::gcm_seal(&f.bob_key, [7; 12], BOB_JPG));
+        f.cdn.insert("/profiles/sim-me".into(), crate::profile::gcm_seal(&f.our_key, [8; 12], ME_JPG));
         block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
-        f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", 1_700_000_000_000));
+        let t0 = f.t0;
+        f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", t0));
         f
     }
 
     /// Bob -> us frame (encrypts with Bob's session).
-    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { self.frame_from(true, &send::text_content(text, ts), ts) }
+    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { let c = text_with_key(text, ts, &self.bob_key); self.frame_from(true, &c, ts) }
 
     /// `bob` (else our phone, device 1 of our ACI) -> us frame for arbitrary unpadded `Content`.
     fn frame_from(&mut self, bob: bool, content: &[u8], ts: u64) -> Vec<u8> {
@@ -178,8 +200,8 @@ impl FakeNet {
                 audio_duration_seconds: voice.then(|| adts_secs(AAC)), ..Default::default()
             };
             self.cdn.insert(format!("/attachments/{id}"), blob);
-            let ts = 1_700_000_001_000 + n as u64 * 1000;
-            let c = Content { data_message: Some(DataMessage { body: (!body.is_empty()).then(|| body.into()), timestamp: Some(ts), attachments: vec![ptr], ..Default::default() }), ..Default::default() }.encode_to_vec();
+            let ts = self.t0 + 1000 + n as u64 * 1000;
+            let c = Content { data_message: Some(DataMessage { body: (!body.is_empty()).then(|| body.into()), timestamp: Some(ts), attachments: vec![ptr], profile_key: Some(self.bob_key.to_vec()), ..Default::default() }), ..Default::default() }.encode_to_vec();
             let f = self.frame_from(true, &c, ts);
             self.extra.push(f);
         }
@@ -195,14 +217,64 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
-    /// Our phone syncs how a 1:1 call with Bob ended.
-    pub fn push_phone_call_event(&mut self, call_id: u64, ts: u64, incoming: bool, accepted: bool, delay: Duration) {
-        use crate::proto::{sync_message::{call_event as ce, CallEvent}, Content, SyncMessage};
+    fn ensure_phone_session(&mut self) {
         if block_on(self.phone.store.session.load_session(&ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap()))).unwrap().is_none() {
             // first phone -> us message: PQXDH against our last-resort keys, like Bob's
             let b = self.our_bundle.clone();
             block_on(process_prekey_bundle(&ProtocolAddress::new(self.our_aci.clone(), b.device_id().unwrap()), &self.phone.local(), &mut self.phone.store.session, &mut self.phone.store.identity, &b, SystemTime::now(), &mut self.rng)).unwrap();
         }
+    }
+
+    /// Bob sends a DELIVERY (`read` false) or READ receipt for our messages `ts`.
+    pub fn push_bob_receipt(&mut self, read: bool, ts: Vec<u64>, delay: Duration) {
+        use crate::proto::{receipt_message::Type, Content, ReceiptMessage};
+        let c = Content { receipt_message: Some(ReceiptMessage { r#type: Some(if read { Type::Read } else { Type::Delivery } as i32), timestamp: ts }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(true, &c, now_ms());
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone sent `text` to `dest` (sync transcript; its DataMessage carries OUR profile key, like a real phone's).
+    pub fn push_phone_sent(&mut self, dest: &str, text: &str, ts: u64, delay: Duration) {
+        use crate::proto::{sync_message::Sent, Content, DataMessage, SyncMessage};
+        self.ensure_phone_session();
+        let sent = Sent { destination_service_id: Some(dest.into()), timestamp: Some(ts), message: Some(DataMessage { body: Some(text.into()), timestamp: Some(ts), profile_key: Some(self.our_key.to_vec()), ..Default::default() }), ..Default::default() };
+        let c = Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, ts);
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone read Bob's messages `ts` (sync Read).
+    pub fn push_phone_read(&mut self, from: &str, ts: Vec<u64>, delay: Duration) {
+        use crate::proto::{sync_message::Read, Content, SyncMessage};
+        self.ensure_phone_session();
+        let c = Content { sync_message: Some(SyncMessage { read: ts.into_iter().map(|t| Read { sender_aci: Some(from.into()), timestamp: Some(t), ..Default::default() }).collect(), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, now_ms());
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone answers a contacts request: a SyncMessage.Contacts pointer to an encrypted (varint | ContactDetails | avatar)* blob on the CDN.
+    pub fn push_phone_contacts(&mut self, contacts: &[(&str, &str)], delay: Duration) {
+        use crate::proto::{attachment_pointer::AttachmentIdentifier as Id, contact_details::Avatar, sync_message::Contacts, AttachmentPointer, ContactDetails, Content, SyncMessage};
+        self.ensure_phone_session();
+        let mut plain = vec![];
+        for (aci, name) in contacts {
+            let d = ContactDetails { aci: Some((*aci).into()), name: Some((*name).into()), avatar: Some(Avatar { content_type: Some("image/jpeg".into()), length: Some(3) }), ..Default::default() };
+            plain.extend_from_slice(&d.encode_length_delimited_to_vec());
+            plain.extend_from_slice(&[1, 2, 3]);
+        }
+        let key: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(7).wrapping_add(1)).collect();
+        let blob = tresigma_media::encrypt(&plain, &key, [9; 16]);
+        let ptr = AttachmentPointer { attachment_identifier: Some(Id::CdnKey("sim-contacts".into())), key: Some(key), size: Some(plain.len() as u32), digest: Some(tresigma_media::digest(&blob).to_vec()), cdn_number: Some(2), ..Default::default() };
+        self.cdn.insert("/attachments/sim-contacts".into(), blob);
+        let c = Content { sync_message: Some(SyncMessage { contacts: Some(Contacts { blob: Some(ptr), complete: Some(true) }), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, now_ms());
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone syncs how a 1:1 call with Bob ended.
+    pub fn push_phone_call_event(&mut self, call_id: u64, ts: u64, incoming: bool, accepted: bool, delay: Duration) {
+        use crate::proto::{sync_message::{call_event as ce, CallEvent}, Content, SyncMessage};
+        self.ensure_phone_session();
         let e = CallEvent {
             conversation_id: Some(uuid_bytes(BOB_ACI)), call_id: Some(call_id), timestamp: Some(ts), r#type: Some(ce::Type::AudioCall as i32),
             direction: Some(if incoming { ce::Direction::Incoming } else { ce::Direction::Outgoing } as i32),
@@ -258,6 +330,7 @@ impl FakeNet {
                 Ok(h) => match h.event {
                     Event::Text { message, new: true, .. } if aci == BOB_ACI => replies.push(message.body),
                     Event::CallLog { call_id, .. } if aci == BOB_ACI => self.bob_calls.push(format!("hangup {call_id}")),
+                    Event::Receipt { level, ts, .. } if aci == BOB_ACI => self.bob_rcpts.push((level, ts)),
                     _ => {}
                 },
                 Err(_) => return (500, vec![]),
@@ -265,6 +338,15 @@ impl FakeNet {
         }
         for t in replies { let f = self.peer_frame(&format!("Recibido: {t}"), ts + 1000); self.out.push_back((Instant::now() + self.reply_delay, f)); }
         (200, json!({"needsSync": aci != our}).to_string().into_bytes())
+    }
+
+    /// `GET /v1/profile/{aci}/{version}`: the version must be the one derived from the account's key (else 404, like the server).
+    fn profile(&self, rest: &str) -> (u16, Vec<u8>) {
+        let (aci, ver) = rest.split_once('/').unwrap_or((rest, ""));
+        let (key, given, family, path) = if aci == BOB_ACI { (self.bob_key, "Bob", "Simulado", "profiles/sim-bob") } else if aci == self.our_aci { (self.our_key, "Yo", "Mismo", "profiles/sim-me") } else { return (404, vec![]) };
+        if (aci == BOB_ACI && self.bob_no_profile) || crate::profile::key_version(&key, aci).as_deref() != Some(ver) { return (404, vec![]); }
+        let j = json!({"name": crate::profile::seal_name(&key, [5; 12], given, family), "avatar": path, "about": null, "capabilities": {}, "badges": []});
+        (200, j.to_string().into_bytes())
     }
 
     fn handle_request(&mut self, r: WebSocketRequestMessage) -> (u16, Vec<u8>) {
@@ -286,6 +368,7 @@ impl FakeNet {
                 let aci = p["/v2/keys/".len()..].split('/').next().unwrap_or_default().to_string();
                 match self.peer_for(&aci).first() { Some(peer) => (200, peer.bundle_json()), None => (404, vec![]) }
             }
+            ("GET", p) if p.starts_with("/v1/profile/") => self.profile(&p["/v1/profile/".len()..]),
             ("PUT", p) if p.starts_with("/v1/messages/") => self.put_messages(&p["/v1/messages/".len()..].to_string(), &body),
             _ => (404, vec![]),
         }
@@ -323,8 +406,9 @@ impl Net for FakeNet {
         let req = String::from_utf8_lossy(request);
         let path = req.split(' ').nth(1).unwrap_or("").to_string();
         self.log.push(format!("CDN {host} {path}"));
-        if !host.ends_with(".signal.org") || !req.starts_with("GET /attachments/") { return Err("TCP connect failed".into()); }
-        let mut r = match self.cdn.get(&path) {
+        let ok = (host.ends_with(".signal.org") && req.starts_with("GET /attachments/")) || (host == "cdn.signal.org" && req.starts_with("GET /profiles/"));
+        if !ok { return Err("TCP connect failed".into()); }
+        let mut r = match self.cdn.get(&path).map(|b| if self.bob_webp && path == "/profiles/sim-bob" { crate::profile::gcm_seal(&self.bob_key, [7; 12], b"RIFF\x10\0\0\0WEBPVP8 ") } else { b.clone() }) {
             Some(b) => format!("HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes().into_iter().chain(b.iter().copied()).collect(),
             None => b"HTTP/1.0 404 Not Found\r\n\r\n".to_vec(),
         };
@@ -360,6 +444,13 @@ mod tests {
         let net = FakeNet::new(&a);
         let mut e = Engine::new(store, a, net);
         e.min_backoff = Duration::ZERO;
+        e.quiet = true; // the older scripts predate profiles/receipts: no background traffic
+        e
+    }
+    fn full_engine(rng: &mut StdRng) -> Engine<MemStorage, FakeNet> {
+        let mut e = engine(rng);
+        e.quiet = false;
+        e.prof_gap = Duration::ZERO;
         e
     }
     fn run_until(e: &mut Engine<MemStorage, FakeNet>, rng: &mut StdRng, mut done: impl FnMut(&Engine<MemStorage, FakeNet>) -> bool) -> Vec<Notice> {
@@ -531,6 +622,168 @@ mod tests {
         assert!(fetch(&mut e, &gone).unwrap_err().contains("404"));
     }
 
+    fn done_profiles(e: &Engine<MemStorage, FakeNet>) -> bool {
+        let ok = |a: &str| e.prof.get(a).is_some_and(|c| c.fetched && !c.name.is_empty() && c.thumb.is_some());
+        ok(BOB_ACI) && ok(&e.acct.aci)
+    }
+
+    #[test]
+    fn profile_names_and_avatars_are_fetched_decrypted_and_cached() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        run_until(&mut e, &mut rng, done_profiles);
+        let b = e.prof.get(BOB_ACI).unwrap();
+        assert_eq!((b.name.as_str(), b.display(), b.key), ("Bob Simulado", Some("Bob Simulado"), Some([0x55; 32])));
+        let t = b.thumb.as_ref().unwrap();
+        assert_eq!((t.w, t.h, t.rgb.len()), (24, 24, 24 * 24 * 3));
+        // our own profile: the key came from the ProvisionMessage (Account.profile_key)
+        assert_eq!(e.prof.get(&e.acct.aci).unwrap().name, "Yo Mismo");
+        // the request path carries the zkgroup key version, avatars come from cdn0 only
+        let ver = crate::profile::key_version(&[0x55; 32], BOB_ACI).unwrap();
+        assert!(e.net.log.contains(&format!("GET /v1/profile/{BOB_ACI}/{ver}")), "{:?}", e.net.log);
+        assert!(e.net.log.contains(&"CDN cdn.signal.org /profiles/sim-bob".to_string()));
+        // everything is cached: no further profile traffic
+        let n = e.net.log.len();
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert!(e.net.log[n..].iter().all(|l| !l.contains("/v1/profile/") && !l.starts_with("CDN")), "{:?}", &e.net.log[n..]);
+        // the cache lives in the Storage, not only in RAM: a fresh ProfileDb over the same files sees it
+        let again = crate::profile::ProfileDb::new(e.store.shared());
+        assert_eq!(again.get(BOB_ACI).unwrap().name, "Bob Simulado");
+    }
+
+    #[test]
+    fn profile_fetches_are_rate_limited() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.prof_gap = Duration::from_secs(3600);
+        for _ in 0..60 { e.tick(&mut rng, 0); }
+        let gets = e.net.log.iter().filter(|l| l.starts_with("GET /v1/profile/")).count();
+        assert_eq!(gets, 1, "one profile per gap, never a burst: {:?}", e.net.log);
+    }
+
+    #[test]
+    fn profile_404_and_undecodable_avatar_fall_back() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.net.bob_no_profile = true;
+        run_until(&mut e, &mut rng, |e| e.prof.get(BOB_ACI).is_some_and(|c| c.fetched) && e.prof.get(&e.acct.aci).is_some_and(|c| c.fetched && (c.thumb.is_some() || c.av_failed)));
+        let b = e.prof.get(BOB_ACI).unwrap();
+        assert_eq!((b.display(), b.thumb.is_none()), (None, true)); // short ACI + initials
+        let mut e = full_engine(&mut rng);
+        e.net.bob_webp = true;
+        run_until(&mut e, &mut rng, |e| e.prof.get(BOB_ACI).is_some_and(|c| c.av_failed) && e.prof.get(&e.acct.aci).is_some_and(|c| c.thumb.is_some()));
+        let b = e.prof.get(BOB_ACI).unwrap();
+        assert_eq!((b.name.as_str(), b.thumb.is_none()), ("Bob Simulado", true));
+        assert!(e.diag().contains("prof="));
+    }
+
+    #[test]
+    fn relinked_less_console_learns_its_own_key_from_the_phones_transcript() {
+        let mut rng = StdRng::from_os_rng();
+        let mut a = link(&mut rng);
+        a.profile_key = None; // an account.json written before the key was kept
+        let store = Store::from_account(MemStorage::default(), &a).unwrap();
+        let net = FakeNet::new(&a);
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e.prof_gap = Duration::ZERO;
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        assert!(e.prof.get(&e.acct.aci).is_none());
+        e.net.push_phone_sent(BOB_ACI, "desde el movil", now_ms(), Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.prof.get(&e.acct.aci).is_some_and(|c| c.name == "Yo Mismo" && c.thumb.is_some()));
+        // the phone's own message shows in Bob's thread, as outgoing
+        assert!(bodies(&e, BOB_ACI).contains(&(true, "desde el movil".to_string())));
+        assert_eq!(e.prof.get(&e.acct.aci).unwrap().key, Some([0x42; 32]));
+    }
+
+    #[test]
+    fn delivery_and_read_receipts_both_directions() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        let first = e.net.t0;
+        run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+        assert_eq!(e.net.bob_rcpts[0], (1, vec![first]), "DELIVERY receipt for Bob's first message");
+        // opening the chat sends READ (and remembers it locally)
+        assert_eq!(e.db.load(BOB_ACI).unwrap()[0].rcpt, 0);
+        e.mark_read(BOB_ACI);
+        run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 2));
+        assert_eq!(e.net.bob_rcpts.last().unwrap(), &(2, vec![first]));
+        assert_eq!(e.db.load(BOB_ACI).unwrap()[0].rcpt, 2);
+        // not twice
+        let n = e.net.bob_rcpts.len();
+        e.mark_read(BOB_ACI);
+        for _ in 0..20 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.bob_rcpts.len(), n);
+        // our message: sent -> delivered -> read, never downgraded
+        let ts = now_ms();
+        e.enqueue(BOB_ACI, "hola", ts);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).iter().any(|m| m.1 == "hola"));
+        let st = |e: &Engine<MemStorage, FakeNet>| e.db.load(BOB_ACI).unwrap().into_iter().find(|m| m.ts == ts).unwrap().rcpt;
+        assert_eq!(st(&e), 0);
+        e.net.push_bob_receipt(false, vec![ts], Duration::ZERO);
+        let n = run_until(&mut e, &mut rng, |e| st(e) == 1);
+        assert!(n.contains(&Notice::Changed));
+        e.net.push_bob_receipt(true, vec![ts], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| st(e) == 2);
+        e.net.push_bob_receipt(false, vec![ts], Duration::ZERO);
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        assert_eq!(st(&e), 2);
+        // receipts are not urgent pushes
+        assert!(e.net.log.iter().any(|l| l.starts_with("PUT /v1/messages/bbbbbbbb")));
+    }
+
+    #[test]
+    fn read_receipts_can_be_switched_off_and_old_messages_are_not_announced() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.rcpt_read = false;
+        run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+        e.mark_read(BOB_ACI);
+        for _ in 0..20 { e.tick(&mut rng, 0); }
+        assert!(e.net.bob_rcpts.iter().all(|r| r.0 == 1), "no READ receipt when receipts.read is off");
+        assert_eq!(e.db.load(BOB_ACI).unwrap()[0].rcpt, 2);
+        // a message from last year is marked locally but never announced
+        let mut e = full_engine(&mut rng);
+        e.net.first = None;
+        e.net.push_peer_text("viejo", 1_700_000_000_000);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        e.mark_read(BOB_ACI);
+        for _ in 0..20 { e.tick(&mut rng, 0); }
+        assert!(e.net.bob_rcpts.iter().all(|r| r.0 == 1));
+        assert_eq!(e.db.load(BOB_ACI).unwrap()[0].rcpt, 2);
+    }
+
+    #[test]
+    fn phone_read_sync_and_receipts_survive_reload() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.rcpt_read = false;
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        let first = e.net.t0;
+        e.net.push_phone_read(BOB_ACI, vec![first], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).unwrap()[0].rcpt == 2);
+        assert!(e.net.bob_rcpts.iter().all(|r| r.0 == 1));
+    }
+
+    #[test]
+    fn contacts_sync_is_requested_once_a_day_and_names_threads() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        let own = format!("PUT /v1/messages/{}", e.acct.aci);
+        run_until(&mut e, &mut rng, |e| e.net.log.contains(&own));
+        // the request is a sync message to our other devices only; a reconnect does not repeat it
+        e.net.drop_next = true;
+        run_until(&mut e, &mut rng, |e| e.net.connects == 2);
+        for _ in 0..20 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.log.iter().filter(|l| **l == own).count(), 1);
+        // the phone answers: its name for Bob wins over the profile name; unknown contacts are not stored
+        e.net.push_phone_contacts(&[(BOB_ACI, "Roberto (móvil)"), ("dddddddd-0000-4000-8000-000000000000", "Nadie")], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.prof.get(BOB_ACI).is_some_and(|c| c.phone == "Roberto (móvil)"));
+        let b = e.prof.get(BOB_ACI).unwrap();
+        assert_eq!(b.display(), Some("Roberto (móvil)"));
+        assert!(e.prof.get("dddddddd-0000-4000-8000-000000000000").is_none());
+    }
+
     #[derive(Default)]
     struct Flaky(MemStorage, Rc<Cell<bool>>);
     impl Storage for Flaky {
@@ -551,6 +804,7 @@ mod tests {
         net.first = None; // no automatic first message
         let mut e = Engine::new(store, a, net);
         e.min_backoff = Duration::ZERO;
+        e.quiet = true;
         while !e.online() { e.tick(&mut rng, 0); }
         for _ in 0..3 { e.tick(&mut rng, 0); } // queue-empty + prekey check
         let acks = e.net.acks.len();
