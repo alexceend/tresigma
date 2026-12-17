@@ -110,7 +110,15 @@ pub struct FakeNet {
     dl: Option<(Vec<u8>, usize)>,
     /// Corrupt the next served blob (tests).
     pub cdn_flip: bool,
+    /// Upload fake (voice notes): which CDN the form names, the session being served, and what was refused.
+    pub up_cdn: u32,
+    up: Option<UpSess>,
+    pub up_forms: u32,
+    /// Raw head of every upload request received (tests assert protocol details on these).
+    pub up_heads: Vec<String>,
 }
+
+struct UpSess { put: bool, want: usize, body: Vec<u8>, resp: Option<Vec<u8>>, key: String }
 
 /// Total ADTS stream length in seconds (walks the frame headers).
 fn adts_secs(d: &[u8]) -> f32 {
@@ -136,7 +144,7 @@ impl FakeNet {
         let mut f = FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
-            log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false,
+            log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
         };
         block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
         f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", 1_700_000_000_000));
@@ -267,6 +275,30 @@ impl FakeNet {
         (200, json!({"needsSync": aci != our}).to_string().into_bytes())
     }
 
+    /// CDN upload endpoint: POST creates (Location), PATCH (cdn3) / PUT (cdn2) takes the blob (see `dl_write`).
+    fn up_open(&mut self, host: &str, req: &str) -> Result<(), String> {
+        let head = req.split("\r\n\r\n").next().unwrap_or("").to_string();
+        self.up_heads.push(head.clone());
+        let mut lines = head.lines();
+        let mut first = lines.next().unwrap_or("").split(' ');
+        let (verb, path) = (first.next().unwrap_or(""), first.next().unwrap_or(""));
+        let hdr = |n: &str| head.lines().skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.trim().to_string()));
+        self.log.push(format!("CDN {host} {verb} {path}"));
+        if host != format!("cdn{}.signal.org", self.up_cdn) || hdr("host").as_deref() != Some(host) || hdr("x-sim-token").as_deref() != Some("t0k") && verb != "PUT" { return Err("TCP connect failed".into()); }
+        let key = path.strip_prefix("/upload/").and_then(|p| p.split(['?', '/']).next()).unwrap_or("").to_string();
+        let resp = |s: &str, extra: &str| Some(format!("HTTP/1.1 {s}\r\n{extra}Content-Length: 0\r\n\r\n").into_bytes());
+        let want: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        self.up = Some(match (verb, self.up_cdn) {
+            ("POST", n) if want == 0 && path.starts_with("/upload/") && (n == 2 || hdr("upload-defer-length").as_deref() == Some("1") && hdr("tus-resumable").as_deref() == Some("1.0.0")) =>
+                UpSess { put: false, want: 0, body: vec![], key: key.clone(), resp: resp("201 Created", &format!("Location: https://{host}/upload/{key}/r1\r\n")) },
+            ("PATCH", 3) if path == format!("/upload/{key}/r1") && hdr("upload-offset").as_deref() == Some("0") && hdr("upload-length").and_then(|v| v.parse().ok()) == Some(want)
+                && hdr("content-type").as_deref() == Some("application/offset+octet-stream") && want > 0 => UpSess { put: true, want, body: vec![], key, resp: None },
+            ("PUT", 2) if path == format!("/upload/{key}/r1") && want > 0 && hdr("content-range") == Some(format!("bytes 0-{}/{want}", want - 1)) => UpSess { put: true, want, body: vec![], key, resp: None },
+            _ => UpSess { put: false, want: 0, body: vec![], key, resp: resp("400 Bad Request", "") },
+        });
+        Ok(())
+    }
+
     fn handle_request(&mut self, r: WebSocketRequestMessage) -> (u16, Vec<u8>) {
         let (verb, path) = (r.verb.unwrap_or_default(), r.path.unwrap_or_default());
         self.log.push(format!("{verb} {path}"));
@@ -285,6 +317,14 @@ impl FakeNet {
             ("GET", p) if p.starts_with("/v2/keys/") => {
                 let aci = p["/v2/keys/".len()..].split('/').next().unwrap_or_default().to_string();
                 match self.peer_for(&aci).first() { Some(peer) => (200, peer.bundle_json()), None => (404, vec![]) }
+            }
+            ("GET", p) if p.starts_with("/v4/attachments/form/upload?uploadLength=") => {
+                self.up_forms += 1;
+                let key = format!("sim-voice-{}", self.up_forms);
+                let n: usize = p.rsplit('=').next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                if n == 0 || n > (8 << 20) { return (413, vec![]); }
+                (200, json!({"cdn": self.up_cdn, "key": key, "headers": {"Host": "storage.sim.example", "x-sim-token": "t0k"},
+                    "signedUploadLocation": format!("https://storage.sim.example/upload/{key}?sig=1")}).to_string().into_bytes())
             }
             ("PUT", p) if p.starts_with("/v1/messages/") => self.put_messages(&p["/v1/messages/".len()..].to_string(), &body),
             _ => (404, vec![]),
@@ -321,6 +361,7 @@ impl Net for FakeNet {
     fn close(&mut self) { self.connected = false; }
     fn dl_open(&mut self, host: &str, request: &[u8]) -> Result<(), String> {
         let req = String::from_utf8_lossy(request);
+        if ["POST ", "PATCH ", "PUT "].iter().any(|m| req.starts_with(m)) { return self.up_open(host, &req); }
         let path = req.split(' ').nth(1).unwrap_or("").to_string();
         self.log.push(format!("CDN {host} {path}"));
         if !host.ends_with(".signal.org") || !req.starts_with("GET /attachments/") { return Err("TCP connect failed".into()); }
@@ -332,14 +373,28 @@ impl Net for FakeNet {
         self.dl = Some((r, 0));
         Ok(())
     }
+    fn dl_write(&mut self, data: &[u8]) -> Result<(), String> {
+        let u = self.up.as_mut().ok_or("connection closed")?;
+        if !u.put || u.resp.is_some() { return Err("unexpected body".into()); }
+        u.body.extend_from_slice(data);
+        if u.body.len() > u.want { return Err("body longer than Content-Length".into()); }
+        if u.body.len() == u.want {
+            let blob = std::mem::take(&mut u.body);
+            let tus = self.up_cdn == 3;
+            u.resp = Some(format!("HTTP/1.1 {}\r\n{}Content-Length: 0\r\n\r\n", if tus { "204 No Content" } else { "200 OK" }, if tus { format!("Upload-Offset: {}\r\nTus-Resumable: 1.0.0\r\n", blob.len()) } else { String::new() }).into_bytes());
+            self.cdn.insert(format!("/attachments/{}", u.key), blob);
+        }
+        Ok(())
+    }
     fn dl_read(&mut self, _ms: i32) -> Result<Option<Vec<u8>>, String> {
+        if let Some(u) = &mut self.up { return Ok(u.resp.take()); }
         let (b, o) = self.dl.as_mut().ok_or("connection closed")?;
         let n = (b.len() - *o).min(16384);
         let c = b[*o..*o + n].to_vec();
         *o += n;
         Ok(Some(c))
     }
-    fn dl_close(&mut self) { self.dl = None; }
+    fn dl_close(&mut self) { self.dl = None; self.up = None; }
 }
 
 #[cfg(test)]
@@ -560,5 +615,72 @@ mod tests {
         assert_eq!(e.net.acks.len(), acks, "no ack while the disk fails");
         assert!(e.warn.contains("recepcion"));
         assert!(e.db.load(BOB_ACI).unwrap().is_empty());
+    }
+
+    /// Voice note out: upload form -> CDN create -> PATCH/PUT -> pointer -> DataMessage to Bob + sync to our phone; Bob can fetch and decrypt it.
+    fn voice_roundtrip(cdn: u32) {
+        use crate::{attach, engine::Dl, upload::{self, Up, UploadJob}};
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.up_cdn = cdn;
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        let plain: Vec<u8> = (0..30_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let mut padded = plain.clone();
+        padded.resize(upload::padded_size(plain.len()), 0);
+        let key: Vec<u8> = (0..64u8).map(|i| i ^ 0x5a).collect();
+        let blob = tresigma_media::encrypt(&padded, &key, [3; 16]);
+        let digest = tresigma_media::digest(&blob);
+        let mut job = UploadJob::new(blob.clone()).unwrap();
+        let (mut steps, mut last_pct) = (0, 0);
+        let form = loop {
+            steps += 1;
+            assert!(steps < 200, "upload does not finish");
+            match job.step(&mut e, 0).unwrap() { Up::Working(p, _) => { assert!(p >= last_pct); last_pct = p; } Up::Done(f) => break f }
+        };
+        assert_eq!((form.cdn, form.key.as_str()), (cdn, "sim-voice-1"));
+        assert!(steps > 5 + blob.len() / 16384, "chunked: {steps} steps for {} bytes", blob.len());
+        let heads = e.net.up_heads.join("\n---\n");
+        assert!(heads.contains(&format!("Host: cdn{cdn}.signal.org")) && !heads.contains("storage.sim.example"), "{heads}");
+        let ts = now_ms();
+        let ptr = upload::pointer(&form, "audio/mpeg", &key, &digest, plain.len() as u32, 1.9, vec![10, 20, 30], ts, [1; 16]);
+        e.enqueue_att(BOB_ACI, &ptr, ts);
+        let n = run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).unwrap().iter().any(|m| m.ts == ts));
+        assert!(n.contains(&Notice::Sent(ts)));
+        // what Bob received is exactly our pointer; our history line carries it too
+        let bob = e.net.bob.db.load(&e.acct.aci).unwrap();
+        let got = attach::parse(bob.last().unwrap().att.as_ref().expect("Bob got an attachment")).unwrap();
+        assert_eq!((got.content_type.as_deref(), got.flags, got.cdn_number, got.size, got.digest.as_deref(), got.upload_timestamp), (Some("audio/mpeg"), Some(1), Some(cdn), Some(30_000), Some(&digest[..]), Some(ts)));
+        assert_eq!(attach::kind(&got), attach::Kind::Voice);
+        let mine = e.db.load(BOB_ACI).unwrap().pop().unwrap();
+        assert!(mine.outgoing && mine.body.is_empty() && attach::parse(mine.att.as_ref().unwrap()).unwrap() == got);
+        // our other device got the transcript
+        assert!(e.net.log.iter().any(|l| l.starts_with("PUT /v1/messages/") && l.ends_with(&e.acct.aci)), "{:?}", e.net.log);
+        // Bob downloads the blob like any attachment and gets the audio back
+        e.dl_start(&got).unwrap();
+        let mut b = loop { match e.dl_step(0).unwrap() { Dl::Done(b) => break b, Dl::Progress(..) => {} } };
+        assert_eq!(b, blob);
+        tresigma_media::decrypt_in_place(&mut b, got.key.as_ref().unwrap(), got.digest.as_ref().unwrap(), got.size.unwrap()).unwrap();
+        assert_eq!(b, plain);
+    }
+    #[test]
+    fn voice_note_upload_and_send_cdn3() { voice_roundtrip(3); }
+    #[test]
+    fn voice_note_upload_and_send_cdn2() { voice_roundtrip(2); }
+
+    #[test]
+    fn upload_failures_are_reported() {
+        use crate::upload::UploadJob;
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        // CDN of the form is not reachable (wrong host in the fake): the TCP error surfaces, nothing is stored
+        e.net.up_cdn = 3;
+        let mut job = UploadJob::new(vec![1; 100]).unwrap();
+        e.net.up_cdn = 2; // the form will say cdn 2, but the fake expects cdn 3 hosts: simulate by flipping after the form
+        job.step(&mut e, 0).unwrap();
+        e.net.up_cdn = 3;
+        let err = (0..6).find_map(|_| job.step(&mut e, 0).err()).expect("fails");
+        assert!(err.contains("TCP"), "{err}");
+        assert!(UploadJob::new(vec![]).is_err() && UploadJob::new(vec![0; crate::upload::MAX_BLOB + 1]).is_err());
     }
 }

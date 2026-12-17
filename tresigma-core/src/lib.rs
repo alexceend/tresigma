@@ -23,6 +23,7 @@ pub mod prekeys;
 pub mod receive;
 pub mod send;
 pub mod store;
+pub mod upload;
 pub mod wire;
 
 #[derive(Debug)]

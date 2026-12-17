@@ -41,6 +41,16 @@ pub fn sync_sent_content(dest_aci: &str, body: &str, ts: u64) -> Vec<u8> {
     Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
 }
 
+/// Unpadded `Content{DataMessage{attachments:[ptr]}}` (voice note: no body).
+pub fn att_content(ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> {
+    Content { data_message: Some(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }), ..Default::default() }.encode_to_vec()
+}
+/// Transcript of `att_content` for our other devices.
+pub fn sync_sent_att(dest_aci: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> {
+    let sent = Sent { destination_service_id: Some(dest_aci.into()), timestamp: Some(ts), message: Some(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }), ..Default::default() };
+    Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingMessage {

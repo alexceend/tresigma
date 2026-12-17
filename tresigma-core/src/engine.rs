@@ -26,6 +26,8 @@ pub trait Net {
     /// Wait up to `ms` for response bytes: `None` = nothing yet, `Some(empty)` = the server closed the connection.
     fn dl_read(&mut self, ms: i32) -> Result<Option<Vec<u8>>, String>;
     fn dl_close(&mut self);
+    /// Write more bytes to the CDN connection opened by `dl_open` (uploads; `dl_open`'s request carries only the head).
+    fn dl_write(&mut self, _data: &[u8]) -> Result<(), String> { Err("subida no soportada".into()) }
 }
 
 pub enum Dl {
@@ -47,7 +49,7 @@ pub enum Notice {
 }
 
 /// `raw` = ready-made `Content` (call replies): sent to `dest` only, no history line, no sync copy.
-struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>> }
+struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
 
 fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
@@ -152,8 +154,15 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn dl_cancel(&mut self) { if self.dl.take().is_some() { self.net.dl_close(); } }
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
-        self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0, raw: None });
+        self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, att: None });
     }
+
+    /// A voice note whose blob is already uploaded: sent to `dest`, mirrored to our other devices and logged with its pointer.
+    pub fn enqueue_att(&mut self, dest: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) {
+        self.outbox.push_back(Out { dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, att: Some(ptr.encode_to_vec()) });
+    }
+    /// One REST request over the authenticated socket (used for the attachment upload form).
+    pub fn rest(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { self.request(verb, path, body) }
 
     fn drop_conn(&mut self, why: String) {
         self.up = false;
@@ -215,7 +224,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                            self.outbox.push_back(Out { dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r) });
+                            self.outbox.push_back(Out { dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), att: None });
                         }
                         n.push(Notice::IncomingCall { from, call_id, video, declined });
                         n.push(Notice::Changed);
@@ -274,6 +283,16 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     fn send_one<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &Out) -> Result<(), String> {
         let own = self.acct.aci.clone();
+        if let Some(a) = &o.att {
+            let ptr = attach::parse(a).ok_or("adjunto invalido")?;
+            if o.dest == own {
+                self.deliver(rng, &own, &send::sync_sent_att(&own, &ptr, o.ts), o.ts, true)?;
+            } else if self.deliver(rng, &o.dest, &send::att_content(&ptr, o.ts), o.ts, false)? {
+                if let Err(e) = self.deliver(rng, &own, &send::sync_sent_att(&o.dest, &ptr, o.ts), o.ts, true) { self.warn = format!("sync: {e}"); }
+            }
+            self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: String::new(), att: Some(a.clone()), call: None }).map_err(es)?;
+            return Ok(());
+        }
         if let Some(raw) = &o.raw {
             self.deliver(rng, &o.dest, raw, o.ts, false)?;
             return Ok(());
