@@ -1,6 +1,9 @@
 //! tresigma: one app. No account.json -> link screen (provisioning websocket + QR) -> conversation list/chat.
 //! Release builds contain no simulation code; `--features sim-primary` replaces the phone and chat.signal.org with in-process fakes
 //! (state in sdmc:/3ds/tresigma-sim, wiped at start) and plays a scripted session that dumps screenshots.
+#![feature(allocator_api)]
+mod audio;
+mod media;
 mod net;
 mod real;
 mod ui;
@@ -52,6 +55,10 @@ mod simdemo {
             if let Ok(mut f) = std::fs::File::create(format!("{DIR}/ui/{name}_{suf}.raw")) { let _ = f.write_all(buf); }
         }
     }
+    fn att_text(s: &ui::backend::AttStatus) -> String {
+        use ui::backend::AttStatus::*;
+        match s { Idle => "idle".into(), Busy(t) | Err(t) => t.clone(), Image(i) => format!("image {}x{}", i.w, i.h), Audio { paused, pos_ms, .. } => format!("audio paused={paused} pos={}s", pos_ms / 1000) }
+    }
     fn log(s: &str) {
         let _ = std::fs::create_dir_all(format!("{DIR}/ui"));
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{DIR}/ui/log.txt")) { let _ = writeln!(f, "{s}"); }
@@ -62,6 +69,7 @@ mod simdemo {
         let (mut stage, mut sf, mut frames, mut hold, mut touch) = (0u32, 0u32, 0u32, 0u32, (0, 0));
         let (mut peak, mut min_free) = (0, u32::MAX);
         let mut last_url = None;
+        let mut last_att = String::new();
         // "Hola ñá": shift H o l a space ñ á (key centres of the touch keyboard), then Enviar
         let taps = [(24, 187), (192, 155), (272, 123), (288, 155), (32, 155), (150, 219), (208, 91), (16, 91)];
         loop {
@@ -69,6 +77,7 @@ mod simdemo {
             let mut inp = ui::read_input(hid);
             let mut snap = None;
             let mut tap = None;
+            let mut press: Option<KeyPad> = None;
             sf += 1;
             frames += 1;
             let threads = app.be.list_threads();
@@ -83,10 +92,23 @@ mod simdemo {
                 2 if sf == 120 => { snap = Some("4_keyboard"); }
                 2 if sf == 130 => { tap = Some((290, 219)); stage = 3; sf = 0; } // Enviar
                 3 if sf > 10 && app.be.status().starts_with("No enviado") => { log("send failed"); break; }
-                3 if app.be.messages(1).len() >= 3 && sf > 30 => { snap = Some("5_chat_sent_received"); stage = 4; sf = 0; }
-                4 if sf == 20 => { break; }
+                3 if app.be.messages(1).len() >= 5 && sf > 30 => { snap = Some("5_chat_sent_received"); stage = 4; sf = 0; }
+                4 if sf == 10 => { snap = Some("6_chat_attach"); }
+                4 if sf == 14 => { press = Some(KeyPad::Y); } // select the photo
+                4 if sf == 20 => { press = Some(KeyPad::X); stage = 5; sf = 0; log("open photo"); }
+                5 if app.scr == ui::Scr::Viewer && sf > 6 => { snap = Some("7_viewer"); stage = 6; sf = 0; }
+                6 if sf == 10 => { press = Some(KeyPad::B); }
+                6 if sf == 20 => { snap = Some("8_chat_thumb"); press = Some(KeyPad::Y); }
+                6 if sf == 26 => { press = Some(KeyPad::X); stage = 7; sf = 0; log("open voice"); } // voice note
+                7 if matches!(app.be.att_status(), ui::backend::AttStatus::Audio { pos_ms, .. } if pos_ms > 2500) => { snap = Some("9_voice_playing"); press = Some(KeyPad::X); stage = 8; sf = 0; } // X again = pause
+                8 if sf == 20 => { snap = Some("10_voice_paused"); }
+                8 if sf == 60 => { break; }
+                5 | 7 if sf > 60 * 60 => { log("attachment stage timeout"); break; }
                 _ => {}
             }
+            if let Some(k) = press { inp.down |= k; }
+            let st = format!("{}", att_text(&app.be.att_status()));
+            if st != last_att { log(&format!("frame {frames}: att {st}")); last_att = st; }
             if let Some(t) = tap { touch = t; hold = 3; inp.tdown = true; }
             if hold > 0 { hold -= 1; inp.touch = Some(touch); inp.held |= KeyPad::TOUCH; }
             if frames > 60 * 240 { log(&format!("timeout in stage {stage}; status {}", app.be.status())); break; }

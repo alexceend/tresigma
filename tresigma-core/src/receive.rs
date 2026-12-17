@@ -128,22 +128,29 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
     Ok(Ok((sender.name().to_string(), u32::from(sender.device_id()), plain)))
 }
 
+/// Body and the first attachment pointer (shortcut: extra attachments of a message are dropped). None = nothing to show.
+fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>>)> {
+    let att = d.attachments.first().map(|a| a.encode_to_vec());
+    let body = d.body.clone().unwrap_or_default();
+    (!body.is_empty() || att.is_some()).then_some((body, att))
+}
+
 /// Parsed `Content`: (thread, outgoing, body, timestamp), or why it is ignored.
-fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<(String, bool, String, u64), &'static str> {
+fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<(String, bool, String, u64, Option<Vec<u8>>), &'static str> {
     let c = Content::decode(&*unpad(plain).map_err(|_| "bad padding")?).map_err(|_| "bad Content protobuf")?;
     if let Some(d) = c.data_message {
         if d.group_v2.is_some() { return Err("group message"); }
-        let Some(body) = d.body.filter(|b| !b.is_empty()) else { return Err("data message without text") };
-        return Ok((sender.to_string(), false, body, d.timestamp.unwrap_or(env_ts)));
+        let (body, att) = text_and_att(&d).ok_or("data message without text")?;
+        return Ok((sender.to_string(), false, body, d.timestamp.unwrap_or(env_ts), att));
     }
     if let Some(SyncMessage { sent: Some(sent), .. }) = c.sync_message {
         // only our own account may speak sync, and never our own device
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
         let m = sent.message.unwrap_or_default();
         if m.group_v2.is_some() { return Err("group sync transcript"); }
-        let Some(body) = m.body.filter(|b| !b.is_empty()) else { return Err("sync transcript without text") };
+        let (body, att) = text_and_att(&m).ok_or("sync transcript without text")?;
         let dest = svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?;
-        return Ok((dest, true, body, sent.timestamp.or(m.timestamp).unwrap_or(env_ts)));
+        return Ok((dest, true, body, sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att));
     }
     Err(if c.sync_message.is_some() { "other sync message" } else if c.receipt_message.is_some() { "receipt" } else if c.typing_message.is_some() { "typing" } else { "unsupported content" })
 }
@@ -176,11 +183,40 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain))) => match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
             Err(why) => done(Event::Ignored(why)),
-            Ok((thread, outgoing, body, ts)) => {
-                let message = Message { ts, outgoing, body };
+            Ok((thread, outgoing, body, ts, att)) => {
+                let message = Message { ts, outgoing, body, att };
                 let new = db.append(&thread, &message)?;
                 done(Event::Text { thread, sender, sender_device: dev, message, new })
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{attachment_pointer::AttachmentIdentifier, AttachmentPointer, DataMessage};
+    fn ctx() -> Ctx<'static> { Ctx { aci: "me", device_id: 2, trust_roots: &[], now: SystemTime::now() } }
+    fn att_content(body: Option<&str>) -> Vec<u8> {
+        let a = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), flags: Some(1), ..Default::default() };
+        let d = DataMessage { body: body.map(Into::into), timestamp: Some(5), attachments: vec![a.clone(), a], ..Default::default() };
+        crate::store::pad(Content { data_message: Some(d), ..Default::default() }.encode_to_vec())
+    }
+    #[test]
+    fn attachment_only_message_is_kept_with_first_pointer() {
+        let (thread, out, body, ts, att) = interpret(&ctx(), "bob", 1, 9, att_content(None)).unwrap();
+        assert_eq!((thread.as_str(), out, body.as_str(), ts), ("bob", false, "", 5));
+        let p = crate::attach::parse(&att.unwrap()).unwrap();
+        assert_eq!((p.flags, p.attachment_identifier), (Some(1), Some(AttachmentIdentifier::CdnKey("k".into()))));
+        assert!(interpret(&ctx(), "bob", 1, 9, crate::store::pad(Content { data_message: Some(DataMessage::default()), ..Default::default() }.encode_to_vec())).is_err());
+    }
+    #[test]
+    fn message_db_keeps_pointer() {
+        let t = crate::e2e::Tmp::new("attdb");
+        let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
+        assert!(db.append("t", &Message { ts: 1, outgoing: false, body: "".into(), att: Some(vec![1, 2, 3]) }).unwrap());
+        db.append("t", &Message { ts: 2, outgoing: true, body: "x".into(), att: None }).unwrap();
+        let v = db.load("t").unwrap();
+        assert_eq!((v[0].att.clone(), v[1].att.clone(), v[1].body.as_str()), (Some(vec![1, 2, 3]), None, "x"));
     }
 }

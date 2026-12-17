@@ -10,6 +10,10 @@ extern "C" {
     pub fn ts_read(b: *mut c_uchar, n: c_int, timeout_ms: c_int) -> c_int;
     pub fn ts_write(b: *const c_uchar, n: c_int) -> c_int;
     pub fn ts_close();
+    pub fn tc_connect(h: c_int, host: *const c_char, ca: *const c_uchar, calen: c_uint) -> c_int;
+    pub fn tc_read(h: c_int, b: *mut c_uchar, n: c_int, timeout_ms: c_int) -> c_int;
+    pub fn tc_write(h: c_int, b: *const c_uchar, n: c_int) -> c_int;
+    pub fn tc_close(h: c_int);
     fn ts_err() -> *const c_char;
 }
 pub static CA: &[u8] = include_bytes!("../signal_root_ca.der");
@@ -146,6 +150,23 @@ impl Net for TlsNet {
     }
     fn send(&mut self, f: &[u8]) -> R<()> { self.ws.as_ref().ok_or("connection closed")?.send(2, f) }
     fn close(&mut self) { if self.ws.take().is_some() { unsafe { ts_close() } } }
+    // CDN download on TLS slot 1 (the websocket keeps slot 0).
+    fn dl_open(&mut self, host: &str, request: &[u8]) -> R<()> {
+        let h = format!("{host}\0");
+        if unsafe { tc_connect(1, h.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { return Err(tls_err()); }
+        if unsafe { tc_write(1, request.as_ptr(), request.len() as c_int) } != 0 { let e = tls_err(); unsafe { tc_close(1) }; return Err(e); }
+        Ok(())
+    }
+    fn dl_read(&mut self, ms: i32) -> R<Option<Vec<u8>>> {
+        let mut b = vec![0u8; 8192];
+        let n = unsafe { tc_read(1, b.as_mut_ptr(), b.len() as c_int, ms) };
+        match n {
+            0 => Ok(None),
+            n if n > 0 => { b.truncate(n as usize); Ok(Some(b)) }
+            _ => { let e = tls_err(); if e == "connection closed" { Ok(Some(vec![])) } else { Err(e) } }
+        }
+    }
+    fn dl_close(&mut self) { unsafe { tc_close(1) } }
 }
 
 /// Fresh TLS connection (any open socket is closed first), one HTTP/1.1 request, read to close. Only for `PUT /v1/devices/link`.

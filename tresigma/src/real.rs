@@ -2,11 +2,13 @@
 //! blocking step (TLS connect, link PUT, one send), always after telling the UI what is about to happen.
 //! Phases: Link (provisioning websocket, QR regenerated on close/timeout) -> Run (`engine::Engine` on the authenticated socket).
 use crate::net::*;
-use crate::ui::backend::{Backend, Msg, Thread};
+use crate::media::Media;
+use crate::ui::backend::{AttInfo, AttStatus, Backend, Msg, Thread};
 use rand::rngs::OsRng;
 use rand_core::TryRngCore as _;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::{Duration, Instant, SystemTime}};
 use tresigma_core::{
+    attach,
     engine::{Engine, Notice},
     flow::{self, Account},
     provisioning::ProvisioningCipher,
@@ -177,6 +179,7 @@ pub struct RealBackend {
     err: Option<String>,
     last_ts: u64,
     status: String,
+    media: Media,
 }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
@@ -201,7 +204,7 @@ fn open_engine(dir: &str, a: Account) -> Result<Eng, String> {
     // account.json is written first; the protocol store is created from it on first run (or after a crash in between).
     let store = Store::open(fs()).or_else(|_| Store::from_account(fs(), &a)).map_err(|e| format!("almacen: {e}"))?;
     #[cfg(feature = "sim-primary")]
-    let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
+    let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.with_attachments(); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
     #[cfg(not(feature = "sim-primary"))]
     let net = TlsNet::new(tresigma_core::engine::ws_path(&a));
     Ok(Engine::new(store, a, net))
@@ -216,7 +219,7 @@ impl RealBackend {
             Some(Err(_)) => (Phase::Dead("account.json ilegible (no se toca)".into()), String::new()),
             Some(Ok(a)) => { let own = a.aci.clone(); match open_engine(dir, a) { Ok(e) => (Phase::Run(Box::new(e)), own), Err(e) => (Phase::Dead(e), own) } }
         };
-        let be = RealBackend { dir, phase, db, ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own, pending: vec![], err: None, last_ts: 0, status: String::new() };
+        let be = RealBackend { dir, phase, db, ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own, pending: vec![], err: None, last_ts: 0, status: String::new(), media: Media::new() };
         for (aci, last) in be.db.threads().unwrap_or_default() { be.read.borrow_mut().insert(aci, last.ts); }
         be
     }
@@ -249,16 +252,22 @@ impl RealBackend {
 impl Backend for RealBackend {
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), last: last.body.replace('\n', " "), ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+            id: self.id(&aci), name: self.name(&aci), last: if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
         }).collect()
     }
     fn messages(&self, id: u32) -> Vec<Msg> {
         let Some(aci) = self.aci(id) else { return vec![] };
         let all = self.db.load(&aci).unwrap_or_default();
         if let Some(t) = all.iter().filter(|m| !m.outgoing).map(|m| m.ts).max() { self.read.borrow_mut().insert(aci.clone(), t); }
-        all.into_iter().map(|m| (m.outgoing, m.body, m.ts))
-            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| (true, p.1.clone(), p.2)))
-            .map(|(from_me, text, ts)| Msg { from_me, text, ts: ts / 1000 }).collect()
+        all.into_iter().map(|m| {
+            let att = m.att.as_deref().and_then(attach::parse).map(|p| AttInfo {
+                kind: attach::kind(&p), dur_ms: attach::dur_ms(&p), bars: attach::bars(p.audio_waveform.as_deref().unwrap_or(&[]), 40),
+                w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(),
+            });
+            Msg { from_me: m.outgoing, text: m.body, ts: m.ts / 1000, att, ms: m.ts }
+        })
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { from_me: true, text: p.1.clone(), ts: p.2 / 1000, att: None, ms: p.2 }))
+            .collect()
     }
     fn send_text(&mut self, id: u32, text: &str) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
@@ -266,6 +275,17 @@ impl Backend for RealBackend {
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
     }
+    fn att_open(&mut self, id: u32, ts: u64) {
+        let Some(aci) = self.aci(id) else { return };
+        let p = self.db.load(&aci).unwrap_or_default().into_iter().find(|m| m.ts == ts).and_then(|m| m.att).and_then(|a| attach::parse(&a));
+        if let Some(p) = p { self.media.open(ts, p); }
+    }
+    fn att_toggle(&mut self) { self.media.toggle(); }
+    fn att_stop(&mut self) {
+        let e = if let Phase::Run(e) = &mut self.phase { Some(&mut **e) } else { None };
+        self.media.stop(e);
+    }
+    fn att_status(&self) -> AttStatus { self.media.status() }
     fn status(&self) -> String { self.status.clone() }
     fn link_url(&self) -> Option<String> { if let Phase::Link(l) = &self.phase { l.url.clone() } else { None } }
     fn linked(&self) -> bool { !matches!(self.phase, Phase::Link(_)) }
@@ -285,6 +305,7 @@ impl Backend for RealBackend {
                 }
             },
             Phase::Run(e) => {
+                changed |= self.media.tick(Some(&mut **e));
                 for n in e.tick(&mut OsRng.unwrap_err(), 0) {
                     match n {
                         Notice::Changed => changed = true,

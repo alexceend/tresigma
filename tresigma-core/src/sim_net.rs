@@ -97,6 +97,20 @@ pub struct FakeNet {
     pub acks: Vec<u64>,
     pub uploaded: (usize, usize),
     pub connects: u32,
+    /// Frames delivered right after Bob's first text (see `with_attachments`).
+    extra: Vec<Vec<u8>>,
+    /// CDN fake: path -> encrypted blob; the response being streamed to the current download.
+    cdn: HashMap<String, Vec<u8>>,
+    dl: Option<(Vec<u8>, usize)>,
+    /// Corrupt the next served blob (tests).
+    pub cdn_flip: bool,
+}
+
+/// Total ADTS stream length in seconds (walks the frame headers).
+fn adts_secs(d: &[u8]) -> f32 {
+    let (mut o, mut n) = (0, 0u32);
+    while o + 7 <= d.len() { let l = ((d[o + 3] & 3) as usize) << 11 | (d[o + 4] as usize) << 3 | (d[o + 5] >> 5) as usize; if l < 7 { break; } o += l; n += 1; }
+    n as f32 * 1024.0 / 44100.0
 }
 
 impl FakeNet {
@@ -116,7 +130,7 @@ impl FakeNet {
         let mut f = FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
-            log: vec![], acks: vec![], uploaded: (0, 0), connects: 0,
+            log: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false,
         };
         block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
         f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", 1_700_000_000_000));
@@ -124,16 +138,43 @@ impl FakeNet {
     }
 
     /// Bob -> us frame (encrypts with Bob's session).
-    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> {
+    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { self.peer_content_frame(&send::text_content(text, ts), ts) }
+
+    fn peer_content_frame(&mut self, content: &[u8], ts: u64) -> Vec<u8> {
         let (our, dev) = (self.our_aci.clone(), self.our_dev);
         let local = self.bob.local();
-        let body = send::encrypt(&mut self.bob.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], &send::text_content(text, ts), ts, SystemTime::now()).unwrap();
+        let body = send::encrypt(&mut self.bob.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], content, ts, SystemTime::now()).unwrap();
         let ty = if body.messages[0].r#type == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet };
         self.next_id += 1;
         msg_frame(&Envelope {
             r#type: Some(ty as i32), source_service_id: Some(BOB_ACI.into()), source_device_id: Some(1), destination_service_id: Some(our),
             client_timestamp: Some(ts), content: Some(B64.decode(&body.messages[0].content).unwrap()), ..Default::default()
         }, self.next_id)
+    }
+
+    /// Bob also sends an encrypted JPEG (640x480) and an AAC voice note (reusing tresigma-audio's Android clip); the blobs are served by the fake CDN.
+    pub fn with_attachments(&mut self) {
+        use crate::proto::{attachment_pointer::AttachmentIdentifier as Id, AttachmentPointer, Content, DataMessage};
+        static JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
+        static AAC: &[u8] = include_bytes!("../../tresigma-audio/assets/android.aac");
+        let key: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(11).wrapping_add(5)).collect();
+        for (n, (plain, ct, flags, body)) in [(JPG, "image/jpeg", 0, "Mira esta foto"), (AAC, "audio/aac", 1, "")].into_iter().enumerate() {
+            let blob = tresigma_media::encrypt(&{ let mut p = plain.to_vec(); p.resize(p.len().div_ceil(1000) * 1000, 0); p }, &key, [n as u8 + 1; 16]);
+            let id = format!("sim-attachment-{n}");
+            let voice = flags == 1;
+            let ptr = AttachmentPointer {
+                attachment_identifier: Some(Id::CdnKey(id.clone())), content_type: Some(ct.into()), key: Some(key.clone()), size: Some(plain.len() as u32),
+                digest: Some(tresigma_media::digest(&blob).to_vec()), flags: Some(flags), cdn_number: Some(2),
+                width: (!voice).then_some(640), height: (!voice).then_some(480),
+                audio_waveform: voice.then(|| (0..64u32).map(|i| (40.0 + 200.0 * ((i as f32 * 0.37).sin() * (i as f32 * 0.11).cos()).abs()) as u8).collect()),
+                audio_duration_seconds: voice.then(|| adts_secs(AAC)), ..Default::default()
+            };
+            self.cdn.insert(format!("/attachments/{id}"), blob);
+            let ts = 1_700_000_001_000 + n as u64 * 1000;
+            let c = Content { data_message: Some(DataMessage { body: (!body.is_empty()).then(|| body.into()), timestamp: Some(ts), attachments: vec![ptr], ..Default::default() }), ..Default::default() }.encode_to_vec();
+            let f = self.peer_content_frame(&c, ts);
+            self.extra.push(f);
+        }
     }
 
     /// Queue an extra Bob message (tests).
@@ -217,6 +258,7 @@ impl Net for FakeNet {
         self.connected = true;
         self.connects += 1;
         if let Some(f) = self.first.take() { self.out.push_back((Instant::now() + self.first_delay, f)); }
+        for f in std::mem::take(&mut self.extra) { self.out.push_back((Instant::now() + self.first_delay, f)); }
         self.out.push_back((Instant::now(), request_frame("/api/v1/queue/empty", 2)));
         Ok(())
     }
@@ -237,6 +279,27 @@ impl Net for FakeNet {
         Ok(())
     }
     fn close(&mut self) { self.connected = false; }
+    fn dl_open(&mut self, host: &str, request: &[u8]) -> Result<(), String> {
+        let req = String::from_utf8_lossy(request);
+        let path = req.split(' ').nth(1).unwrap_or("").to_string();
+        self.log.push(format!("CDN {host} {path}"));
+        if !host.ends_with(".signal.org") || !req.starts_with("GET /attachments/") { return Err("TCP connect failed".into()); }
+        let mut r = match self.cdn.get(&path) {
+            Some(b) => format!("HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes().into_iter().chain(b.iter().copied()).collect(),
+            None => b"HTTP/1.0 404 Not Found\r\n\r\n".to_vec(),
+        };
+        if self.cdn_flip && r.len() > 100 { let n = r.len() - 40; r[n] ^= 1; } // tampered blob (tests)
+        self.dl = Some((r, 0));
+        Ok(())
+    }
+    fn dl_read(&mut self, _ms: i32) -> Result<Option<Vec<u8>>, String> {
+        let (b, o) = self.dl.as_mut().ok_or("connection closed")?;
+        let n = (b.len() - *o).min(16384);
+        let c = b[*o..*o + n].to_vec();
+        *o += n;
+        Ok(Some(c))
+    }
+    fn dl_close(&mut self) { self.dl = None; }
 }
 
 #[cfg(test)]
@@ -354,6 +417,38 @@ mod tests {
         ticks(&mut e, &mut rng, 5);
         assert_eq!(e.status_text(), "Sin red");
         run_until(&mut e, &mut rng, |e| e.online());
+    }
+
+    #[test]
+    fn attachments_received_downloaded_decrypted() {
+        use crate::{attach, engine::Dl};
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.with_attachments();
+        run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).map_or(0, |m| m.len()) == 3);
+        let m = e.db.load(BOB_ACI).unwrap();
+        let (img, voice) = (attach::parse(m[1].att.as_ref().unwrap()).unwrap(), attach::parse(m[2].att.as_ref().unwrap()).unwrap());
+        assert_eq!((attach::kind(&img), attach::kind(&voice), m[1].body.as_str()), (attach::Kind::Image, attach::Kind::Voice, "Mira esta foto"));
+        assert!(attach::dur_ms(&voice) > 8000 && voice.audio_waveform.as_ref().unwrap().len() == 64);
+        let fetch = |e: &mut Engine<MemStorage, FakeNet>, p: &crate::proto::AttachmentPointer| {
+            e.dl_start(p).unwrap();
+            loop { match e.dl_step(0) { Ok(Dl::Done(b)) => return Ok(b), Ok(Dl::Progress(..)) => {}, Err(x) => return Err(x) } }
+        };
+        let mut blob = fetch(&mut e, &img).unwrap();
+        tresigma_media::decrypt_in_place(&mut blob, img.key.as_ref().unwrap(), img.digest.as_ref().unwrap(), img.size.unwrap()).unwrap();
+        let i = tresigma_media::decode(&blob, tresigma_media::Target::Fit(400, 240)).unwrap();
+        assert_eq!((i.w, i.h), (320, 240));
+        let mut blob = fetch(&mut e, &voice).unwrap();
+        tresigma_media::decrypt_in_place(&mut blob, voice.key.as_ref().unwrap(), voice.digest.as_ref().unwrap(), voice.size.unwrap()).unwrap();
+        assert_eq!(attach::sniff(&blob, "audio/aac"), Some(attach::Fmt::Adts));
+        assert!(e.net.log.iter().any(|l| l == "CDN cdn2.signal.org /attachments/sim-attachment-1"));
+        // tampered blob is rejected by the digest, unknown path by the 404
+        e.net.cdn_flip = true;
+        let mut blob = fetch(&mut e, &img).unwrap();
+        assert!(tresigma_media::decrypt_in_place(&mut blob, img.key.as_ref().unwrap(), img.digest.as_ref().unwrap(), img.size.unwrap()).is_err());
+        let mut gone = img.clone();
+        gone.attachment_identifier = Some(crate::proto::attachment_pointer::AttachmentIdentifier::CdnKey("nope".into()));
+        assert!(fetch(&mut e, &gone).unwrap_err().contains("404"));
     }
 
     #[derive(Default)]
