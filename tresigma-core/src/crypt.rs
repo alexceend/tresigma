@@ -1,0 +1,406 @@
+//! Encryption at rest (Molly-style "passphrase lock"): a random 32-byte data key is wrapped under an Argon2id key derived from the
+//! passphrase; every file goes through ChaCha20-Poly1305 with a random nonce and its logical path as AAD (no file swapping).
+//!
+//! `keys` header (plaintext file): "TSK1" | ver 1 | m_kib u32 | t u32 | salt[16] | nonce[12] | wrap(data key) [48]; the first 29 bytes
+//! (magic..salt) are the AAD of the wrap, so weakening the KDF parameters fails authentication.
+//! File: ver 1 | nonce[12] | ciphertext+tag. AAD = "tresigma/file/v1\0" + path (a trailing ".tmp" is stripped: `put` writes X.tmp then renames).
+//!
+//! NOT covered (documented limits): rollback of a file to an older valid version and deletion of files are not detected; file names
+//! and sizes (contact ACIs under msg/ ses/ rid/) stay in clear; `settings` and `unlock_fails` are deliberately plain (see `PLAIN`).
+use crate::store::Storage;
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, ChaCha20Poly1305, Key, Nonce};
+use rand::{rngs::OsRng, TryRngCore};
+use std::{cell::RefCell, io, rc::Rc};
+use zeroize::{Zeroize, Zeroizing};
+
+pub type DataKey = Zeroizing<[u8; 32]>;
+/// Shared holder of the unlocked data key. Every `EncStorage` clone of one session shares it, so locking = `lock()` once.
+#[derive(Clone, Default)]
+pub struct KeySlot(Rc<RefCell<Option<DataKey>>>);
+impl KeySlot {
+    pub fn set(&self, k: DataKey) { *self.0.borrow_mut() = Some(k); }
+    /// Zeroizes the key (Zeroizing drops it).
+    pub fn lock(&self) { *self.0.borrow_mut() = None; }
+    pub fn is_open(&self) -> bool { self.0.borrow().is_some() }
+}
+
+/// Files that stay unencrypted on purpose: the KDF header, the hand-edited settings file, the failed-attempt counter.
+/// Anyone with SD write access can change them (settings: e.g. disable auto-lock; counter: reset the backoff).
+pub const PLAIN: &[&str] = &["keys", "settings", "unlock_fails"];
+/// Layout of the store (store.rs): used to enumerate files for migration.
+const FILES: &[&str] = &["account.json", "identity", "meta"];
+const DIRS: &[&str] = &["pk", "spk", "kpk", "klr", "klr_used", "ses", "rid", "msg"];
+const MIG: &str = "mig";
+const HDR_LEN: usize = 4 + 1 + 8 + 16 + 12 + 48;
+const AAD_LEN: usize = 29;
+pub const MIN_PASS: usize = 8;
+pub const MAX_PASS: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfParams { pub m_kib: u32, pub t: u32 }
+impl KdfParams {
+    /// Chosen from a measurement in Azahar (docs/encrypted-storage.md): about 1 s of guest time on an Old 3DS model.
+    pub const DEFAULT: KdfParams = KdfParams { m_kib: 4096, t: 3 };
+    /// Host tests only.
+    pub const FAST: KdfParams = KdfParams { m_kib: 64, t: 1 };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CryptError {
+    WrongPassphrase,
+    /// Header or file failed authentication / has a bad format: tampered, foreign, or truncated.
+    Corrupt,
+    Locked,
+    Io(String),
+}
+impl std::fmt::Display for CryptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for CryptError {}
+impl From<io::Error> for CryptError { fn from(e: io::Error) -> Self { CryptError::Io(e.to_string()) } }
+impl From<CryptError> for crate::Error { fn from(e: CryptError) -> Self { crate::Error::Io(e.to_string()) } }
+
+fn rand_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    OsRng.try_fill_bytes(&mut b).expect("rng"); // fail closed, like the rest of the app
+    b
+}
+
+/// Argon2id(passphrase, salt) -> 32-byte wrapping key. The 1 KiB blocks are wiped afterwards.
+pub fn derive(pass: &[u8], salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 32]>, CryptError> {
+    if !(8..=16384).contains(&p.m_kib) || !(1..=16).contains(&p.t) { return Err(CryptError::Corrupt); }
+    let params = Params::new(p.m_kib, p.t, 1, Some(32)).map_err(|_| CryptError::Corrupt)?;
+    let mut mem = vec![Block::default(); params.block_count()];
+    let mut out = Zeroizing::new([0u8; 32]);
+    let r = Argon2::new(Algorithm::Argon2id, Version::V0x13, params).hash_password_into_with_memory(pass, salt, &mut *out, &mut mem[..]);
+    mem.iter_mut().for_each(|b| b.zeroize());
+    r.map_err(|_| CryptError::Corrupt)?;
+    Ok(out)
+}
+
+fn header(pass: &str, key: &DataKey, p: KdfParams) -> Result<Vec<u8>, CryptError> {
+    let mut h = Vec::with_capacity(HDR_LEN);
+    h.extend_from_slice(b"TSK1\x01");
+    h.extend_from_slice(&p.m_kib.to_be_bytes());
+    h.extend_from_slice(&p.t.to_be_bytes());
+    h.extend_from_slice(&rand_bytes::<16>());
+    let nonce = rand_bytes::<12>();
+    let kek = derive(pass.as_bytes(), &h[13..29], p)?;
+    let ct = ChaCha20Poly1305::new(Key::from_slice(&*kek)).encrypt(Nonce::from_slice(&nonce), Payload { msg: &**key, aad: &h[..AAD_LEN] }).map_err(|_| CryptError::Corrupt)?;
+    h.extend_from_slice(&nonce);
+    h.extend_from_slice(&ct);
+    Ok(h)
+}
+
+/// Unwrap the data key from a `keys` header. WrongPassphrase also covers a tampered header (indistinguishable by design).
+pub fn open_header(h: &[u8], pass: &str) -> Result<DataKey, CryptError> {
+    if h.len() != HDR_LEN || &h[..5] != b"TSK1\x01" { return Err(CryptError::Corrupt); }
+    let p = KdfParams { m_kib: u32::from_be_bytes(h[5..9].try_into().unwrap()), t: u32::from_be_bytes(h[9..13].try_into().unwrap()) };
+    let kek = derive(pass.as_bytes(), &h[13..29], p)?;
+    let pt = ChaCha20Poly1305::new(Key::from_slice(&*kek)).decrypt(Nonce::from_slice(&h[29..41]), Payload { msg: &h[41..], aad: &h[..AAD_LEN] }).map_err(|_| CryptError::WrongPassphrase)?;
+    let pt = Zeroizing::new(pt);
+    let mut k = Zeroizing::new([0u8; 32]);
+    if pt.len() != 32 { return Err(CryptError::Corrupt); }
+    k.copy_from_slice(&pt);
+    Ok(k)
+}
+
+fn put_plain<S: Storage>(s: &mut S, p: &str, d: &[u8]) -> io::Result<()> {
+    let t = format!("{p}.tmp");
+    s.write(&t, d)?;
+    s.rename(&t, p)
+}
+
+pub fn has_keys<S: Storage>(s: &S) -> io::Result<bool> { Ok(s.read("keys")?.is_some()) }
+/// Pre-encryption data (no `keys` file but an account or identity file): offer to encrypt it in place.
+pub fn has_legacy<S: Storage>(s: &S) -> io::Result<bool> {
+    Ok(s.read("keys")?.is_none() && (s.read("account.json")?.is_some() || s.read("identity")?.is_some()))
+}
+
+/// Unlock an existing store: read `keys`, derive, unwrap. First completes an interrupted migration (needs no key).
+pub fn unlock<S: Storage>(s: &mut S, pass: &str) -> Result<DataKey, CryptError> {
+    finish_migration(s)?;
+    open_header(&s.read("keys")?.ok_or(CryptError::Corrupt)?, pass)
+}
+
+/// First-run setup: new random data key wrapped under `pass`. If `migrate`, the legacy plaintext files are encrypted in place first.
+/// Order: encrypt + verify everything into `mig/`, write `keys` (commit point), then overwrite-and-replace the plaintext.
+pub fn setup<S: Storage>(s: &mut S, pass: &str, p: KdfParams, migrate: bool) -> Result<DataKey, CryptError> {
+    if !(MIN_PASS..=MAX_PASS).contains(&pass.chars().count()) { return Err(CryptError::Corrupt); }
+    if s.read("keys")?.is_some() { return Err(CryptError::Corrupt); } // never replace an existing header (would orphan the data)
+    let key: DataKey = Zeroizing::new(rand_bytes::<32>());
+    let hdr = header(pass, &key, p)?;
+    wipe_mig(s)?;
+    if migrate { stage_migration(s, &key)?; }
+    put_plain(s, "keys", &hdr)?;
+    finish_migration(s)?;
+    Ok(key)
+}
+
+/// Change the passphrase: only the wrap is replaced (new salt, nonce and parameters); the data key and the files stay as they are.
+pub fn change_passphrase<S: Storage>(s: &mut S, old: &str, new: &str, p: KdfParams) -> Result<(), CryptError> {
+    if !(MIN_PASS..=MAX_PASS).contains(&new.chars().count()) { return Err(CryptError::Corrupt); }
+    let key = open_header(&s.read("keys")?.ok_or(CryptError::Corrupt)?, old)?;
+    Ok(put_plain(s, "keys", &header(new, &key, p)?)?)
+}
+
+fn canon(path: &str) -> &str { path.strip_suffix(".tmp").unwrap_or(path) }
+
+pub fn seal(key: &DataKey, path: &str, data: &[u8]) -> Vec<u8> {
+    let (nonce, aad) = (rand_bytes::<12>(), [b"tresigma/file/v1\0", canon(path).as_bytes()].concat());
+    let ct = ChaCha20Poly1305::new(Key::from_slice(&**key)).encrypt(Nonce::from_slice(&nonce), Payload { msg: data, aad: &aad }).expect("encrypt");
+    let mut out = Vec::with_capacity(13 + ct.len());
+    out.push(1);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    out
+}
+
+pub fn open(key: &DataKey, path: &str, blob: &[u8]) -> Result<Vec<u8>, CryptError> {
+    if blob.len() < 13 + 16 || blob[0] != 1 { return Err(CryptError::Corrupt); }
+    let aad = [b"tresigma/file/v1\0", canon(path).as_bytes()].concat();
+    ChaCha20Poly1305::new(Key::from_slice(&**key)).decrypt(Nonce::from_slice(&blob[1..13]), Payload { msg: &blob[13..], aad: &aad }).map_err(|_| CryptError::Corrupt)
+}
+
+/// `Storage` that encrypts everything except `PLAIN`. Integrity failure is an `InvalidData` error, never an empty/absent result.
+pub struct EncStorage<S> { inner: S, key: KeySlot }
+impl<S> EncStorage<S> {
+    pub fn new(inner: S, key: KeySlot) -> Self { EncStorage { inner, key } }
+    pub fn inner_mut(&mut self) -> &mut S { &mut self.inner }
+    fn k(&self) -> io::Result<DataKey> {
+        self.key.0.borrow().as_ref().map(|k| Zeroizing::new(**k)).ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+    }
+}
+fn bad(e: CryptError) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("integrity check failed ({e})")) }
+
+impl<S: Storage> Storage for EncStorage<S> {
+    fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> {
+        if PLAIN.contains(&canon(p)) { return self.inner.read(p); }
+        let k = self.k()?;
+        self.inner.read(p)?.map(|b| open(&k, p, &b).map_err(bad)).transpose()
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> {
+        if PLAIN.contains(&canon(p)) { return self.inner.write(p, d); }
+        let b = seal(&self.k()?, p, d);
+        self.inner.write(p, &b)
+    }
+    fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { self.inner.rename(a, b) }
+    fn remove(&mut self, p: &str) -> io::Result<()> { self.inner.remove(p) }
+    fn list(&self, d: &str) -> io::Result<Vec<String>> { self.inner.list(d) }
+}
+
+// ---- migration ----------------------------------------------------------------------------------
+
+fn all_paths<S: Storage>(s: &S, root: &str) -> io::Result<Vec<String>> {
+    let j = |a: &str, b: &str| if a.is_empty() { b.to_string() } else { format!("{a}/{b}") };
+    let mut v: Vec<String> = FILES.iter().filter(|f| s.read(&j(root, f)).ok().flatten().is_some()).map(|f| f.to_string()).collect();
+    for d in DIRS { for n in s.list(&j(root, d))? { v.push(format!("{d}/{n}")); } }
+    Ok(v)
+}
+
+fn wipe_mig<S: Storage>(s: &mut S) -> io::Result<()> {
+    for p in all_paths(s, MIG)? { s.remove(&format!("{MIG}/{p}"))?; }
+    Ok(())
+}
+
+/// Encrypt every plaintext file into `mig/<path>` and read each one back to check it decrypts to the same bytes.
+fn stage_migration<S: Storage>(s: &mut S, key: &DataKey) -> Result<(), CryptError> {
+    for p in all_paths(s, "")? {
+        let Some(plain) = s.read(&p)? else { continue };
+        let plain = Zeroizing::new(plain);
+        let m = format!("{MIG}/{p}");
+        s.write(&m, &seal(key, &p, &plain))?;
+        let back = open(key, &p, &s.read(&m)?.ok_or(CryptError::Corrupt)?)?;
+        if back != *plain { return Err(CryptError::Corrupt); }
+    }
+    Ok(())
+}
+
+/// Replace each plaintext file by its verified encrypted copy: overwrite the old bytes with zeros first (best effort: FAT and SD
+/// wear levelling give no guarantee the old clusters are really overwritten), then rename over it. Idempotent: resumes after a crash.
+pub fn finish_migration<S: Storage>(s: &mut S) -> io::Result<()> {
+    if s.read("keys")?.is_none() { return Ok(()); } // not committed: `mig/` is scratch and gets wiped by the next setup
+    for p in all_paths(s, MIG)? {
+        let m = format!("{MIG}/{p}");
+        if let Some(old) = s.read(&p)? { s.write(&p, &vec![0u8; old.len()])?; }
+        s.rename(&m, &p)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    pub struct MemStorage(pub HashMap<String, Vec<u8>>);
+    impl Storage for MemStorage {
+        fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> { Ok(self.0.get(p).cloned()) }
+        fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> { self.0.insert(p.into(), d.to_vec()); Ok(()) }
+        fn rename(&mut self, from: &str, to: &str) -> io::Result<()> { let d = self.0.remove(from).ok_or(io::ErrorKind::NotFound)?; self.0.insert(to.into(), d); Ok(()) }
+        fn remove(&mut self, p: &str) -> io::Result<()> { self.0.remove(p); Ok(()) }
+        fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+            let pre = format!("{dir}/");
+            Ok(self.0.keys().filter_map(|k| k.strip_prefix(&pre)).filter(|r| !r.contains('/') && !r.ends_with(".tmp")).map(String::from).collect())
+        }
+    }
+
+    const P: KdfParams = KdfParams::FAST;
+    fn enc(m: MemStorage, k: &KeySlot) -> EncStorage<MemStorage> { EncStorage::new(m, k.clone()) }
+
+    #[test]
+    fn wrap_unwrap_and_wrong_passphrase() {
+        let mut m = MemStorage(HashMap::new());
+        let k = setup(&mut m, "correct horse", P, false).unwrap();
+        assert_eq!(*unlock(&mut m, "correct horse").unwrap(), *k);
+        assert_eq!(unlock(&mut m, "correct horsE").unwrap_err(), CryptError::WrongPassphrase);
+        assert_eq!(setup(&mut m, "another one!", P, false).unwrap_err(), CryptError::Corrupt, "no second header");
+        assert_eq!(setup(&mut MemStorage(HashMap::new()), "short", P, false).unwrap_err(), CryptError::Corrupt, "min length");
+    }
+
+    #[test]
+    fn header_tamper_is_rejected() {
+        let mut m = MemStorage(HashMap::new());
+        setup(&mut m, "correct horse", P, false).unwrap();
+        for i in [5usize, 9, 13, 30, 60, 88] { // params, salt, nonce, wrapped key
+            let mut h = m.read("keys").unwrap().unwrap();
+            h[i] ^= 1;
+            let mut t = MemStorage(m.0.clone());
+            t.write("keys", &h).unwrap();
+            assert!(unlock(&mut t, "correct horse").is_err(), "byte {i}");
+        }
+        let mut t = MemStorage(m.0.clone());
+        t.write("keys", &[0; 10]).unwrap();
+        assert_eq!(unlock(&mut t, "correct horse").unwrap_err(), CryptError::Corrupt);
+    }
+
+    #[test]
+    fn files_roundtrip_tamper_and_swap() {
+        let slot = KeySlot::default();
+        let mut m = MemStorage(HashMap::new());
+        slot.set(setup(&mut m, "correct horse", P, false).unwrap());
+        let mut e = enc(m, &slot);
+        e.write("ses/a.1", b"session A").unwrap();
+        e.write("ses/b.1", b"session B").unwrap();
+        e.write("settings", b"lock.idle_minutes=5").unwrap();
+        assert_eq!(e.read("ses/a.1").unwrap().unwrap(), b"session A");
+        assert_eq!(e.read("nope").unwrap(), None);
+        assert!(!String::from_utf8_lossy(&e.inner.0["ses/a.1"]).contains("session"), "ciphertext only");
+        assert_eq!(e.inner.0["settings"], b"lock.idle_minutes=5", "settings stay plain");
+        // swap two valid files: AAD mismatch
+        let (a, b) = (e.inner.0["ses/a.1"].clone(), e.inner.0["ses/b.1"].clone());
+        e.inner.0.insert("ses/a.1".into(), b);
+        e.inner.0.insert("ses/b.1".into(), a.clone());
+        assert_eq!(e.read("ses/a.1").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // bit flip, truncation, plaintext planted
+        let mut f = a.clone(); f[20] ^= 1;
+        e.inner.0.insert("ses/b.1".into(), f);
+        assert!(e.read("ses/b.1").is_err());
+        e.inner.0.insert("ses/b.1".into(), a[..a.len() - 1].to_vec());
+        assert!(e.read("ses/b.1").is_err());
+        e.inner.0.insert("rid/x.1".into(), b"planted identity".to_vec());
+        assert!(e.read("rid/x.1").is_err());
+        // locked: nothing readable or writable
+        slot.lock();
+        assert_eq!(e.read("ses/a.1").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.write("ses/c.1", b"x").is_err());
+    }
+
+    #[test]
+    fn tmp_then_rename_keeps_logical_path_aad() {
+        let slot = KeySlot::default();
+        let mut m = MemStorage(HashMap::new());
+        slot.set(setup(&mut m, "correct horse", P, false).unwrap());
+        let mut e = enc(m, &slot);
+        e.write("msg/t.tmp", b"hello").unwrap();
+        e.rename("msg/t.tmp", "msg/t").unwrap();
+        assert_eq!(e.read("msg/t").unwrap().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn rotation_rewraps_only_the_header() {
+        let slot = KeySlot::default();
+        let mut m = MemStorage(HashMap::new());
+        slot.set(setup(&mut m, "old passphrase", P, false).unwrap());
+        let mut e = enc(m, &slot);
+        e.write("identity", b"secret").unwrap();
+        let (before, files) = (e.inner.0["keys"].clone(), e.inner.0["identity"].clone());
+        change_passphrase(&mut e.inner, "old passphrase", "new passphrase", KdfParams { m_kib: 128, t: 2 }).unwrap();
+        assert_ne!(before, e.inner.0["keys"]);
+        assert_eq!(files, e.inner.0["identity"], "files untouched");
+        assert_eq!(unlock(&mut e.inner, "old passphrase").unwrap_err(), CryptError::WrongPassphrase);
+        let k = unlock(&mut e.inner, "new passphrase").unwrap();
+        assert_eq!(*k, **slot.0.borrow().as_ref().unwrap());
+        assert_eq!(change_passphrase(&mut e.inner, "bad passphrase", "other one 123", P).unwrap_err(), CryptError::WrongPassphrase);
+    }
+
+    fn legacy() -> MemStorage {
+        let mut m = MemStorage(HashMap::new());
+        for (p, d) in [("account.json", "{\"password\":\"hunter2\"}"), ("identity", "idkey"), ("meta", "m"), ("ses/a.1", "sess"), ("msg/t1", "hi"), ("settings", "x=1")] {
+            m.write(p, d.as_bytes()).unwrap();
+        }
+        m
+    }
+
+    #[test]
+    fn migration_encrypts_everything_and_leaves_no_plaintext() {
+        let mut m = legacy();
+        assert!(has_legacy(&m).unwrap());
+        let slot = KeySlot::default();
+        slot.set(setup(&mut m, "correct horse", P, true).unwrap());
+        assert!(!has_legacy(&m).unwrap());
+        assert!(!m.0.keys().any(|k| k.starts_with("mig/")), "scratch copies renamed away");
+        let e = enc(m, &slot);
+        assert_eq!(e.read("account.json").unwrap().unwrap(), b"{\"password\":\"hunter2\"}");
+        assert_eq!(e.read("ses/a.1").unwrap().unwrap(), b"sess");
+        assert_eq!(e.read("msg/t1").unwrap().unwrap(), b"hi");
+        assert_eq!(e.inner.0["settings"], b"x=1");
+        assert!(e.inner.0.iter().all(|(k, v)| PLAIN.contains(&k.as_str()) || !String::from_utf8_lossy(v).contains("hunter2")));
+    }
+
+    #[test]
+    fn migration_resumes_after_crash_and_restarts_when_uncommitted() {
+        // crash after the commit point (keys written) and after one file was already replaced
+        let mut m = legacy();
+        let key = setup(&mut m, "correct horse", P, true).unwrap();
+        let mut c = legacy();
+        stage_migration(&mut c, &key).unwrap();
+        c.write("keys", &m.0["keys"]).unwrap();
+        c.rename("mig/identity", "identity").unwrap();
+        let k2 = unlock(&mut c, "correct horse").unwrap(); // completes the migration first
+        assert_eq!(*k2, *key);
+        let e = enc(c, &{ let s = KeySlot::default(); s.set(k2); s });
+        assert_eq!(e.read("identity").unwrap().unwrap(), b"idkey");
+        assert_eq!(e.read("account.json").unwrap().unwrap(), b"{\"password\":\"hunter2\"}");
+        // crash before the commit: plaintext intact, scratch gets wiped by the next setup, no keys yet
+        let mut u = legacy();
+        stage_migration(&mut u, &key).unwrap();
+        assert!(has_legacy(&u).unwrap());
+        finish_migration(&mut u).unwrap(); // no keys: must not touch anything
+        assert_eq!(u.0["identity"], b"idkey");
+        let k3 = setup(&mut u, "correct horse", P, true).unwrap();
+        let e = enc(u, &{ let s = KeySlot::default(); s.set(k3); s });
+        assert_eq!(e.read("identity").unwrap().unwrap(), b"idkey");
+    }
+
+    #[test]
+    fn filesystem_tmp_promotion_verifies() {
+        // a real FsStorage: X missing, complete X.tmp present (crash between remove and rename) -> promoted and verified
+        use crate::store::FsStorage;
+        let dir = std::env::temp_dir().join(format!("tsig-crypt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slot = KeySlot::default();
+        let mut f = FsStorage(dir.clone());
+        slot.set(setup(&mut f, "correct horse", P, false).unwrap());
+        let mut e = EncStorage::new(f, slot);
+        e.write("ses/a.1", b"data").unwrap();
+        std::fs::rename(dir.join("ses/a.1"), dir.join("ses/a.1.tmp")).unwrap();
+        assert_eq!(e.read("ses/a.1").unwrap().unwrap(), b"data");
+        // partial tmp (power loss mid-write) -> error, not silently accepted
+        std::fs::rename(dir.join("ses/a.1"), dir.join("ses/a.1.tmp")).unwrap();
+        let t = std::fs::read(dir.join("ses/a.1.tmp")).unwrap();
+        std::fs::write(dir.join("ses/a.1.tmp"), &t[..t.len() - 5]).unwrap();
+        assert!(e.read("ses/a.1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

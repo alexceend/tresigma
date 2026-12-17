@@ -22,7 +22,22 @@ pub enum AttStatus {
     Audio { ts: u64, paused: bool, pos_ms: u32 },
 }
 
+/// Passphrase gate in front of everything else. `Setup`: no passphrase yet (`migrate`: unencrypted data from an older version was found).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LockState { Open, Unlock, Setup { migrate: bool } }
+
 pub trait Backend {
+    fn lock_state(&self) -> LockState { LockState::Open }
+    /// Seconds until the next unlock attempt is allowed (backoff after failures).
+    fn lock_wait(&self) -> u32 { 0 }
+    /// Blocking (Argon2id, about a second): the UI draws a "working" frame first. `Err` = text for the user.
+    fn unlock(&mut self, _pass: &str) -> Result<(), String> { Ok(()) }
+    /// First-run passphrase (also encrypts legacy data when `LockState::Setup { migrate: true }`).
+    fn set_pass(&mut self, _pass: &str) -> Result<(), String> { Ok(()) }
+    /// Zeroize the data key, drop engine, sockets and decrypted caches.
+    fn lock(&mut self) {}
+    /// Idle time after which the UI locks (`lock.idle_minutes`); None = never (mock).
+    fn idle_limit(&self) -> Option<std::time::Duration> { None }
     fn list_threads(&self) -> Vec<Thread>;
     fn messages(&self, thread: u32) -> Vec<Msg>;
     fn send_text(&mut self, thread: u32, text: &str);

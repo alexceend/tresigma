@@ -6,7 +6,8 @@ use super::Input;
 enum K { Ch(char), Shift, Back, Space, Enter, Sym }
 pub enum KbdEv { None, Send, Close }
 #[derive(Default)]
-pub struct Kbd { sym: bool, shift: bool, pressed: Option<usize> }
+pub struct Kbd { sym: bool, shift: bool, pressed: Option<usize>, /** draw the draft as asterisks and cap its length (passphrase entry) */ pub mask: bool, /** label of the Enter key (default "Enviar") */ pub enter: &'static str }
+const MAX_MASKED: usize = tresigma_core::crypt::MAX_PASS;
 
 const BOX_H: i32 = 70;
 const ACC: &str = "áéíóúüñ¿¡!";
@@ -36,9 +37,11 @@ impl Kbd {
             let mut r = vec![(None, 48, "", K::Sym)]; r.extend(chars(".,?'%#+")); r.push((None, 48, "<-", K::Back)); // key 0 is a dead spacer
             row(y0 + 96, 0, r);
         }
-        row(y0 + 128, 0, vec![(None, 48, if self.sym { "ABC" } else { "123" }, K::Sym), (Some(','), 32, "", K::Sym), (None, 128, "", K::Space), (Some('.'), 32, "", K::Sym), (None, 80, "Enviar", K::Enter)]);
+        row(y0 + 128, 0, vec![(None, 48, if self.sym { "ABC" } else { "123" }, K::Sym), (Some(','), 32, "", K::Sym), (None, 128, "", K::Space), (Some('.'), 32, "", K::Sym), (None, 80, if self.enter.is_empty() { "Enviar" } else { self.enter }, K::Enter)]);
         v
     }
+
+    fn full(&self, d: &str) -> bool { self.mask && d.chars().count() >= MAX_MASKED }
 
     pub fn handle(&mut self, inp: &Input, draft: &mut String) -> KbdEv {
         let hit = |k: &[(i32, i32, i32, i32, String, K)], (tx, ty): (i32, i32)| k.iter().position(|e| tx >= e.0 && tx < e.0 + e.2 + 2 && ty >= e.1 && ty < e.1 + e.3 + 2);
@@ -49,8 +52,8 @@ impl Kbd {
         if !inp.tdown { return KbdEv::None; }
         let Some(i) = self.pressed else { return KbdEv::None };
         match keys[i].5 {
-            K::Ch(c) => { draft.push(c); self.shift = false; }
-            K::Space => draft.push(' '),
+            K::Ch(c) => { if !self.full(draft) { draft.push(c); } self.shift = false; }
+            K::Space => { if !self.full(draft) { draft.push(' '); } }
             K::Back => { draft.pop(); }
             K::Shift => self.shift = !self.shift,
             K::Sym if keys[i].4.is_empty() => {}
@@ -63,7 +66,8 @@ impl Kbd {
     pub fn draw(&self, c: &mut Canvas, draft: &str) {
         c.clear(BG);
         c.rrect(4, 4, 312, BOX_H - 6, PANEL);
-        let lines = wrap(&format!("{draft}|"), 296);
+        let shown = if self.mask { "*".repeat(draft.chars().count()) } else { draft.to_string() };
+        let lines = wrap(&format!("{shown}|"), 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { c.text(10, 8 + i as i32 * LINE, l, FG); }
         for (i, (x, y, w, h, lab, k)) in self.keys().iter().enumerate() {
             if *k == K::Sym && lab.is_empty() { continue; }

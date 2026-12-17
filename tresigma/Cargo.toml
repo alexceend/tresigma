@@ -11,6 +11,7 @@ rand = "0.9"
 tresigma-core = { path = "../tresigma-core" }
 tresigma-media = { path = "../tresigma-media" }
 rand_core = "0.9"
+zeroize = "1"
 
 [[bin]]
 name = "tresigma-ui"

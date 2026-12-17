@@ -6,7 +6,9 @@ mod font_data;
 pub mod gfx;
 mod kbd;
 
-use backend::{AttInfo, AttStatus, Backend, Msg, Thread};
+use backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread};
+use std::{sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
+use zeroize::{Zeroize, Zeroizing};
 use tresigma_core::attach::Kind;
 use ctru::prelude::*;
 use gfx::*;
@@ -39,7 +41,30 @@ const R_ATT: R4 = (164, 134, 74, 40);
 const R_NXT: R4 = (242, 134, 74, 40);
 const R_BACK: R4 = (4, 190, 312, 40);
 const BUBBLE_W: i32 = 250;
-const TOAST_FRAMES: u32 = 360; // ~6 s at 60 fps
+const TOAST_FRAMES: u32 = 360;
+
+/// Set by the APT hook when the console sleeps (lid closed) or the app is suspended (HOME): lock on the next frame.
+static SLEEP: AtomicBool = AtomicBool::new(false);
+#[repr(C)]
+struct AptCookie { next: *mut AptCookie, cb: Option<unsafe extern "C" fn(u32, *mut core::ffi::c_void)>, param: *mut core::ffi::c_void }
+static mut COOKIE: AptCookie = AptCookie { next: core::ptr::null_mut(), cb: None, param: core::ptr::null_mut() };
+extern "C" { fn aptMainLoop() -> bool; fn aptHook(c: *mut AptCookie, cb: unsafe extern "C" fn(u32, *mut core::ffi::c_void), p: *mut core::ffi::c_void); }
+unsafe extern "C" fn on_apt(hook: u32, _: *mut core::ffi::c_void) {
+    if hook == 0 || hook == 2 { SLEEP.store(true, Ordering::SeqCst); } // APTHOOK_ONSUSPEND, APTHOOK_ONSLEEP
+}
+/// Register the sleep/suspend hook (once). Hooks only fire from `aptMainLoop`, which the frame loops call.
+pub fn install_apt_hook() { unsafe { aptHook(&raw mut COOKIE, on_apt, core::ptr::null_mut()); } }
+/// False when the system asks the app to exit.
+pub fn apt_alive() -> bool { unsafe { aptMainLoop() } }
+
+#[derive(PartialEq, Clone, Copy)]
+enum LStage { Entry, Confirm }
+/// Passphrase entry state. Strings are pre-sized (400 bytes = 100 chars x 4) so they never reallocate and leave stray copies;
+/// they are wiped (`zeroize`) after each use.
+struct Lk { stage: LStage, pass: Zeroizing<String>, first: Zeroizing<String>, msg: String, work: bool, shown_wait: u32 }
+impl Lk {
+    fn new() -> Self { Lk { stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
+} // ~6 s at 60 fps
 
 struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
@@ -65,13 +90,18 @@ pub struct App<B: Backend> {
     qr_url: Option<String>,
     /// Top-screen toast (incoming call) and its remaining frames.
     pub toast: Option<(String, u32)>,
+    lk: Lk,
+    last_input: Instant,
+    /// Idle time before auto-lock (from the backend; tests may shorten it).
+    pub idle_limit: Option<Duration>,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None };
+        a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
     }
@@ -136,10 +166,86 @@ impl<B: Backend> App<B> {
         if matches!(self.be.att_status(), AttStatus::Audio { ts, .. } if ts == ms) { self.be.att_toggle(); } else { self.be.att_open(id, ms); }
     }
 
+    /// (working, message) of the passphrase screen, for the scripted sim run.
+    pub fn thread_count(&self) -> usize { self.threads.len() }
+    pub fn chat_open(&self) -> bool { self.chat.is_some() }
+    pub fn lock_info(&self) -> (bool, &str) { (self.lk.work, &self.lk.msg) }
+
+    /// Drop everything decrypted that the UI holds, then ask the backend to wipe the key.
+    pub fn lock_now(&mut self) {
+        if self.be.lock_state() != LockState::Open { return; }
+        self.be.att_stop();
+        self.be.lock();
+        self.chat = None;
+        self.threads.clear();
+        self.draft.zeroize();
+        self.typing = false;
+        self.toast = None;
+        self.qr = None;
+        self.qr_url = None;
+        self.scr = Scr::List;
+        self.sel = 0;
+        self.lk = Lk::new();
+        self.dirty = 2;
+    }
+
+    fn after_unlock(&mut self) {
+        self.lk = Lk::new();
+        self.last_input = Instant::now();
+        self.scr = if self.be.linked() { Scr::List } else { Scr::Link };
+        self.threads = self.be.list_threads();
+        self.refresh_qr();
+        self.dirty = 2;
+    }
+
+    /// One frame of the passphrase screens (unlock / first-run setup / migration).
+    fn update_lock(&mut self, inp: &Input, st: LockState) {
+        if self.lk.work {
+            // the "working" frame has been drawn; now the blocking Argon2id step
+            let r = if st == LockState::Unlock { self.be.unlock(&self.lk.pass) } else { self.be.set_pass(&self.lk.pass) };
+            self.lk.work = false;
+            self.lk.pass.zeroize();
+            self.lk.first.zeroize();
+            self.lk.stage = LStage::Entry;
+            match r { Ok(()) => self.after_unlock(), Err(m) => self.lk.msg = m }
+            self.dirty = 2;
+            return;
+        }
+        let w = self.be.lock_wait();
+        if w != self.lk.shown_wait { self.lk.shown_wait = w; self.dirty = 2; }
+        self.kbd.mask = true;
+        self.kbd.enter = match (st, self.lk.stage) { (LockState::Unlock, _) => "Entrar", (_, LStage::Entry) => "Siguiente", _ => "Crear" };
+        if !matches!(self.kbd.handle(inp, &mut self.lk.pass), KbdEv::Send) { return; }
+        self.lk.msg.clear();
+        let n = self.lk.pass.chars().count();
+        if st == LockState::Unlock {
+            if n == 0 { return; }
+            if w > 0 { self.lk.msg = format!("Espera {w} s"); self.lk.pass.zeroize(); } else { self.lk.work = true; }
+        } else if self.lk.stage == LStage::Entry {
+            if n < tresigma_core::crypt::MIN_PASS { self.lk.msg = format!("Minimo {} caracteres", tresigma_core::crypt::MIN_PASS); return; }
+            self.lk.first.push_str(&self.lk.pass);
+            self.lk.pass.zeroize();
+            self.lk.stage = LStage::Confirm;
+        } else if *self.lk.pass != *self.lk.first {
+            self.lk.msg = "No coinciden. Empieza de nuevo".into();
+            self.lk.pass.zeroize();
+            self.lk.first.zeroize();
+            self.lk.stage = LStage::Entry;
+        } else {
+            self.lk.work = true;
+        }
+        self.dirty = 2;
+    }
+
     /// Returns false when the app should exit.
     pub fn update(&mut self, inp: &Input) -> bool {
         if inp.down.contains(KeyPad::START) { return false; }
-        if inp.any() { self.dirty = 2; }
+        if inp.any() { self.dirty = 2; self.last_input = Instant::now(); }
+        let st = self.be.lock_state();
+        let asleep = SLEEP.swap(false, Ordering::SeqCst);
+        if st == LockState::Open && self.be.linked() && (asleep || self.idle_limit.is_some_and(|l| self.last_input.elapsed() > l)) { self.lock_now(); }
+        let st = self.be.lock_state();
+        if st != LockState::Open { self.update_lock(inp, st); return true; }
         self.touch = inp.touch;
         if let Some(t) = self.be.take_toast() { self.toast = Some((t, TOAST_FRAMES)); self.dirty = 2; }
         if let Some((_, n)) = &mut self.toast { *n -= 1; if *n == 0 { self.toast = None; self.dirty = 2; } }
@@ -197,7 +303,36 @@ impl<B: Backend> App<B> {
     fn tfirst(&self) -> usize { self.sel.saturating_sub(TOP_ROWS - 1) }
     fn bfirst(&self) -> usize { self.sel.saturating_sub(BOT_ROWS - 1) }
 
+    /// Padlock icon + title/explanation on the top screen; masked keyboard (or a "working" note) on the bottom one.
+    fn draw_lock(&self, top: &mut Canvas, bot: &mut Canvas, st: LockState) {
+        top.clear(BG);
+        top.fill(0, 0, 400, 22, PANEL);
+        top.text(8, 3, "tresigma", ACC);
+        let (x, y) = (176, 30);
+        top.fill(x + 8, y, 32, 4, DIM);
+        top.fill(x + 8, y, 4, 24, DIM);
+        top.fill(x + 36, y, 4, 24, DIM);
+        top.rrect(x, y + 22, 48, 36, MINE);
+        top.fill(x + 21, y + 33, 6, 14, ONMINE);
+        let (title, body) = match (st, self.lk.stage) {
+            (LockState::Unlock | LockState::Open, _) => ("Bloqueado", "Escribe tu contraseña para abrir tus mensajes."),
+            (LockState::Setup { migrate: true }, LStage::Entry) => ("Cifrar datos existentes", "Hay datos sin cifrar en la SD. Elige una contraseña para cifrarlos (minimo 8 caracteres). No se puede recuperar si la pierdes."),
+            (LockState::Setup { .. }, LStage::Entry) => ("Elige una contraseña", "Cifra tus claves y mensajes en la SD (minimo 8 caracteres). No se puede recuperar si la pierdes."),
+            (LockState::Setup { .. }, LStage::Confirm) => ("Repite la contraseña", "Escribela otra vez para confirmar."),
+        };
+        top.text_c(200, 98, title, FG);
+        for (i, l) in wrap(body, 360).iter().enumerate() { top.text_c(200, 122 + i as i32 * LINE, l, DIM); }
+        let (msg, col) = if self.lk.work { ("Derivando clave (Argon2id)...".to_string(), ACC) }
+            else if self.lk.shown_wait > 0 { (format!("Espera {} s antes de reintentar", self.lk.shown_wait), WARN) }
+            else { (self.lk.msg.clone(), WARN) };
+        top.text_c(200, 190, &msg, col);
+        top.text(8, 216, "START: salir", DIM);
+        if self.lk.work { bot.clear(BG); bot.text_c(160, 110, "Trabajando...", FG); } else { self.kbd.draw(bot, &self.lk.pass); }
+    }
+
     pub fn draw(&self, top: &mut Canvas, bot: &mut Canvas) {
+        let st = self.be.lock_state();
+        if st != LockState::Open { return self.draw_lock(top, bot, st); }
         match self.scr {
             Scr::Link => self.draw_link(top, bot),
             Scr::List => self.draw_list(top, bot),
@@ -411,7 +546,8 @@ pub fn present<B: Backend>(app: &mut App<B>, gfx: &Gfx) {
 /// Main loop. Takes over both screens (do not keep a `Console` on the bottom one).
 pub fn run<B: Backend>(gfx: &Gfx, hid: &mut Hid, be: B) {
     let mut app = App::new(be);
-    loop {
+    install_apt_hook();
+    while apt_alive() {
         gfx.wait_for_vblank();
         if !app.update(&read_input(hid)) { break; }
         present(&mut app, gfx);

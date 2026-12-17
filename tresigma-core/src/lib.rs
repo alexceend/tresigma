@@ -7,6 +7,7 @@ pub mod proto {
 }
 pub mod attach;
 pub mod call;
+pub mod crypt;
 pub mod device_name;
 pub mod engine;
 #[cfg(test)]

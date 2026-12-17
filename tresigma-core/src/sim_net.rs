@@ -373,7 +373,7 @@ mod tests {
     fn login_path_and_status_strings() {
         let a = link(&mut StdRng::from_os_rng());
         let p = ws_path(&a);
-        assert_eq!(p, format!("/v1/websocket/?login={}.2&password={}", a.aci, a.password));
+        assert_eq!(*p, format!("/v1/websocket/?login={}.2&password={}", a.aci, a.password));
         assert!(!p.contains(' ') && p.starts_with("/v1/websocket/?login=aaaaaaaa-"));
     }
 
