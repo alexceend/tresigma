@@ -60,11 +60,13 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 	int fl = fcntl(k->fd, F_GETFL, 0); fcntl(k->fd, F_SETFL, fl | O_NONBLOCK);
 	r = connect(k->fd, ai->ai_addr, ai->ai_addrlen);
 	freeaddrinfo(ai);
-	if (r < 0 && errno == EINPROGRESS) {
-		struct pollfd p = { k->fd, POLLOUT, 0 }; int soerr = 0; socklen_t sl = sizeof soerr;
-		r = (poll(&p, 1, CONNECT_MS) == 1 && getsockopt(k->fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) ? 0 : -1;
+	int e0 = errno, pr = 0, rev = 0;
+	if (r < 0 && (e0 == EINPROGRESS || e0 == EAGAIN || e0 == EWOULDBLOCK)) {
+		// libctru's getsockopt(SO_ERROR) is unreliable: decide from poll's revents (POLLOUT without POLLERR/POLLHUP = connected)
+		struct pollfd p = { k->fd, POLLOUT, 0 }; pr = poll(&p, 1, CONNECT_MS); rev = p.revents;
+		r = (pr == 1 && (rev & POLLOUT) && !(rev & (POLLERR | POLLHUP | POLLNVAL))) ? 0 : -1;
 	}
-	if (r < 0) { snprintf(err, sizeof err, "TCP connect failed or timed out"); tc_close(h); return -1; }
+	if (r < 0) { snprintf(err, sizeof err, "TCP connect failed or timed out (errno %d poll %d rev 0x%x)", e0, pr, rev); tc_close(h); return -1; }
 	fcntl(k->fd, F_SETFL, fl);
 	mbedtls_ssl_init(&k->ssl); mbedtls_ssl_config_init(&k->conf); k->up = 1;
 	// ECDHE-RSA only: otherwise chat.signal.org serves an Ed25519 leaf mbedtls can't verify. Same for the CDNs; Signal's private CA is the only trust root.
