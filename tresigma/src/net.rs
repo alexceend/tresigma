@@ -60,12 +60,13 @@ impl Ws {
         if n < 0 { return Err(tls_err()); }
         self.inb.extend_from_slice(&t[..n as usize]); Ok(())
     }
-    pub fn connect(host: &str, path: &str) -> R<Ws> {
+    pub fn connect(host: &str, path: &str, auth: Option<&str>) -> R<Ws> {
         let h = format!("{host}\0");
         if unsafe { ts_connect(h.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { return Err(tls_err()); }
         let mut k = [0u8; 16]; rand_bytes(&mut k);
         let key = b64(&k, true);
-        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: tresigma/0.1\r\n\r\n");
+        let authh = auth.map_or(String::new(), |a| format!("Authorization: {a}\r\n"));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{authh}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: tresigma/0.1\r\n\r\n");
         if unsafe { ts_write(req.as_ptr(), req.len() as c_int) } != 0 { return Err(tls_err()); }
         let mut w = Ws { inb: vec![], msg: Default::default() };
         let t0 = Instant::now();
@@ -114,13 +115,13 @@ impl Ws {
 
 /// The authenticated websocket for `engine::Engine`. Credentials live only in `path`; it is never printed.
 #[cfg_attr(feature = "sim-primary", allow(dead_code))]
-pub struct TlsNet { path: String, ws: Option<Ws> }
+pub struct TlsNet { path: String, auth: String, ws: Option<Ws> }
 #[cfg_attr(feature = "sim-primary", allow(dead_code))]
-impl TlsNet { pub fn new(path: String) -> Self { TlsNet { path, ws: None } } }
+impl TlsNet { pub fn new(path: String, auth: String) -> Self { TlsNet { path, auth, ws: None } } }
 impl Net for TlsNet {
     fn connect(&mut self) -> R<()> {
         self.ws = None;
-        self.ws = Some(Ws::connect(tresigma_core::flow::HOST, &self.path)?);
+        self.ws = Some(Ws::connect(tresigma_core::flow::HOST, &self.path, Some(&self.auth))?);
         Ok(())
     }
     fn poll(&mut self, ms: i32) -> R<Option<Vec<u8>>> {

@@ -52,10 +52,14 @@ struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8
 fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
-/// Request path of the authenticated websocket (libsignal-service-rs: login=<aci>.<device>&password=...). Contains the password: never log it.
-pub fn ws_path(a: &Account) -> zeroize::Zeroizing<String> {
-    let pw = zeroize::Zeroizing::new(pct(&a.password));
-    zeroize::Zeroizing::new(format!("/v1/websocket/?login={}.{}&password={}", pct(&a.aci), a.device_id, &*pw))
+/// Request path of the authenticated websocket. Credentials are NOT in the URL: the server treated that socket as anonymous
+/// (probe: `GET /v1/devices` -> 401 "Authenticated resource"); they go in `ws_auth` as an `Authorization` header.
+pub fn ws_path(_: &Account) -> &'static str { "/v1/websocket/" }
+/// `Authorization` header value (`Basic base64(<aci>.<device>:<password>)`). Contains the password: never log it.
+pub fn ws_auth(a: &Account) -> zeroize::Zeroizing<String> {
+    use base64::Engine as _;
+    let cred = zeroize::Zeroizing::new(format!("{}.{}:{}", a.aci, a.device_id, a.password));
+    zeroize::Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(cred.as_bytes())))
 }
 
 const REQ_TIMEOUT: Duration = Duration::from_secs(20);

@@ -139,7 +139,7 @@ impl Link {
                 self.step = Step::Connecting; // the UI draws this before the blocking handshake below
                 LinkEv::Changed
             }
-            Step::Connecting => match Ws::connect("chat.signal.org", "/v1/websocket/provisioning/") {
+            Step::Connecting => match Ws::connect("chat.signal.org", "/v1/websocket/provisioning/", None) {
                 Ok(w) => { self.ws = Some(w); self.step = Step::Addr(Instant::now()); LinkEv::Changed }
                 Err(e) => { self.restart(&format!("Sin conexion: {e}"), Duration::from_secs(5)); LinkEv::Changed }
             },
@@ -229,7 +229,7 @@ fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
     #[cfg(feature = "sim-primary")]
     let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.with_attachments(); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
     #[cfg(not(feature = "sim-primary"))]
-    let net = TlsNet::new(tresigma_core::engine::ws_path(&a).to_string()); // shortcut: TlsNet keeps this String un-zeroized (net.rs belongs to feat/hardening)
+    let net = TlsNet::new(tresigma_core::engine::ws_path(&a).to_string(), tresigma_core::engine::ws_auth(&a).to_string()); // shortcut: TlsNet keeps this String un-zeroized (net.rs belongs to feat/hardening)
     Ok(Engine::new(store, a, net))
 }
 

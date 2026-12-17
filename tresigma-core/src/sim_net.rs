@@ -373,8 +373,12 @@ mod tests {
     fn login_path_and_status_strings() {
         let a = link(&mut StdRng::from_os_rng());
         let p = ws_path(&a);
-        assert_eq!(*p, format!("/v1/websocket/?login={}.2&password={}", a.aci, a.password));
-        assert!(!p.contains(' ') && p.starts_with("/v1/websocket/?login=aaaaaaaa-"));
+        assert_eq!(p, "/v1/websocket/");
+        let h = crate::engine::ws_auth(&a);
+        use base64::Engine as _;
+        let dec = base64::engine::general_purpose::STANDARD.decode(h.strip_prefix("Basic ").unwrap()).unwrap();
+        assert_eq!(String::from_utf8(dec).unwrap(), format!("{}.2:{}", a.aci, a.password));
+        assert!(!p.contains(&a.password));
     }
 
     #[test]
