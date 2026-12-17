@@ -14,8 +14,10 @@ use libsignal_protocol::{
 use prost::Message as _;
 use std::time::SystemTime;
 
-/// Hardcoded unidentified-sender trust roots (LSR configuration.rs:231-234).
-pub const TRUST_ROOTS_B64: [&str; 2] = ["BbqY1DzohE4NUZoVF+L18oUPrK3kILllLEJh2UnPSsEx", "BYhU6tPjqP46KGZEzRs1OL4U39V5dlPJ/X09ha4rErkm"];
+/// Unidentified-sender trust root for PRODUCTION: server certificate id 3 in libsignal's `KNOWN_SERVER_CERTIFICATES`
+/// (rust/protocol/src/sealed_sender.rs). The earlier list held the staging root (`BYhU...`, id 2) and one of unverified origin,
+/// and every sealed-sender message from a real contact failed with "trust root validation failed" (seen on a real Old 3DS).
+pub const TRUST_ROOTS_B64: [&str; 1] = ["BUkY0I+9+oPgDCn4+Ac6Iu813yvqkDr/ga8DzLxFxuk6"];
 
 pub fn default_trust_roots() -> Vec<PublicKey> {
     TRUST_ROOTS_B64.iter().filter_map(|k| PublicKey::deserialize(&B64.decode(k).ok()?).ok()).collect()
@@ -298,4 +300,10 @@ mod tests {
         let v = db.load("t").unwrap();
         assert_eq!((v[0].att.clone(), v[1].att.clone(), v[1].body.as_str()), (Some(vec![1, 2, 3]), None, "x"));
     }
+}
+
+#[cfg(test)]
+mod trust_root_tests {
+    #[test]
+    fn production_root_parses() { assert_eq!(super::default_trust_roots().len(), super::TRUST_ROOTS_B64.len()); }
 }
