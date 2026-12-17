@@ -1,0 +1,16 @@
+ndsp init ok
+[play] AAC-LC ADTS (And): 44100Hz decoded 10.01s in 332.7 ms (emu-clock) = 33.24 ms/s; waves queued 108, done(now) 4, seq_id 0, sample_pos 3072, peak 19554, wall 10.0s
+[play] AAC-LC M4A (iOS): 44100Hz decoded 10.01s in 332.1 ms (emu-clock) = 33.18 ms/s; waves queued 108, done(now) 4, seq_id 0, sample_pos 3072, peak 19554, wall 10.0s
+[play] MP3 (Desktop): 44100Hz decoded 10.06s in 406.4 ms (emu-clock) = 40.41 ms/s; waves queued 109, done(now) 4, seq_id 0, sample_pos 1152, peak 18843, wall 10.1s
+[play] Opus 24k: 16000Hz decoded 10.02s in 402.4 ms (emu-clock) = 40.16 ms/s; waves queued 40, done(now) 4, seq_id 0, sample_pos 576, peak 18508, wall 10.1s
+[mic] micInit rc=0x00000000 (0 = ok), sample data size 196604
+[mic] StartSampling 16360Hz PCM16 loop rc=0x00000000
+[mic] 3 s capture: 48552 samples (expect ~49080 @16360Hz), offset changes 190, peak 0 (0 => emulator mic silent/null), opus frames 148, 1185 B, encode 651.4 ms emu-clock
+[enc] opus 24 kbps VOIP complexity 0: 10.0s audio -> 14950 B (11.9 kbps), 986.4 ms emu-clock = 98.44 ms/s
+[enc] opus 24 kbps VOIP complexity 5: 10.0s audio -> 14643 B (11.7 kbps), 2500.5 ms emu-clock = 249.55 ms/s
+[enc] opus 24 kbps VOIP complexity 10: 10.0s audio -> 15076 B (12.0 kbps), 4308.1 ms emu-clock = 429.95 ms/s
+SUMMARY AAC-LC ADTS (And) 44100Hz 10.01s decode 33.24 ms/s waves 108/4 seq 0 peak 19554 OK
+SUMMARY AAC-LC M4A (iOS) 44100Hz 10.01s decode 33.18 ms/s waves 108/4 seq 0 peak 19554 OK
+SUMMARY MP3 (Desktop) 44100Hz 10.06s decode 40.41 ms/s waves 109/4 seq 0 peak 18843 OK
+SUMMARY Opus 24k 16000Hz 10.02s decode 40.16 ms/s waves 40/4 seq 0 peak 18508 OK
+DONE (press START)

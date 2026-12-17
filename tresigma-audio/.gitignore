@@ -1,0 +1,8 @@
+.prefix/
+.prefix-host/
+target/
+*.3dsx
+*.elf
+*.smdh
+hostbench
+bench/hostbench_*
