@@ -173,7 +173,7 @@ mod tests {
             "pni_signed_pre_key":"t","aci_kyber_last_resort":"k","pni_kyber_last_resort":"l"}"#;
         let a = Account::from_json(old).unwrap();
         assert_eq!((a.aci.as_str(), a.device_id, a.registration_id), ("a", 2, 5));
-        let out = String::from_utf8(a.to_json()).unwrap(); // a re-serialised Account (a new link) has none of them
+        let out = String::from_utf8(a.to_json().to_vec()).unwrap(); // a re-serialised Account (a new link) has none of them
         for gone in ["account_entropy_pool", "profile_key", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
             assert!(!out.contains(gone), "{gone} still persisted");
         }
