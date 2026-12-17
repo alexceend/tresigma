@@ -53,8 +53,9 @@ fn pct(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 /// Request path of the authenticated websocket (libsignal-service-rs: login=<aci>.<device>&password=...). Contains the password: never log it.
-pub fn ws_path(a: &Account) -> String {
-    format!("/v1/websocket/?login={}.{}&password={}", pct(&a.aci), a.device_id, pct(&a.password))
+pub fn ws_path(a: &Account) -> zeroize::Zeroizing<String> {
+    let pw = zeroize::Zeroizing::new(pct(&a.password));
+    zeroize::Zeroizing::new(format!("/v1/websocket/?login={}.{}&password={}", pct(&a.aci), a.device_id, &*pw))
 }
 
 const REQ_TIMEOUT: Duration = Duration::from_secs(20);

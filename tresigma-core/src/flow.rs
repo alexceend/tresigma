@@ -12,7 +12,7 @@ pub const USER_AGENT: &str = "tresigma/0.1";
 
 /// Everything needed after linking. Serialized as JSON with base64 blobs. Deliberately NOT `Debug`:
 /// it holds private keys and the account password.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct Account {
     pub number: Option<String>,
     pub aci: String,
@@ -30,8 +30,9 @@ pub struct Account {
 }
 
 impl Account {
-    pub fn to_json(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("plain struct")
+    /// Plain JSON of the secrets: the caller wipes it (`Zeroizing`) and only hands it to an `EncStorage`.
+    pub fn to_json(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(serde_json::to_vec(self).expect("plain struct"))
     }
     pub fn from_json(b: &[u8]) -> Result<Self, Error> {
         serde_json::from_slice(b).map_err(|_| Error::BadMessage("account file"))

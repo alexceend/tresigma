@@ -41,6 +41,7 @@ mod simdemo {
     use ctru::services::gfx::Screen;
     use std::io::Write;
 
+    extern "C" { fn APT_CheckNew3DS(out: *mut bool) -> i32; }
     fn heap() -> (i32, u32) {
         #[allow(improper_ctypes)]
         extern "C" { fn mallinfo() -> [i32; 10]; fn linearSpaceFree() -> u32; }
@@ -66,7 +67,25 @@ mod simdemo {
 
     pub fn run(gfx: &Gfx, hid: &mut Hid, be: RealBackend) {
         let mut app = App::new(be);
-        let (mut stage, mut sf, mut frames, mut hold, mut touch) = (0u32, 0u32, 0u32, 0u32, (0, 0));
+        let (mut stage, mut sf, mut frames, mut hold, mut touch) = (100u32, 0u32, 0u32, 0u32, (0, 0));
+        ui::install_apt_hook();
+        let mut new3ds = false;
+        let r = unsafe { APT_CheckNew3DS(&mut new3ds) };
+        log(&format!("APT_CheckNew3DS rc={r} new3ds={new3ds}"));
+        // Argon2id calibration in guest time (Instant = svcGetSystemTick on the 3DS): picks KdfParams::DEFAULT.
+        for (m, t) in [(1024, 1), (4096, 1), (4096, 3), (8192, 2)] {
+            let t0 = std::time::Instant::now();
+            let ok = tresigma_core::crypt::derive(b"calibration", &[7u8; 16], tresigma_core::crypt::KdfParams { m_kib: m, t }).is_ok();
+            log(&format!("argon2id m={m}KiB t={t} ok={ok}: {} ms guest", t0.elapsed().as_millis()));
+        }
+        let mut pw_t0 = std::time::Instant::now();
+        let mut n_msgs = 0;
+        // passphrase keys: "qwertyuiop" and the wrong one "asdfghjkl" (key centres of the touch keyboard); Enter = (280, 219)
+        let good: Vec<(i32, i32)> = (0..10).map(|i| (i * 32 + 15, 123)).collect();
+        let bad: Vec<(i32, i32)> = (0..9).map(|i| (16 + i * 32 + 15, 155)).collect();
+        let typ = |sf: u32, base: u32, keys: &[(i32, i32)]| -> Option<(i32, i32)> {
+            (sf >= base && (sf - base) % 8 == 0 && ((sf - base) / 8) as usize <= keys.len()).then(|| keys.get(((sf - base) / 8) as usize).copied().unwrap_or((280, 219)))
+        };
         let (mut peak, mut min_free) = (0, u32::MAX);
         let mut last_url = None;
         let mut last_att = String::new();
@@ -84,6 +103,20 @@ mod simdemo {
             let url = app.be.link_url();
             if url != last_url { log(&format!("frame {frames}: link url {}", if url.is_some() { "new QR" } else { "cleared" })); last_url = url; }
             match stage {
+                100 if sf > 10 && app.be.lock_state() != ui::backend::LockState::Open => { snap = Some("lock_1_setup"); stage = 101; sf = 0; }
+                101 => { tap = typ(sf, 10, &good); if sf == 86 { snap = Some("lock_2_typed"); } if sf == 90 { stage = 102; sf = 0; } } // Enter is the 11th tap, at sf = 10 + 8*10
+                102 if sf == 10 => { snap = Some("lock_3_confirm"); }
+                102 => { tap = typ(sf, 20, &good); if sf == 100 { pw_t0 = std::time::Instant::now(); stage = 103; sf = 0; } }
+                103 if app.be.lock_state() == ui::backend::LockState::Open => { log(&format!("setup passphrase + first unlock: {} ms guest", pw_t0.elapsed().as_millis())); stage = 0; sf = 0; }
+                30 => { app.idle_limit = Some(std::time::Duration::from_secs(5)); n_msgs = app.be.messages(1).len(); log(&format!("idle test: limit 5 s, {n_msgs} msgs in thread")); stage = 31; sf = 0; }
+                31 if app.be.lock_state() == ui::backend::LockState::Unlock => { log(&format!("auto-lock after idle (frame {frames}); app holds {} threads, chat open {}", app.thread_count(), app.chat_open())); snap = Some("lock_4_locked"); stage = 32; sf = 0; }
+                32 => { tap = typ(sf, 10, &bad); if sf == 82 { stage = 33; sf = 0; } }
+                33 if !app.lock_info().0 && !app.lock_info().1.is_empty() && sf > 10 => { log(&format!("wrong passphrase: '{}'", app.lock_info().1)); snap = Some("lock_5_wrong"); stage = 34; sf = 0; }
+                34 => { tap = typ(sf, 10, &good); if sf == 90 { pw_t0 = std::time::Instant::now(); stage = 35; sf = 0; } }
+                35 if app.be.lock_state() == ui::backend::LockState::Open => { log(&format!("unlock: {} ms guest", pw_t0.elapsed().as_millis())); app.idle_limit = Some(std::time::Duration::from_secs(300)); snap = Some("lock_6_unlocked"); stage = 36; sf = 0; }
+                36 if sf == 20 => { tap = Some((100, 20)); }
+                36 if sf == 50 => { log(&format!("after unlock: {} msgs in thread (was {n_msgs})", app.be.messages(1).len())); snap = Some("lock_7_chat_after_unlock"); }
+                36 if sf == 60 => { break; }
                 0 if app.be.link_url().is_some() && sf > 20 => { snap = Some("1_link"); stage = 1; sf = 0; }
                 1 if app.scr == ui::Scr::List && !threads.is_empty() && sf > 20 => { snap = Some("2_list"); stage = 2; sf = 0; }
                 2 if sf == 10 => { tap = Some((100, 20)); } // first row
@@ -111,7 +144,7 @@ mod simdemo {
                 22 if app.be.messages(1).len() >= 7 && app.toast.is_none() && sf > 20 => { snap = Some("7_call_history"); stage = 23; sf = 0; }
                 23 if sf == 5 => { tap = Some((160, 210)); } // Atras
                 23 if sf == 25 => { snap = Some("8_list_call"); stage = 24; sf = 0; }
-                24 if sf == 20 => { break; }
+                24 if sf == 20 => { stage = 30; sf = 0; }
                 _ => {}
             }
             if let Some(k) = press { inp.down |= k; }
@@ -119,8 +152,8 @@ mod simdemo {
             if st != last_att { log(&format!("frame {frames}: att {st}")); last_att = st; }
             if let Some(t) = tap { touch = t; hold = 3; inp.tdown = true; }
             if hold > 0 { hold -= 1; inp.touch = Some(touch); inp.held |= KeyPad::TOUCH; }
-            if frames > 60 * 240 { log(&format!("timeout in stage {stage}; status {}", app.be.status())); break; }
-            if !app.update(&inp) { break; }
+            if frames > 60 * 600 { log(&format!("timeout in stage {stage}; status {}", app.be.status())); break; }
+            if !ui::apt_alive() || !app.update(&inp) { break; }
             let (h, l) = heap();
             peak = peak.max(h);
             min_free = min_free.min(l);
