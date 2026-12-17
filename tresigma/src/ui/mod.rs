@@ -433,7 +433,7 @@ impl<B: Backend> App<B> {
             let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
             let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw) + 16;
             let x = if m.from_me { 400 - 14 - w } else { 8 };
-            if c.sel == Some(i) { top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); }
+            if c.sel == Some(i) { top.rrect(x - 4, y - 4, w + 8, h + 8, FG); top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); } // 4 px two-tone ring: unmistakable on any bubble
             top.rrect(x, y, w, h, if m.from_me { MINE } else { THEIRS });
             let tc = if m.from_me { ONMINE } else { FG };
             let mh = m.att.as_ref().map_or(0, |a| media_size(a).1);
