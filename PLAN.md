@@ -38,10 +38,12 @@ Si b o c fallan: parar y reportar.
 - Azahar necesita un dspfirm.cdc de relleno en sdmc/3ds/ para iniciar ndsp (no esta en git).
 - Pendiente solo en hardware real: audio audible, latencia/underruns de ndsp, coste real en ARM11, calidad del micro.
 
-## Fase 6 — llamadas (investigacion, NO compromiso)
-- Signal usa RingRTC (Rust, WebRTC propio): ICE/STUN/TURN, DTLS-SRTP, Opus, senalizacion por mensajes de llamada (CallMessage), llamadas de grupo con SFU. En una ARM11 de 268 MHz y ~64 MB utiles es muy probable que NO sea viable en tiempo real (criptografia SRTP + Opus + jitter buffer + ICE + red WiFi 802.11g de la 3DS).
-- Plan: (1) estudio de viabilidad medido: CPU de Opus encode/decode + SRTP AES-GCM + ICE minimo; (2) si es viable, solo llamadas de voz 1:1 sin video; (3) alternativa realista: rechazar/indicar "llamada entrante" y mostrar historial de llamadas via sync messages, sin audio.
-- Puerta go/no-go antes de escribir codigo de llamadas: benchmark de Opus+SRTP en hardware real. Video y llamadas de grupo: descartados.
+## Fase 6 — llamadas (estudio hecho: docs/calls-feasibility.md, tresigma-calls/)
+- Medicion: en Azahar los tiempos son ciclos de guest (~1 tick/instruccion, sin modelo de cache): cota inferior CPI=1 para la ARM11, no tiempo de host. Real: ~1.1-2x peor (SIN MEDIR).
+- Veredicto: GO-con-limites para voz 1:1, condicionado a una prueba en hardware real. Old 3DS solo con perfil de envio degradado (Opus 16 kHz, complejidad 0-1, paquetes de 20 ms, ICE solo-relay): 27% de un nucleo a CPI=1, estimado 30-54% real. El perfil por defecto de Signal (48 kHz, c9, 60 ms) es NO-GO en Old 3DS. New 3DS: holgado (estimado 14-26%).
+- Bloqueos: (1) RingRTC no es portable (envuelve libwebrtc C++ de Signal): habria que escribir STUN/TURN/ICE, SRTP y RTP-data desde cero; (2) medios con AES-256-GCM (clave por X25519+HKDF, NO DTLS-SRTP) y control por RTP PT 101; (3) WiFi 802.11b/g con jitter sin medir; (4) un solo nucleo en Old 3DS; (5) los parametros SDP estan fuera del repo RingRTC: hace falta capturar una llamada real.
+- Fallback viable ya: mostrar llamada entrante desde el Offer, responder Hangup/Busy y guardar historial desde sync messages, sin audio.
+- Siguiente en esta linea solo tras una medicion en hardware real.
 
 ## Orden y dependencias
 Fase 1 (enlace real) -> Fase 2 verificada contra servidor -> Fase 4 imagenes -> Fase 5 audio -> Fase 6 solo si el benchmark pasa. Todo lo que dependa del servidor real requiere la prueba con una cuenta (escaneo del QR por el usuario).
@@ -49,7 +51,7 @@ Fase 1 (enlace real) -> Fase 2 verificada contra servidor -> Fase 4 imagenes -> 
 ## Resultados Fase 0 (2026-12-17)
 - 0a OK: hello-world corre en Azahar (phase0/hello).
 - 0b GO (resuelto): mbedtls 2.28 + TLS1.2 funciona contra chat/storage/cdn.signal.org en Azahar, verificando la CA privada de Signal. Clave: ofrecer SOLO suites ECDHE-RSA (mbedtls_ssl_conf_ciphersuites); si se ofrece alguna suite ECDSA, chat.signal.org sirve su cert Ed25519 y falla (-0x3C80 / alert 80). Verificado con openssl y en Azahar (phase0/tls, sdmc tls_log.txt: HTTP 404 desde chat.signal.org). ~45KB heap/sesion. wolfSSL descartado como principal, pero queda como plan B VERIFICADO: wolfSSL 5.9.4 (phase0/wolfssl, necesita WOLFSSL_SP_4096) verifica el cert Ed25519 directo, negocia TLS 1.3 con chacha20-poly1305, GET /v1/config=404 y el upgrade WebSocket a /v1/websocket/ devuelve 101; 587KB, ~3KB heap extra por sesion.
-- 0c GO: libsignal v0.109.3 (libsignal-protocol, PQXDH/Kyber1024) compila sin parches para armv6k-nintendo-3ds, todo Rust puro, self-test PASS en Azahar (reproducido). 3dsx 1.6MB. Tiempos del emulador (host): PQXDH 69ms. En ARM11 real sera 20-50x mas lento (sin medir).
+- 0c GO: libsignal v0.109.3 (libsignal-protocol, PQXDH/Kyber1024) compila sin parches para armv6k-nintendo-3ds, todo Rust puro, self-test PASS en Azahar (reproducido). 3dsx 1.6MB. PQXDH 69ms en Azahar = ciclos de guest (~18M ciclos a 268MHz, CPI=1), NO tiempo de host: en ARM11 real probablemente 1.1-2x mas (sin medir). Corrige la estimacion previa de 20-50x.
 - Protocolo de vinculacion: docs/linking-protocol.md. Hallazgos: el servidor migra prekeys/envio a gRPC (HTTP/2) segun libsignal-service-rs e71e575 (sin confirmar en produccion: PROBAR primero); sesiones nuevas exigen SPQR; WebSocket HTTP/1.1 a provisioning devuelve 101.
 - 0d pendiente: RAM real y rendimiento en hardware 3DS.
 
