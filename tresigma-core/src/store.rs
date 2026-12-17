@@ -1,0 +1,374 @@
+//! Persistent protocol store over a `Storage` medium (sdmc: on the 3DS, a tempdir in tests) plus a tiny message DB.
+//! Nothing is cached: every trait call reads/writes one small file, so peak RAM is one session record, not the whole store.
+//! Layout: `identity` | `meta` | `pk/<id>` | `spk/<id>` | `kpk/<id>` (one-time kyber) | `klr/<id>` (last resort) |
+//! `klr_used/<id>` | `ses/<aci>.<dev>` | `rid/<aci>.<dev>` | `msg/<thread>`.
+use crate::Error;
+use async_trait::async_trait;
+use libsignal_protocol::{
+    error::Result as SResult, Direction, GenericSignedPreKey, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore,
+    KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, PublicKey,
+    SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
+};
+use std::{cell::RefCell, future::Future, io, rc::Rc};
+
+/// Reject session records bigger than this (libsignal allows up to 2000 skipped keys per chain, ~100+ KB each);
+/// bounds RAM on a 64 MB device. shortcut: we refuse instead of pruning, since libsignal's caps are not configurable here.
+pub const MAX_SESSION_BYTES: usize = 192 * 1024;
+pub const MAX_THREAD_MESSAGES: usize = 200;
+const MAX_BODY: usize = 8 * 1024;
+const MAX_KYBER_BASE_KEYS: usize = 64;
+
+pub trait Storage {
+    fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>>;
+    /// Plain (non-atomic) write; creates parent dirs. Callers go through `put` (tmp + rename).
+    fn write(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+    /// Replaces `to` if it exists.
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()>;
+    /// Missing file is not an error.
+    fn remove(&mut self, path: &str) -> io::Result<()>;
+    /// File names (not paths) directly in `dir`; missing dir = empty.
+    fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+}
+
+/// `std::fs` backed storage rooted at a directory (`sdmc:/3ds/tresigma/` on the console).
+pub struct FsStorage(pub std::path::PathBuf);
+
+impl Storage for FsStorage {
+    fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> {
+        let f = self.0.join(p);
+        match std::fs::read(&f) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // FAT can't rename over a file, so `rename` = remove + rename. A crash in between leaves only the complete .tmp.
+                let t = self.0.join(format!("{p}.tmp"));
+                match std::fs::rename(&t, &f).and_then(|_| std::fs::read(&f)) {
+                    Ok(d) => Ok(Some(d)),
+                    Err(_) => Ok(None),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> {
+        let f = self.0.join(p);
+        if let Some(dir) = f.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(f, d)
+    }
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let _ = std::fs::remove_file(self.0.join(to));
+        std::fs::rename(self.0.join(from), self.0.join(to))
+    }
+    fn remove(&mut self, p: &str) -> io::Result<()> {
+        match std::fs::remove_file(self.0.join(p)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        match std::fs::read_dir(self.0.join(dir)) {
+            Ok(rd) => Ok(rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| !n.ends_with(".tmp")).collect()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub type Shared<S> = Rc<RefCell<S>>;
+
+/// Drive a future whose awaits are all immediately ready (every store call here is synchronous).
+pub fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match f.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => unreachable!("store futures never suspend"),
+    }
+}
+
+fn put<S: Storage>(s: &Shared<S>, p: &str, d: &[u8]) -> io::Result<()> {
+    let (mut s, t) = (s.borrow_mut(), format!("{p}.tmp"));
+    s.write(&t, d)?;
+    s.rename(&t, p)
+}
+fn get<S: Storage>(s: &Shared<S>, p: &str) -> io::Result<Option<Vec<u8>>> {
+    s.borrow().read(p)
+}
+#[derive(Debug)]
+struct StorageError(String);
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for StorageError {}
+fn ioe(e: io::Error) -> SignalProtocolError {
+    SignalProtocolError::ApplicationCallbackError("storage", Box::new(StorageError(e.to_string())))
+}
+/// True when a libsignal error came from the storage medium (do not ack, retry later).
+pub fn is_storage_error(e: &SignalProtocolError) -> bool {
+    matches!(e, SignalProtocolError::ApplicationCallbackError("storage", _))
+}
+fn addr_file(a: &ProtocolAddress) -> SResult<String> {
+    let n = a.name();
+    if n.is_empty() || n.len() > 64 || !n.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        return Err(SignalProtocolError::InvalidArgument("address name".into()));
+    }
+    Ok(format!("{n}.{}", u32::from(a.device_id())))
+}
+
+pub struct IdentityFiles<S> { st: Shared<S>, pair: IdentityKeyPair, reg: u32 }
+pub struct SessionFiles<S>(Shared<S>);
+pub struct PreKeyFiles<S>(Shared<S>);
+pub struct SignedFiles<S>(Shared<S>);
+pub struct KyberFiles<S>(Shared<S>);
+
+#[async_trait(?Send)]
+impl<S: Storage> IdentityKeyStore for IdentityFiles<S> {
+    async fn get_identity_key_pair(&self) -> SResult<IdentityKeyPair> { Ok(self.pair) }
+    async fn get_local_registration_id(&self) -> SResult<u32> { Ok(self.reg) }
+    async fn save_identity(&mut self, a: &ProtocolAddress, id: &IdentityKey) -> SResult<IdentityChange> {
+        let old = self.get_identity(a).await?;
+        if old.as_ref() != Some(id) {
+            put(&self.st, &format!("rid/{}", addr_file(a)?), &id.serialize()).map_err(ioe)?;
+        }
+        Ok(IdentityChange::from_changed(old.is_some_and(|o| o != *id)))
+    }
+    /// Trust on first use.
+    async fn is_trusted_identity(&self, a: &ProtocolAddress, id: &IdentityKey, _: Direction) -> SResult<bool> {
+        Ok(self.get_identity(a).await?.is_none_or(|k| k == *id))
+    }
+    async fn get_identity(&self, a: &ProtocolAddress) -> SResult<Option<IdentityKey>> {
+        get(&self.st, &format!("rid/{}", addr_file(a)?)).map_err(ioe)?.map(|b| IdentityKey::decode(&b)).transpose()
+    }
+}
+
+#[async_trait(?Send)]
+impl<S: Storage> SessionStore for SessionFiles<S> {
+    async fn load_session(&self, a: &ProtocolAddress) -> SResult<Option<SessionRecord>> {
+        match get(&self.0, &format!("ses/{}", addr_file(a)?)).map_err(ioe)? {
+            None => Ok(None),
+            Some(b) if b.len() > MAX_SESSION_BYTES => Err(SignalProtocolError::InvalidState("load_session", "record too large".into())),
+            Some(b) => SessionRecord::deserialize(&b).map(Some),
+        }
+    }
+    async fn store_session(&mut self, a: &ProtocolAddress, r: &SessionRecord) -> SResult<()> {
+        let b = r.serialize()?;
+        if b.len() > MAX_SESSION_BYTES {
+            return Err(SignalProtocolError::InvalidState("store_session", "record too large".into()));
+        }
+        put(&self.0, &format!("ses/{}", addr_file(a)?), &b).map_err(ioe)
+    }
+}
+
+#[async_trait(?Send)]
+impl<S: Storage> PreKeyStore for PreKeyFiles<S> {
+    async fn get_pre_key(&self, id: PreKeyId) -> SResult<PreKeyRecord> {
+        PreKeyRecord::deserialize(&get(&self.0, &format!("pk/{id}")).map_err(ioe)?.ok_or(SignalProtocolError::InvalidPreKeyId)?)
+    }
+    async fn save_pre_key(&mut self, id: PreKeyId, r: &PreKeyRecord) -> SResult<()> {
+        put(&self.0, &format!("pk/{id}"), &r.serialize()?).map_err(ioe)
+    }
+    async fn remove_pre_key(&mut self, id: PreKeyId) -> SResult<()> {
+        self.0.borrow_mut().remove(&format!("pk/{id}")).map_err(ioe)
+    }
+}
+
+#[async_trait(?Send)]
+impl<S: Storage> SignedPreKeyStore for SignedFiles<S> {
+    async fn get_signed_pre_key(&self, id: SignedPreKeyId) -> SResult<SignedPreKeyRecord> {
+        SignedPreKeyRecord::deserialize(&get(&self.0, &format!("spk/{id}")).map_err(ioe)?.ok_or(SignalProtocolError::InvalidSignedPreKeyId)?)
+    }
+    async fn save_signed_pre_key(&mut self, id: SignedPreKeyId, r: &SignedPreKeyRecord) -> SResult<()> {
+        put(&self.0, &format!("spk/{id}"), &r.serialize()?).map_err(ioe)
+    }
+}
+
+impl<S: Storage> KyberFiles<S> {
+    /// Last-resort keys are never deleted when used (only their base keys are remembered).
+    pub fn save_last_resort(&mut self, id: KyberPreKeyId, r: &KyberPreKeyRecord) -> SResult<()> {
+        put(&self.0, &format!("klr/{id}"), &r.serialize()?).map_err(ioe)
+    }
+}
+
+#[async_trait(?Send)]
+impl<S: Storage> KyberPreKeyStore for KyberFiles<S> {
+    async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> SResult<KyberPreKeyRecord> {
+        let b = match get(&self.0, &format!("kpk/{id}")).map_err(ioe)? {
+            Some(b) => b,
+            None => get(&self.0, &format!("klr/{id}")).map_err(ioe)?.ok_or(SignalProtocolError::InvalidKyberPreKeyId)?,
+        };
+        KyberPreKeyRecord::deserialize(&b)
+    }
+    /// One-time key (the trait has no way to say "last resort"; use `save_last_resort`).
+    async fn save_kyber_pre_key(&mut self, id: KyberPreKeyId, r: &KyberPreKeyRecord) -> SResult<()> {
+        put(&self.0, &format!("kpk/{id}"), &r.serialize()?).map_err(ioe)
+    }
+    async fn mark_kyber_pre_key_used(&mut self, id: KyberPreKeyId, _: SignedPreKeyId, base: &PublicKey) -> SResult<()> {
+        if get(&self.0, &format!("kpk/{id}")).map_err(ioe)?.is_some() {
+            return self.0.borrow_mut().remove(&format!("kpk/{id}")).map_err(ioe);
+        }
+        let (p, base) = (format!("klr_used/{id}"), base.serialize());
+        let mut seen = get(&self.0, &p).map_err(ioe)?.unwrap_or_default();
+        if seen.chunks(33).any(|c| c == &*base) {
+            return Err(SignalProtocolError::InvalidMessage(libsignal_protocol::CiphertextMessageType::PreKey, "reused base key".into()));
+        }
+        seen.extend_from_slice(&base);
+        let keep = seen.len().saturating_sub(MAX_KYBER_BASE_KEYS * 33);
+        put(&self.0, &p, &seen[keep..]).map_err(ioe)
+    }
+}
+
+pub struct Store<S> {
+    pub session: SessionFiles<S>,
+    pub identity: IdentityFiles<S>,
+    pub pre_key: PreKeyFiles<S>,
+    pub signed: SignedFiles<S>,
+    pub kyber: KyberFiles<S>,
+    st: Shared<S>,
+}
+
+impl<S: Storage> Store<S> {
+    fn new(st: Shared<S>, pair: IdentityKeyPair, reg: u32) -> Self {
+        Self {
+            session: SessionFiles(st.clone()), pre_key: PreKeyFiles(st.clone()), signed: SignedFiles(st.clone()),
+            kyber: KyberFiles(st.clone()), identity: IdentityFiles { st: st.clone(), pair, reg }, st,
+        }
+    }
+
+    /// Fresh store for `pair`. Overwrites an existing identity file (caller decides).
+    pub fn create(storage: S, pair: IdentityKeyPair, reg: u32) -> Result<Self, Error> {
+        let st = Rc::new(RefCell::new(storage));
+        put(&st, "identity", &[&reg.to_be_bytes()[..], &pair.serialize()].concat()).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(Self::new(st, pair, reg))
+    }
+
+    pub fn open(storage: S) -> Result<Self, Error> {
+        let st = Rc::new(RefCell::new(storage));
+        let b = get(&st, "identity").map_err(|e| Error::Io(e.to_string()))?.ok_or(Error::BadMessage("no identity file"))?;
+        if b.len() < 5 { return Err(Error::BadMessage("identity file")); }
+        let pair = IdentityKeyPair::try_from(&b[4..])?;
+        Ok(Self::new(st, pair, u32::from_be_bytes(b[..4].try_into().unwrap())))
+    }
+
+    /// Import the ACI half of a freshly linked `flow::Account` (identity, signed prekey, kyber last resort).
+    pub fn from_account(storage: S, a: &crate::flow::Account) -> Result<Self, Error> {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        let d = |s: &str| B64.decode(s).map_err(|_| Error::BadMessage("account base64"));
+        let mut s = Self::create(storage, IdentityKeyPair::try_from(&*d(&a.aci_identity)?)?, a.registration_id)?;
+        let spk = SignedPreKeyRecord::deserialize(&d(&a.aci_signed_pre_key)?)?;
+        let kpk = KyberPreKeyRecord::deserialize(&d(&a.aci_kyber_last_resort)?)?;
+        block_on(s.signed.save_signed_pre_key(spk.id()?, &spk))?;
+        s.kyber.save_last_resort(kpk.id()?, &kpk)?;
+        Ok(s)
+    }
+
+    pub fn shared(&self) -> Shared<S> { self.st.clone() }
+
+    /// Device ids we hold a session for, for one account.
+    pub fn sessions_for(&self, name: &str) -> Result<Vec<libsignal_protocol::DeviceId>, Error> {
+        let l = self.st.borrow().list("ses").map_err(|e| Error::Io(e.to_string()))?;
+        Ok(l.iter().filter_map(|f| f.strip_prefix(name)?.strip_prefix('.')?.parse::<u8>().ok()?.try_into().ok()).filter_map(|d: u8| libsignal_protocol::DeviceId::new(d).ok()).collect())
+    }
+
+    pub fn delete_session(&self, a: &ProtocolAddress) -> Result<(), Error> {
+        let f = addr_file(a)?;
+        self.st.borrow_mut().remove(&format!("ses/{f}")).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    pub fn count(&self, dir: &str) -> usize {
+        self.st.borrow().list(dir).map_or(0, |l| l.len())
+    }
+
+    /// Reserve `n` consecutive ids (`which`: 0 = one-time EC, 1 = one-time kyber). Persisted before use so ids never repeat.
+    pub fn alloc_ids(&self, which: usize, n: u32) -> Result<u32, Error> {
+        let mut m = get(&self.st, "meta").map_err(|e| Error::Io(e.to_string()))?.filter(|m| m.len() == 8).unwrap_or_else(|| [1u32.to_be_bytes(), 2u32.to_be_bytes()].concat());
+        let r = which * 4..which * 4 + 4;
+        let start = u32::from_be_bytes(m[r.clone()].try_into().unwrap());
+        // ids are 24-bit; restart at 2 when the space runs out (only after 16M keys)
+        let start = if start + n >= 0xFF_FFFF { 2 } else { start };
+        m[r].copy_from_slice(&(start + n).to_be_bytes());
+        put(&self.st, "meta", &m).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(start)
+    }
+}
+
+// ---- message DB -------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// Sender-side timestamp in ms; with `outgoing` it identifies the message (dedupe key).
+    pub ts: u64,
+    pub outgoing: bool,
+    pub body: String,
+}
+
+/// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing) | len u32 BE | body.
+pub struct MessageDb<S>(Shared<S>);
+
+impl<S: Storage> MessageDb<S> {
+    pub fn new(st: Shared<S>) -> Self { Self(st) }
+
+    fn path(thread: &str) -> Result<String, Error> {
+        if thread.is_empty() || thread.len() > 64 || !thread.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            return Err(Error::BadMessage("thread id"));
+        }
+        Ok(format!("msg/{thread}"))
+    }
+
+    pub fn load(&self, thread: &str) -> Result<Vec<Message>, Error> {
+        let b = get(&self.0, &Self::path(thread)?).map_err(|e| Error::Io(e.to_string()))?.unwrap_or_default();
+        let (mut out, mut r) = (vec![], &b[..]);
+        // a truncated tail (crash mid-write is impossible with tmp+rename, but be tolerant) just ends the log
+        while r.len() >= 13 {
+            let n = u32::from_be_bytes(r[9..13].try_into().unwrap()) as usize;
+            if r.len() < 13 + n { break; }
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, body: String::from_utf8_lossy(&r[13..13 + n]).into_owned() });
+            r = &r[13 + n..];
+        }
+        Ok(out)
+    }
+
+    /// Returns false if the message was already stored (redelivery).
+    pub fn append(&mut self, thread: &str, m: &Message) -> Result<bool, Error> {
+        let mut all = self.load(thread)?;
+        if all.iter().any(|x| x.ts == m.ts && x.outgoing == m.outgoing) { return Ok(false); }
+        let mut m = m.clone();
+        if m.body.len() > MAX_BODY {
+            let mut n = MAX_BODY;
+            while !m.body.is_char_boundary(n) { n -= 1; }
+            m.body.truncate(n);
+        }
+        all.push(m);
+        let skip = all.len().saturating_sub(MAX_THREAD_MESSAGES);
+        let mut out = vec![];
+        for m in &all[skip..] {
+            out.extend_from_slice(&m.ts.to_be_bytes());
+            out.push(m.outgoing as u8);
+            out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
+            out.extend_from_slice(m.body.as_bytes());
+        }
+        put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Conversations, most recently active first: (thread id, last message).
+    pub fn threads(&self) -> Result<Vec<(String, Message)>, Error> {
+        let l = self.0.borrow().list("msg").map_err(|e| Error::Io(e.to_string()))?;
+        let mut v: Vec<_> = l.into_iter().filter_map(|t| { let last = self.load(&t).ok()?.pop()?; Some((t, last)) }).collect();
+        v.sort_by(|a, b| b.1.ts.cmp(&a.1.ts));
+        Ok(v)
+    }
+}
+
+// Content padding (0x80 then zeros). Lives here only because receive and send share it.
+pub fn unpad(mut p: Vec<u8>) -> Result<Vec<u8>, Error> {
+    while p.last() == Some(&0) { p.pop(); }
+    if p.pop() != Some(0x80) { return Err(Error::BadPadding); }
+    Ok(p)
+}
+pub fn pad(mut p: Vec<u8>) -> Vec<u8> {
+    p.push(0x80);
+    p.resize(p.len().div_ceil(80) * 80, 0);
+    p
+}

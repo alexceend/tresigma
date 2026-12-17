@@ -1,0 +1,85 @@
+// Subset of Signal's WebSocketResources.proto + SignalService.proto (field numbers from libsignal-service-rs e4b545d).
+// Unknown fields are skipped by prost; opaque submessages we do not interpret are declared as `bytes`.
+syntax = "proto2";
+package signalservice;
+
+message WebSocketRequestMessage {
+  optional string verb = 1;
+  optional string path = 2;
+  optional bytes body = 3;
+  repeated string headers = 5;
+  optional uint64 id = 4;
+}
+message WebSocketResponseMessage {
+  optional uint64 id = 1;
+  optional uint32 status = 2;
+  optional string message = 3;
+  repeated string headers = 5;
+  optional bytes body = 4;
+}
+message WebSocketMessage {
+  enum Type { UNKNOWN = 0; REQUEST = 1; RESPONSE = 2; }
+  optional Type type = 1;
+  optional WebSocketRequestMessage request = 2;
+  optional WebSocketResponseMessage response = 3;
+}
+
+message Envelope {
+  enum Type {
+    UNKNOWN = 0;
+    DOUBLE_RATCHET = 1;
+    PREKEY_MESSAGE = 3;
+    SERVER_DELIVERY_RECEIPT = 5;
+    UNIDENTIFIED_SENDER = 6;
+    PLAINTEXT_CONTENT = 8;
+  }
+  optional Type type = 1;
+  optional string sourceServiceId = 11;
+  optional uint32 sourceDeviceId = 7;
+  optional string destinationServiceId = 13;
+  optional uint64 clientTimestamp = 5;
+  optional bytes content = 8;
+  optional string serverGuid = 9;
+  optional uint64 serverTimestamp = 10;
+  optional bytes sourceServiceIdBinary = 19;
+  optional bytes destinationServiceIdBinary = 20;
+}
+
+message GroupContextV2 {
+  optional bytes masterKey = 1;
+  optional uint32 revision = 2;
+}
+
+message DataMessage {
+  optional string body = 1;
+  optional uint32 flags = 4;
+  optional uint32 expireTimer = 5;
+  optional bytes profileKey = 6;
+  optional uint64 timestamp = 7;
+  optional GroupContextV2 groupV2 = 15;
+  optional bytes attachments = 2;
+}
+
+message SyncMessage {
+  message Sent {
+    optional string destinationServiceId = 7;
+    optional uint64 timestamp = 2;
+    optional DataMessage message = 3;
+    optional bytes destinationServiceIdBinary = 12;
+  }
+  optional Sent sent = 1;
+  optional bytes padding = 8;
+}
+
+message Content {
+  optional DataMessage dataMessage = 1;
+  optional SyncMessage syncMessage = 2;
+  optional bytes callMessage = 3;
+  optional bytes nullMessage = 4;
+  optional bytes receiptMessage = 5;
+  optional bytes typingMessage = 6;
+  optional bytes senderKeyDistributionMessage = 7;
+  optional bytes decryptionErrorMessage = 8;
+  optional bytes storyMessage = 9;
+  optional bytes editMessage = 11;
+}

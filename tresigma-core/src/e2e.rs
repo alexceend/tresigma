@@ -1,0 +1,372 @@
+//! In-process loopback: several accounts exchange text through store + receive + send + prekeys, with a test "server"
+//! that only shuttles bytes. Reloads the store from disk between messages. Never touches a network.
+use crate::{prekeys, receive::{self, Ctx, Event}, send::{self, Outcome}, store::*, proto::*};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use libsignal_protocol::*;
+use prost::Message as _;
+use serde_json::{json, Value};
+use std::{path::PathBuf, time::SystemTime};
+
+pub struct Tmp(pub PathBuf);
+impl Tmp {
+    pub fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("tresigma-test-{}-{tag}-{:x}", std::process::id(), rand::random::<u32>()));
+        Tmp(p)
+    }
+    pub fn fs(&self) -> FsStorage { FsStorage(self.0.clone()) }
+}
+impl Drop for Tmp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+pub const ALICE: &str = "aaaaaaaa-1111-4222-8333-444444444444";
+pub const BOB: &str = "bbbbbbbb-1111-4222-8333-555555555555";
+pub const CAROL: &str = "cccccccc-1111-4222-8333-666666666666";
+
+pub struct Acct { pub tmp: Tmp, pub aci: &'static str, pub dev: u32, pub store: Store<FsStorage>, pub db: MessageDb<FsStorage> }
+impl Acct {
+    fn finish(tmp: Tmp, aci: &'static str, dev: u32, store: Store<FsStorage>) -> Self {
+        let db = MessageDb::new(store.shared());
+        Acct { tmp, aci, dev, store, db }
+    }
+    /// What the app does after a restart: drop everything in RAM and reopen from the files.
+    pub fn reload(&mut self) {
+        let store = Store::open(self.tmp.fs()).unwrap();
+        self.db = MessageDb::new(store.shared());
+        self.store = store;
+    }
+    pub fn local(&self) -> ProtocolAddress { ProtocolAddress::new(self.aci.into(), DeviceId::new(self.dev as u8).unwrap()) }
+}
+
+pub fn new_acct(aci: &'static str, dev: u32, identity: IdentityKeyPair) -> Acct {
+    let tmp = Tmp::new(&aci[..4]);
+    let mut store = Store::create(tmp.fs(), identity, 1000 + dev).unwrap();
+    let mut rng = rand::rng();
+    let kp = KeyPair::generate(&mut rng);
+    let sig = identity.private_key().calculate_signature(&kp.public_key.serialize(), &mut rng).unwrap();
+    block_on(store.signed.save_signed_pre_key(1.into(), &SignedPreKeyRecord::new(1.into(), Timestamp::from_epoch_millis(1), &kp, &sig))).unwrap();
+    let k = KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, 1.into(), identity.private_key()).unwrap();
+    store.kyber.save_last_resort(1.into(), &k).unwrap();
+    Acct::finish(tmp, aci, dev, store)
+}
+
+/// The linked device (our 3DS) as produced by the Phase 1 simulated link when `sim-primary` is on.
+#[cfg(feature = "sim-primary")]
+pub fn linked_acct() -> Acct {
+    let mut rng = rand::rng();
+    let cipher = crate::provisioning::ProvisioningCipher::generate(&mut rng);
+    let a = crate::sim::run(&mut rng, &cipher, Some("+34600000000")).unwrap();
+    assert_eq!(a.aci, ALICE);
+    let tmp = Tmp::new("sim");
+    let store = Store::from_account(tmp.fs(), &a).unwrap();
+    Acct::finish(tmp, ALICE, a.device_id, store)
+}
+
+/// What chat.signal.org would answer to `GET /v2/keys/{aci}/*` for this device (one-time keys taken from `uploaded`).
+pub fn bundle_json(a: &Acct, uploaded: Option<&Value>) -> Vec<u8> {
+    let pair = block_on(a.store.identity.get_identity_key_pair()).unwrap();
+    let spk = block_on(a.store.signed.get_signed_pre_key(1.into())).unwrap();
+    let ent = |id: u32, pk: Vec<u8>, sig: Vec<u8>| json!({"keyId": id, "publicKey": B64.encode(pk), "signature": B64.encode(sig)});
+    let (pre, pq) = match uploaded {
+        Some(u) => (Some(u["preKeys"][0].clone()), u["pqPreKeys"][0].clone()),
+        None => {
+            let k = block_on(a.store.kyber.get_kyber_pre_key(1.into())).unwrap();
+            (None, ent(1, k.public_key().unwrap().serialize().to_vec(), k.signature().unwrap()))
+        }
+    };
+    let mut dev = json!({"deviceId": a.dev, "registrationId": 1000 + a.dev,
+        "signedPreKey": ent(1, spk.public_key().unwrap().serialize().to_vec(), spk.signature().unwrap()), "pqPreKey": pq});
+    if let Some(p) = pre { dev["preKey"] = p; }
+    serde_json::to_vec(&json!({"identityKey": B64.encode(pair.identity_key().serialize()), "devices": [dev]})).unwrap()
+}
+
+pub fn frame(env: &Envelope, id: u64) -> Vec<u8> {
+    WebSocketMessage {
+        r#type: Some(web_socket_message::Type::Request as i32),
+        request: Some(WebSocketRequestMessage { verb: Some("PUT".into()), path: Some("/api/v1/message".into()), body: Some(env.encode_to_vec()), id: Some(id), ..Default::default() }),
+        ..Default::default()
+    }.encode_to_vec()
+}
+
+/// The test server: takes the JSON body `from` PUT, returns the websocket frame for device `to` (None if not in the body).
+pub fn deliver(from: &Acct, to: &Acct, dest_aci: &str, body: &send::OutgoingBody, id: u64) -> Option<Vec<u8>> {
+    let j: Value = serde_json::from_slice(&body.to_json()).unwrap();
+    let m = j["messages"].as_array().unwrap().iter().find(|m| m["destinationDeviceId"] == to.dev)?;
+    assert_eq!(m["destinationRegistrationId"], 1000 + to.dev);
+    let ty = match m["type"].as_u64().unwrap() { 3 => envelope::Type::PrekeyMessage, 1 => envelope::Type::DoubleRatchet, t => panic!("type {t}") };
+    Some(frame(&Envelope {
+        r#type: Some(ty as i32), source_service_id: Some(from.aci.into()), source_device_id: Some(from.dev),
+        destination_service_id: Some(dest_aci.into()), client_timestamp: Some(j["timestamp"].as_u64().unwrap()),
+        content: Some(B64.decode(m["content"].as_str().unwrap()).unwrap()), ..Default::default()
+    }, id))
+}
+
+pub fn recv(to: &mut Acct, roots: &[PublicKey], f: &[u8]) -> (Event, Option<Vec<u8>>) {
+    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: roots, now: SystemTime::now() };
+    let h = receive::handle_frame(&mut to.store, &mut to.db, &ctx, &mut rand::rng(), f).unwrap();
+    (h.event, h.response)
+}
+
+/// What the app does to send text: sessions -> (bundles) -> encrypt -> body. Returns the PUT body.
+pub fn send_text(from: &mut Acct, dest: &Acct, uploaded: Option<&Value>, text: &str, ts: u64) -> send::OutgoingBody {
+    let mut rng = rand::rng();
+    let local = from.local();
+    // the server's device list for dest is just `dest.dev` here (real app: sessions + device 1, then 409 corrects)
+    let devs = vec![DeviceId::new(dest.dev as u8).unwrap()];
+    let missing = send::missing_sessions(&from.store, dest.aci, &devs).unwrap();
+    if !missing.is_empty() {
+        assert_eq!(send::bundle_path(dest.aci, 1), format!("/v2/keys/{}/*", dest.aci));
+        let b = send::parse_bundles(&bundle_json(dest, uploaded)).unwrap();
+        send::process_bundles(&mut from.store, &mut rng, &local, dest.aci, &b, SystemTime::now()).unwrap();
+    }
+    send::encrypt(&mut from.store, &mut rng, &local, dest.aci, &devs, &send::text_content(text, ts), ts, SystemTime::now()).unwrap()
+}
+
+fn text_of(e: Event) -> (String, String, bool, String) {
+    match e { Event::Text { thread, message, new, sender, .. } => (thread, message.body, new, sender), o => panic!("{o:?}") }
+}
+
+pub fn run_loopback(mut alice: Acct) {
+    let mut rng = rand::rng();
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let mut alice_phone = new_acct(ALICE, 1, block_on(alice.store.identity.get_identity_key_pair()).unwrap());
+    let no_roots: &[PublicKey] = &[];
+    let alice_local = alice.local();
+
+    // 1. Bob -> Alice, first message: PQXDH prekey message against Alice's last-resort keys (no one-time keys yet).
+    let body = send_text(&mut bob, &alice, None, "hola alice", 1_000);
+    assert_eq!(body.messages[0].r#type, 3);
+    let f = deliver(&bob, &alice, ALICE, &body, 7).unwrap();
+    assert!(deliver(&bob, &bob, BOB, &body, 7).is_none());
+    alice.reload(); // simulate an app restart before the message arrives
+    let (ev, resp) = recv(&mut alice, no_roots, &f);
+    assert_eq!(text_of(ev), (BOB.into(), "hola alice".into(), true, BOB.into()));
+    let ack = WebSocketMessage::decode(&*resp.unwrap()).unwrap().response.unwrap();
+    assert_eq!((ack.id, ack.status), (Some(7), Some(200)));
+    // redelivery of the same frame: undecryptable duplicate, acked, not stored twice
+    let (ev, resp) = recv(&mut alice, no_roots, &f);
+    assert!(matches!(ev, Event::Undecryptable(_)) && resp.is_some());
+    assert_eq!(alice.db.load(BOB).unwrap().len(), 1);
+
+    // 2. Alice -> Bob reply (session came from Bob's prekey message: plain ratchet message), plus Sent transcript to her phone.
+    bob.reload();
+    let body = send_text(&mut alice, &bob, None, "hola bob", 2_000);
+    // Bob is a 'prekey' bundle target for Alice? No: Alice has a session from Bob's message, but not from her own bundle fetch.
+    let f = deliver(&alice, &bob, BOB, &body, 8).unwrap();
+    let (ev, _) = recv(&mut bob, no_roots, &f);
+    assert_eq!(text_of(ev).1, "hola bob");
+    // transcript to ALICE phone (device 1), not to ourselves
+    let skip = Some(alice.dev);
+    let sync_devs = send::target_devices(&alice.store, ALICE, skip).unwrap();
+    assert_eq!(sync_devs, vec![DeviceId::new(1).unwrap()]);
+    let b = send::parse_bundles(&bundle_json(&alice_phone, None)).unwrap();
+    send::process_bundles(&mut alice.store, &mut rng, &alice_local, ALICE, &b, SystemTime::now()).unwrap();
+    let sync = send::encrypt(&mut alice.store, &mut rng, &alice_local, ALICE, &sync_devs, &send::sync_sent_content(BOB, "hola bob", 2_000), 2_000, SystemTime::now()).unwrap();
+    // the phone gets the transcript from ALICE device 2 (the 3DS)
+    let f = deliver(&alice, &alice_phone, ALICE, &sync, 9).unwrap();
+    let (ev, _) = recv(&mut alice_phone, no_roots, &f);
+    assert_eq!(text_of(ev), (BOB.into(), "hola bob".into(), true, ALICE.into()));
+    assert!(alice_phone.db.load(BOB).unwrap()[0].outgoing);
+
+    // 3. ratchet continues across reloads, several round trips with out-of-order delivery
+    let mut frames = vec![];
+    for i in 0..3u64 {
+        alice.reload();
+        bob.reload();
+        let body = send_text(&mut bob, &alice, None, &format!("b{i}"), 3_000 + i);
+        assert_eq!(body.messages[0].r#type, 1, "alice already replied in step 2");
+        frames.push(deliver(&bob, &alice, ALICE, &body, 10 + i).unwrap());
+    }
+    for i in [2usize, 0, 1] { assert_eq!(text_of(recv(&mut alice, no_roots, &frames[i]).0).1, format!("b{i}")); }
+    alice.reload();
+    let body = send_text(&mut alice, &bob, None, "reply", 4_000);
+    assert_eq!(body.messages[0].r#type, 1);
+    let f = deliver(&alice, &bob, BOB, &body, 20).unwrap();
+    assert_eq!(text_of(recv(&mut bob, no_roots, &f).0).1, "reply");
+    bob.reload();
+    let body = send_text(&mut bob, &alice, None, "after ack", 5_000);
+    assert_eq!(body.messages[0].r#type, 1);
+    let f = deliver(&bob, &alice, ALICE, &body, 21).unwrap();
+    assert_eq!(text_of(recv(&mut alice, no_roots, &f).0).1, "after ack");
+    let hist: Vec<_> = alice.db.load(BOB).unwrap().into_iter().map(|m| m.body).collect();
+    assert_eq!(hist, ["hola alice", "b2", "b0", "b1", "after ack"]); // arrival order (b2 came first)
+
+    // 4. replenish one-time prekeys; Carol's first message consumes them
+    let up = prekeys::build_upload(&mut alice.store, &mut rng, 5, 3).unwrap();
+    let up: Value = serde_json::from_slice(&up).unwrap();
+    assert_eq!((up["preKeys"].as_array().unwrap().len(), up["pqPreKeys"].as_array().unwrap().len()), (5, 3));
+    assert_eq!((alice.store.count("pk"), alice.store.count("kpk")), (5, 3));
+    let mut carol = new_acct(CAROL, 1, IdentityKeyPair::generate(&mut rng));
+    alice.reload();
+    let body = send_text(&mut carol, &alice, Some(&up), "carol here", 6_000);
+    let f = deliver(&carol, &alice, ALICE, &body, 30).unwrap();
+    let (ev, _) = recv(&mut alice, no_roots, &f);
+    assert_eq!(text_of(ev).1, "carol here");
+    assert_eq!((alice.store.count("pk"), alice.store.count("kpk")), (4, 2), "one-time keys consumed");
+    assert!(prekeys::needs_replenish(br#"{"count":3,"pqCount":50}"#).unwrap());
+    assert!(!prekeys::needs_replenish(br#"{"count":30,"pqCount":50}"#).unwrap());
+
+    // 5. thread listing is most-recent-first
+    let t = alice.db.threads().unwrap();
+    assert_eq!(t[0].0, CAROL);
+}
+
+#[test]
+fn loopback_plain() {
+    let mut rng = rand::rng();
+    run_loopback(new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng)));
+}
+
+#[cfg(feature = "sim-primary")]
+#[test]
+fn loopback_with_simulated_link() {
+    run_loopback(linked_acct());
+}
+
+#[test]
+fn sealed_sender_and_trust() {
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let root = KeyPair::generate(&mut rng);
+    let server = KeyPair::generate(&mut rng);
+    let bob_pk = *block_on(bob.store.identity.get_identity_key_pair()).unwrap().public_key();
+    let cert = |exp: u64, uuid: &str| { let mut rng = rand::rng(); SenderCertificate::new(
+        uuid.into(), None, bob_pk, DeviceId::new(1).unwrap(),
+        Timestamp::from_epoch_millis(exp), ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap(), &server.private_key, &mut rng).unwrap() };
+    let now_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+
+    let sealed = |bob: &mut Acct, c: &SenderCertificate, alice: &Acct, text: &str| {
+        // Bob needs a session with Alice (first message = prekey message inside the sealed envelope)
+        let b = send::parse_bundles(&bundle_json(alice, None)).unwrap();
+        let mut rng = rand::rng();
+        let bob_local = bob.local();
+        if send::missing_sessions(&bob.store, ALICE, &[DeviceId::new(2).unwrap()]).unwrap().len() == 1 {
+            send::process_bundles(&mut bob.store, &mut rng, &bob_local, ALICE, &b, SystemTime::now()).unwrap();
+        }
+        let ct = block_on(sealed_sender_encrypt(&ProtocolAddress::new(ALICE.into(), DeviceId::new(2).unwrap()), c, &pad(send::text_content(text, 1)), &mut bob.store.session, &mut bob.store.identity, SystemTime::now(), &mut rng)).unwrap();
+        frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(ALICE.into()), client_timestamp: Some(1), content: Some(ct), ..Default::default() }, 1)
+    };
+    let good = cert(now_ms + 3_600_000, BOB);
+    let f = sealed(&mut bob, &good, &alice, "sealed hi");
+    // wrong trust root: acked as undecryptable, nothing stored
+    let other_root = KeyPair::generate(&mut rng).public_key;
+    assert!(matches!(recv(&mut alice, &[other_root], &f).0, Event::Undecryptable(_)));
+    assert!(alice.db.load(BOB).unwrap().is_empty());
+    // second root in the list matches
+    let (ev, _) = recv(&mut alice, &[other_root, root.public_key], &f);
+    assert_eq!(text_of(ev), (BOB.into(), "sealed hi".into(), true, BOB.into()));
+    // expired certificate
+    let f = sealed(&mut bob, &cert(now_ms - 1000, BOB), &alice, "late");
+    assert!(matches!(recv(&mut alice, &[root.public_key], &f).0, Event::Undecryptable(_)));
+}
+
+#[test]
+fn envelope_edge_cases() {
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let queue_empty = WebSocketMessage { r#type: Some(1), request: Some(WebSocketRequestMessage { verb: Some("PUT".into()), path: Some("/api/v1/queue/empty".into()), id: Some(5), ..Default::default() }), ..Default::default() }.encode_to_vec();
+    let (ev, r) = recv(&mut alice, &[], &queue_empty);
+    assert_eq!(ev, Event::QueueEmpty);
+    assert_eq!(WebSocketMessage::decode(&*r.unwrap()).unwrap().response.unwrap().id, Some(5));
+    // sealed to our PNI / other destination: ignored but acked
+    let f = frame(&Envelope { r#type: Some(1), destination_service_id: Some(format!("PNI:{BOB}")), ..Default::default() }, 6);
+    assert!(matches!(recv(&mut alice, &[], &f), (Event::Ignored(_), Some(_))));
+    // garbage content: acked
+    let f = frame(&Envelope { r#type: Some(1), source_service_id: Some(BOB.into()), source_device_id: Some(1), content: Some(vec![1, 2, 3]), ..Default::default() }, 7);
+    assert!(matches!(recv(&mut alice, &[], &f), (Event::Undecryptable(_), Some(_))));
+    // garbage frame: error, no ack
+    let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &[], now: SystemTime::now() };
+    assert!(receive::handle_frame(&mut alice.store, &mut alice.db, &ctx, &mut rng, &[0xff, 0xff]).is_err());
+    // a response frame (keepalive reply) is surfaced and not answered
+    let r = WebSocketMessage { r#type: Some(2), response: Some(WebSocketResponseMessage { id: Some(101), status: Some(200), ..Default::default() }), ..Default::default() }.encode_to_vec();
+    assert_eq!(recv(&mut alice, &[], &r), (Event::Response { id: 101, status: 200, body: vec![] }, None));
+}
+
+#[test]
+fn server_outcomes_409_410() {
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let _ = send_text(&mut alice, &bob, None, "x", 1);
+    assert_eq!(alice.store.sessions_for(BOB).unwrap().len(), 1);
+    assert_eq!(send::parse_outcome(200, br#"{"needsSync":true}"#), Outcome::Sent { needs_sync: true });
+    let o = send::parse_outcome(409, br#"{"missingDevices":[3],"extraDevices":[1]}"#);
+    assert_eq!(o, Outcome::Mismatched { missing: vec![3], extra: vec![1] });
+    let need = send::apply_outcome(&alice.store, BOB, &o).unwrap();
+    assert_eq!(need, vec![DeviceId::new(3).unwrap()]);
+    assert!(alice.store.sessions_for(BOB).unwrap().is_empty(), "extra device session dropped");
+    let _ = send_text(&mut alice, &bob, None, "y", 2);
+    let o = send::parse_outcome(410, br#"{"staleDevices":[1]}"#);
+    assert_eq!(send::apply_outcome(&alice.store, BOB, &o).unwrap(), vec![DeviceId::new(1).unwrap()]);
+    assert!(alice.store.sessions_for(BOB).unwrap().is_empty());
+    assert_eq!(send::parse_outcome(404, b""), Outcome::Unregistered);
+    assert_eq!(send::parse_outcome(428, b"{}"), Outcome::Failed(428));
+    assert_eq!(send::parse_outcome(413, b""), Outcome::TooLarge);
+}
+
+#[test]
+fn message_db_bounds_and_dedupe() {
+    let t = Tmp::new("db");
+    let store = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
+    let mut db = MessageDb::new(store.shared());
+    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}") }).unwrap()); }
+    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into() }).unwrap());
+    let all = db.load(BOB).unwrap();
+    assert_eq!((all.len(), all[0].body.as_str(), all[199].body.as_str()), (200, "m50", "m249"));
+    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into() }).is_err());
+}
+
+#[test]
+fn storage_sizes() {
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let _ = send_text(&mut alice, &bob, None, "x", 1);
+    let size = |p: &str| std::fs::metadata(alice.tmp.0.join(p)).unwrap().len();
+    println!("SIZES identity={} session={} signed={} kyber_lr={}", size("identity"), size(&format!("ses/{BOB}.1")), size("spk/1"), size("klr/1"));
+    // oversize sessions are refused rather than loaded
+    std::fs::write(alice.tmp.0.join(format!("ses/{BOB}.1")), vec![0u8; MAX_SESSION_BYTES + 1]).unwrap();
+    assert!(block_on(alice.store.session.load_session(&ProtocolAddress::new(BOB.into(), DeviceId::new(1).unwrap()))).is_err());
+}
+
+// ---- heap peak measurement (per-thread counting allocator, test builds only) ----
+mod heap {
+    use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+    thread_local! { static CUR: Cell<usize> = const { Cell::new(0) }; static PEAK: Cell<usize> = const { Cell::new(0) }; }
+    pub struct Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            let _ = CUR.try_with(|c| { c.set(c.get() + l.size()); let _ = PEAK.try_with(|p| p.set(p.get().max(c.get()))); });
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            let _ = CUR.try_with(|c| c.set(c.get().saturating_sub(l.size())));
+            unsafe { System.dealloc(p, l) }
+        }
+    }
+    /// Peak heap growth (bytes) of `f` on this thread.
+    pub fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let base = CUR.get();
+        PEAK.set(base);
+        let r = f();
+        (r, PEAK.get() - base)
+    }
+}
+#[global_allocator]
+static A: heap::Counting = heap::Counting;
+
+#[test]
+fn peak_heap_estimates() {
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let body = send_text(&mut bob, &alice, None, "hi", 1);
+    let f = deliver(&bob, &alice, ALICE, &body, 1).unwrap();
+    let (_, open) = heap::peak(|| { alice.reload(); });
+    let (_, first) = heap::peak(|| recv(&mut alice, &[], &f));
+    let body = send_text(&mut alice, &bob, None, "yo", 2);
+    let f = deliver(&alice, &bob, BOB, &body, 2).unwrap();
+    let (_, reply) = heap::peak(|| recv(&mut bob, &[], &f));
+    let (_, enc) = heap::peak(|| send_text(&mut bob, &alice, None, "again", 3));
+    let (_, up) = heap::peak(|| prekeys::build_upload(&mut alice.store, &mut rng, 100, 100).unwrap());
+    println!("PEAK open_store={open} receive_prekey_msg={first} receive_ratchet_msg={reply} encrypt={enc} upload_100ec_100kyber={up}");
+}

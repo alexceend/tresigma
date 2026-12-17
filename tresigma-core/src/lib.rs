@@ -6,11 +6,17 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 pub mod device_name;
+#[cfg(test)]
+mod e2e;
 pub mod flow;
 #[cfg(feature = "sim-primary")]
 pub mod sim;
 pub mod link;
 pub mod provisioning;
+pub mod prekeys;
+pub mod receive;
+pub mod send;
+pub mod store;
 
 #[derive(Debug)]
 pub enum Error {
@@ -26,6 +32,8 @@ pub enum Error {
     Link(u16, &'static str),
     Transport(String),
     Protocol(libsignal_protocol::SignalProtocolError),
+    /// Storage medium failure (I/O). Never ack a message when this happens: it will be redelivered.
+    Io(String),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
