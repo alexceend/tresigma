@@ -47,7 +47,10 @@ Endpoints host `chat.signal.org:443`; all HTTP/1.1-capable.
 8. **Device name encryption** (LSR src/account_manager.rs:721-755): ephemeral Curve25519 keypair; `master = ECDH(eph_priv, aciIdentityPublic)`;
    `k1=HMAC(master,"auth")`, `synthIV=HMAC(k1,name)[0..16]`, `k2=HMAC(master,"cipher")`, `ck=HMAC(k2,synthIV)`; ciphertext = AES-256-CTR(ck, IV=0, name).
    Protobuf `DeviceName{ephemeralPublic=1, syntheticIv=2, ciphertext=3}`, then base64 -> JSON `name`.
-9. **`PUT /v1/devices/link`** (LSR src/push_service/linking.rs:82-100), HTTP Basic auth `username=<phone number>, password=<generated>` (numberless accounts: ACI per CLI; unverified). JSON camelCase:
+9. **`PUT /v1/devices/link`** (LSR src/push_service/linking.rs:82-100), HTTP Basic auth `username=<phone number>, password=<generated>`.
+   **Username resolved from upstream code (not live-tested):** LSR provisioning/mod.rs:276-280,365-370 *requires* `ProvisionMessage.number` and uses `phone_number.to_string()` (E.164) as the username;
+   signal-cli (ProvisioningManagerImpl.registerLinkedDevice) handles numberless accounts and passes `account.getAci()` (the ACI UUID) instead. tresigma: `number` if present and non-empty, else the ACI (lowercase UUID) (`flow::auth_username`). The password is the same 24-char alphanumeric string used afterwards.
+   HTTP shape we send (flow::http_request): `PUT /v1/devices/link HTTP/1.1`, `Host`, `Authorization: Basic`, `Content-Type: application/json`, `Content-Length`, `Connection: close`, fresh TLS connection (the provisioning socket is closed first). JSON camelCase:
    ```
    { verificationCode: provisioningCode,
      accountAttributes: { fetchesMessages:true, name:<b64 DeviceName>, registrationId, pniRegistrationId,
@@ -61,6 +64,13 @@ Endpoints host `chat.signal.org:443`; all HTTP/1.1-capable.
     old REST: `PUT /v2/keys?identity=aci|pni`, count `GET /v2/keys?identity=`). signal-cli does exactly this ("Refreshing pre keys") then sends `SyncMessage.Request` for CONTACTS/BLOCKED/CONFIGURATION/KEYS (CLI ProvisioningManagerImpl.java ~L241-262; proto SyncMessage.Request type enum SignalService.proto:588-598).
     Minimal MVP can skip one-time prekeys: last-resort keys alone work (weaker forward secrecy, still functional for receiving first messages).
 11. Provisioning code expires quickly (~60 s on primary side); socket must be open and the whole step 4-9 done promptly. signal-cli waits 120 s for the message.
+
+**Provisioning-socket frames observed live (Azahar, phase 1c):** besides the `PUT /v1/address` request, the only other frames before the primary acts are
+type-2 RESPONSEs `{id, status 200, "OK"}` (65 B) answering our own `GET /v1/keepalive/provisioning` requests (ids 101, 102 ... every 30 s). They are not requests and need no reply. The server's `x-signal-timestamp` is an HTTP header on the 101, not a frame (libsignal ws.rs:644-660).
+The server closes the provisioning socket after roughly a minute without a scan, so the QR is short-lived (reconnect for a new one; not yet automated).
+
+**Phase 1c implementation:** `tresigma-core/src/flow.rs` (`complete_link`: decrypt -> `link::build` -> raw HTTP bytes via a caller-supplied `send` -> `Account`), app glue in `tresigma/src/main.rs`.
+Credentials are written to `sdmc:/3ds/tresigma/account.json` (tmp file + rename, refuses to overwrite an existing account). FAT has no permissions; nothing is ever printed except status, device id and the path. The file holds the account password and all private keys in clear (planned: encrypt at rest later). The cargo feature `sim-primary` (off by default; never build releases with it) adds a fake primary and a local stub of `PUT /v1/devices/link`; it writes `sim_account.json` instead.
 
 ## 2. Receiving
 

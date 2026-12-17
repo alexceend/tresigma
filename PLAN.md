@@ -35,3 +35,4 @@ Si b o c fallan: parar y reportar.
 - devkitPro, Rust nightly, cargo-3ds instalados
 - Salida virtual Hyprland HEADLESS-1 (temporal)
 - Siguiente: Fase 1: WebSocket sobre mbedtls (provisioning), QR, ProvisionMessage; comprobar si REST sigue vivo vs gRPC
+- Fase 1c (2026-12-17): flujo completo cableado (tresigma-core/src/flow.rs + tresigma/src/main.rs). Probado solo contra stub local (feature sim-primary, Azahar: Linked + sim_account.json). PUT /v1/devices/link real NO probado contra el servidor (requiere escaneo real).

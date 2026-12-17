@@ -3,7 +3,7 @@
 //! keys = HKDF-SHA256(salt none, info "TextSecure Provisioning Message", ECDH) -> 32 AES || 32 MAC.
 use crate::{proto::{ProvisionEnvelope, ProvisionMessage}, Error};
 use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
-#[cfg(test)]
+#[cfg(any(test, feature = "sim-primary"))]
 use aes::cipher::BlockModeEncrypt;
 use hmac::{Hmac, KeyInit, Mac};
 use libsignal_protocol::{KeyPair, PublicKey};
@@ -61,9 +61,9 @@ impl ProvisioningCipher {
     }
 }
 
-/// Primary-device side. Test vectors only; never used by the app.
-#[cfg(test)]
-pub(crate) fn encrypt_for_tests(eph: &KeyPair, iv: &[u8; 16], to: &PublicKey, pt: &[u8]) -> Vec<u8> {
+/// Primary-device side. Test vectors / sim-primary only; never used by a real build.
+#[cfg(any(test, feature = "sim-primary"))]
+pub fn encrypt_for_tests(eph: &KeyPair, iv: &[u8; 16], to: &PublicKey, pt: &[u8]) -> Vec<u8> {
     let agreement = eph.private_key.calculate_agreement(to).unwrap();
     let (k_enc, k_mac) = derive(&agreement);
     let ct = cbc::Encryptor::<aes::Aes256>::new(&k_enc.into(), iv.into()).encrypt_padded_vec::<Pkcs7>(pt);

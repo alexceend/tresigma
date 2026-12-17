@@ -6,6 +6,9 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 pub mod device_name;
+pub mod flow;
+#[cfg(feature = "sim-primary")]
+pub mod sim;
 pub mod link;
 pub mod provisioning;
 
@@ -17,6 +20,11 @@ pub enum Error {
     BadBody,
     BadMac,
     BadPadding,
+    /// Missing/invalid field in the ProvisionMessage (field name only, never a value).
+    BadMessage(&'static str),
+    /// HTTP-level failure of the link call (status, short reason).
+    Link(u16, &'static str),
+    Transport(String),
     Protocol(libsignal_protocol::SignalProtocolError),
 }
 impl std::fmt::Display for Error {

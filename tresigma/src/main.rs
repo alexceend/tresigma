@@ -1,6 +1,6 @@
 use ctru::prelude::*;
 use ctru::services::gfx::{Screen, Swap};
-use libsignal_protocol::KeyPair;
+use tresigma_core::{flow, provisioning::ProvisioningCipher};
 use qrcode::{Color, EcLevel, QrCode};
 use rand::rngs::OsRng;
 use rand_core::TryRngCore as _;
@@ -158,7 +158,7 @@ fn heap() -> (i32, u32) {
     unsafe { (mallinfo()[7] / 1024, linearSpaceFree() / 1024) } // uordblks
 }
 
-fn link_url(apps: &Apps, gfx: &Gfx, log: &mut impl FnMut(&str), exit: &mut impl FnMut() -> bool) -> R<(String, Ws)> {
+fn link_url(apps: &Apps, gfx: &Gfx, log: &mut impl FnMut(&str), exit: &mut impl FnMut() -> bool) -> R<(String, Ws, ProvisioningCipher)> {
     let _ = (apps, gfx);
     log("TLS 1.2 -> chat.signal.org ...");
     let mut ws = Ws::connect("chat.signal.org", "/v1/websocket/provisioning/")?;
@@ -178,14 +178,102 @@ fn link_url(apps: &Apps, gfx: &Gfx, log: &mut impl FnMut(&str), exit: &mut impl 
         let uuid = fields(body).and_then(|b| b.iter().find(|f| f.0 == 1).map(|f| f.2.to_vec())).ok_or("no address in body")?;
         let uuid = String::from_utf8(uuid).map_err(|_| "address not utf8")?;
         ws.send(2, &ws_response(id, 200))?;
-        let kp = KeyPair::generate(&mut OsRng.unwrap_err());
-        let pk = kp.public_key.serialize(); // 33 bytes, 0x05 prefix
-        // private key is kept only in this scope for now: phase 1b will hold it for ProvisionEnvelope decryption
-        let url = format!("sgnl://linkdevice?uuid={}&pub_key={}", urlencode_uuid(&uuid), urlenc(&b64(&pk, false)));
-        return Ok((url, ws));
+        // The QR pub_key is exactly this cipher's public key; its private half decrypts the ProvisionEnvelope.
+        let cipher = ProvisioningCipher::generate(&mut OsRng.unwrap_err());
+        let pk = cipher.0.public_key.serialize(); // 33 bytes, 0x05 prefix
+        let url = format!("sgnl://linkdevice?uuid={}&pub_key={}", urlenc(&uuid), urlenc(&b64(&pk, false)));
+        return Ok((url, ws, cipher));
     }
 }
-fn urlencode_uuid(s: &str) -> String { urlenc(s) }
+
+// ---- Phase 1c: link + persist ----
+const DIR: &str = "sdmc:/3ds/tresigma";
+
+/// Fresh TLS connection (the provisioning socket is closed first), one HTTP/1.1 request, read to close.
+#[cfg(not(feature = "sim-primary"))]
+fn https_roundtrip(req: &[u8]) -> Result<Vec<u8>, String> {
+    unsafe { ts_close() };
+    let h = format!("{}\0", flow::HOST);
+    if unsafe { ts_connect(h.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { return Err(tls_err()); }
+    if unsafe { ts_write(req.as_ptr(), req.len() as c_int) } != 0 { return Err(tls_err()); }
+    let (mut raw, t0) = (vec![], Instant::now());
+    loop {
+        let mut t = [0u8; 1024];
+        let n = unsafe { ts_read(t.as_mut_ptr(), t.len() as c_int, 500) };
+        let eof = n < 0; // server closes after the response (Connection: close)
+        if n > 0 { raw.extend_from_slice(&t[..n as usize]); }
+        if matches!(flow::parse_response(&raw, eof), Ok(Some(_))) || eof { break; }
+        if t0.elapsed() > Duration::from_secs(30) || raw.len() > 1 << 20 { return Err("link response timeout".into()); }
+    }
+    unsafe { ts_close() };
+    Ok(raw)
+}
+
+fn save_account(a: &flow::Account) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    let _ = fs::create_dir("sdmc:/3ds");
+    let _ = fs::create_dir(DIR);
+    let name = if cfg!(feature = "sim-primary") { "sim_account.json" } else { "account.json" };
+    let (tmp, dst) = (format!("{DIR}/{name}.tmp"), format!("{DIR}/{name}"));
+    if !cfg!(feature = "sim-primary") && fs::metadata(&dst).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "account.json exists, refusing to overwrite"));
+    }
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&a.to_json())?;
+    f.sync_all()?;
+    drop(f);
+    let _ = fs::remove_file(&dst); // sim only; real path was checked above
+    fs::rename(&tmp, &dst)
+}
+
+/// Decrypt + link + persist. Prints status only: never keys, codes, passwords or the envelope.
+fn on_envelope(cipher: &ProvisioningCipher, env: &[u8]) {
+    println!("ProvisionEnvelope received ({} B), linking...", env.len());
+    let mut rng = OsRng.unwrap_err();
+    #[cfg(not(feature = "sim-primary"))]
+    let res = flow::complete_link(&mut rng, cipher, env, https_roundtrip);
+    #[cfg(feature = "sim-primary")]
+    let res = {
+        // The simulated primary's stub server stands in for chat.signal.org; no network is touched.
+        let sim = SIM.with(|s| s.take()).expect("sim primary");
+        flow::complete_link(&mut rng, cipher, env, |req| sim.stub_server(req))
+    };
+    match res {
+        Ok(a) => match save_account(&a) {
+            Ok(()) => println!("\nLinked! device id {}\nSaved to {DIR}/", a.device_id),
+            Err(e) => println!("\nLinked on the server but SAVE FAILED: {e}\n(credentials lost, remove device from phone)"),
+        },
+        Err(e) => println!("\nLink FAILED: {e}"),
+    }
+}
+#[cfg(feature = "sim-primary")]
+thread_local! { static SIM: std::cell::Cell<Option<tresigma_core::sim::SimPrimary>> = const { std::cell::Cell::new(None) }; }
+
+/// Handle one provisioning-socket message after the address. Returns true when a link was attempted.
+fn on_message(ws: &mut Ws, cipher: &ProvisioningCipher, m: &[u8]) -> R<bool> {
+    let top = fields(m).ok_or("bad protobuf")?;
+    let ty = top.iter().find(|f| f.0 == 1).map_or(0, |f| f.1);
+    if let Some(req) = top.iter().find(|f| f.0 == 2) {
+        let rf = fields(req.2).ok_or("bad request")?;
+        let id = rf.iter().find(|f| f.0 == 4).map_or(0, |f| f.1);
+        let field = |n| rf.iter().find(|f| f.0 == n).map_or(&[][..], |f| f.2);
+        if field(1) == b"PUT" && field(2) == b"/v1/message" {
+            ws.send(2, &ws_response(id, 200))?; // ack first, like LSR/libsignal
+            on_envelope(cipher, field(3));
+            return Ok(true);
+        }
+        // Not part of the linking handshake: report (verb/path only) and answer 404.
+        println!("ws request {} {} ({} B body)", String::from_utf8_lossy(field(1)), String::from_utf8_lossy(field(2)), field(3).len());
+        ws.send(2, &ws_response(id, 404))?;
+    } else {
+        // 65 B type-2 messages are the server's RESPONSE{id,200,"OK"} to our /v1/keepalive/provisioning
+        // requests (verified live in Azahar). Only a non-200 is worth showing.
+        let rs = top.iter().find(|f| f.0 == 3).and_then(|f| fields(f.2)).unwrap_or_default();
+        let status = rs.iter().find(|f| f.0 == 2).map_or(0, |f| f.1);
+        if ty != 2 || status != 200 { println!("ws msg type {ty} status {status} ({} B)", m.len()); }
+    }
+    Ok(false)
+}
 
 struct Apps;
 fn main() {
@@ -194,14 +282,14 @@ fn main() {
     let apps = Apps;
     let _soc = Soc::new();
     let console = Console::new(gfx.bottom_screen.borrow_mut());
-    println!("tresigma 0.1 (phase 1a)\nSTART = exit\n");
+    println!("tresigma 0.1 (phase 1c{})\nSTART = exit\n", if cfg!(feature = "sim-primary") { ", SIM PRIMARY" } else { "" });
     let _ = &console;
     let mut log = |s: &str| println!("{s}");
     let mut exit = || { hid.scan_input(); hid.keys_down().contains(KeyPad::START) };
     let res = link_url(&apps, &gfx, &mut log, &mut exit);
-    let mut ws = None;
+    let (mut ws, mut cipher) = (None, None);
     match res {
-        Ok((url, w)) => {
+        Ok((url, w, c)) => {
             println!("URL:\n{url}\n");
             match draw_qr(&gfx, &url) {
                 Ok(n) => println!("QR v{} ({n} modules) shown on top.\nScan with Signal > Linked devices.", (n - 17) / 4),
@@ -210,17 +298,33 @@ fn main() {
             let (h, l) = heap();
             println!("heap {h}K linear free {l}K");
             ws = Some(w);
+            cipher = Some(c);
         }
         Err(e) => println!("ERROR: {e}"),
     }
     let mut last = Instant::now();
     let mut kid = 100u64;
+    #[cfg(feature = "sim-primary")]
+    let mut sim_at = ws.is_some().then(Instant::now);
     while gfx.wait_for_vblank() == () && hid_loop(&mut hid) {
-        if let Some(w) = ws.as_mut() {
+        if let (Some(w), Some(c)) = (ws.as_mut(), cipher.as_ref()) {
             // keepalive every 30s; any socket error is shown, never fatal
-            let r = w.poll(0).and_then(|ev| { if let Ev::Msg(m) = ev { println!("server msg {} B (not handled in 1a)", m.len()); }
-                if last.elapsed() > Duration::from_secs(30) { last = Instant::now(); kid += 1; w.send(2, &ws_request(kid, "GET", "/v1/keepalive/provisioning"))?; } Ok(()) });
-            if let Err(e) = r { println!("ERROR: {e}"); ws = None; }
+            #[cfg(feature = "sim-primary")]
+            if sim_at.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+                sim_at = None;
+                let sim = tresigma_core::sim::SimPrimary::new(&mut OsRng.unwrap_err(), Some("+34600000000"));
+                let env = sim.envelope(&mut OsRng.unwrap_err(), &c.0.public_key);
+                SIM.with(|s| s.set(Some(sim)));
+                on_envelope(c, &env);
+                ws = None;
+                continue;
+            }
+            let r = w.poll(0).and_then(|ev| {
+                if let Ev::Msg(m) = ev { if on_message(w, c, &m)? { return Ok(true); } }
+                if last.elapsed() > Duration::from_secs(30) { last = Instant::now(); kid += 1; w.send(2, &ws_request(kid, "GET", "/v1/keepalive/provisioning"))?; }
+                Ok(false)
+            });
+            match r { Ok(true) => ws = None, Ok(false) => {}, Err(e) => { println!("ERROR: {e}"); ws = None; } }
         }
         unsafe { gfxFlushBuffers(); gfxSwapBuffers(); }
     }

@@ -1,0 +1,169 @@
+//! Phase 1c: ProvisionMessage -> PUT /v1/devices/link (HTTP/1.1 bytes) -> persisted `Account`.
+//! No I/O here: the caller supplies `send` (raw HTTP request bytes in, raw HTTP response bytes out).
+//! Wire format per LSR e4b545d provisioning/mod.rs:176-400 + push_service/linking.rs; see docs/linking-protocol.md §1.9.
+use crate::{link, proto::ProvisionMessage, provisioning::ProvisioningCipher, Error};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use libsignal_protocol::{GenericSignedPreKey, IdentityKey, IdentityKeyPair, PrivateKey};
+use serde::{Deserialize, Serialize};
+
+pub const HOST: &str = "chat.signal.org";
+pub const DEVICE_NAME: &str = "tresigma 3DS";
+pub const USER_AGENT: &str = "tresigma/0.1";
+
+/// Everything needed after linking. Serialized as JSON with base64 blobs. Deliberately NOT `Debug`:
+/// it holds private keys and the account password.
+#[derive(Serialize, Deserialize)]
+pub struct Account {
+    pub number: Option<String>,
+    pub aci: String,
+    pub pni: String,
+    pub device_id: u32,
+    pub password: String,
+    pub registration_id: u32,
+    pub pni_registration_id: u32,
+    pub profile_key: String,
+    pub account_entropy_pool: Option<String>,
+    pub aci_identity: String,
+    pub pni_identity: String,
+    pub aci_signed_pre_key: String,
+    pub pni_signed_pre_key: String,
+    pub aci_kyber_last_resort: String,
+    pub pni_kyber_last_resort: String,
+}
+
+impl Account {
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("plain struct")
+    }
+    pub fn from_json(b: &[u8]) -> Result<Self, Error> {
+        serde_json::from_slice(b).map_err(|_| Error::BadMessage("account file"))
+    }
+}
+
+#[derive(Deserialize)]
+struct LinkResponse {
+    uuid: String,
+    pni: String,
+    #[serde(rename = "deviceId")]
+    device_id: u32,
+}
+
+fn identity(public: Option<&Vec<u8>>, private: Option<&Vec<u8>>, what: &'static str) -> Result<IdentityKeyPair, Error> {
+    let public = IdentityKey::decode(public.ok_or(Error::BadMessage(what))?).map_err(|_| Error::BadKey)?;
+    let private = PrivateKey::deserialize(private.ok_or(Error::BadMessage(what))?).map_err(|_| Error::BadKey)?;
+    // reject a mismatched pair: everything we sign would be unverifiable
+    if private.public_key().map_err(|_| Error::BadKey)? != *public.public_key() {
+        return Err(Error::BadMessage(what));
+    }
+    Ok(IdentityKeyPair::new(public, private))
+}
+
+fn alnum<R: rand::Rng>(rng: &mut R, n: usize) -> String {
+    const A: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    (0..n).map(|_| A[rng.random_range(0..A.len())] as char).collect()
+}
+
+/// The server-side username for Basic auth. LSR (numbered accounts only) uses the E.164 number;
+/// signal-cli (also numberless accounts) passes the ACI. We follow both: number if present, else ACI.
+pub fn auth_username(number: Option<&str>, aci: &str) -> String {
+    number.filter(|n| !n.is_empty()).unwrap_or(aci).to_string()
+}
+
+/// Build the complete HTTP/1.1 request (`Connection: close`, Content-Length, Basic auth).
+pub fn http_request(username: &str, password: &str, body: &[u8]) -> Vec<u8> {
+    let auth = B64.encode(format!("{username}:{password}"));
+    let head = format!(
+        "PUT /v1/devices/link HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\n\
+         Accept: application/json\r\nUser-Agent: {USER_AGENT}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
+}
+
+/// Parse an HTTP/1.1 response. `Ok(None)` = need more bytes (unless `eof`, then the body runs to EOF).
+pub fn parse_response(raw: &[u8], eof: bool) -> Result<Option<(u16, Vec<u8>)>, Error> {
+    let bad = || Error::Transport("malformed HTTP response".into());
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if eof { Err(bad()) } else { Ok(None) };
+    };
+    let head = std::str::from_utf8(&raw[..end]).map_err(|_| bad())?;
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().and_then(|l| l.split(' ').nth(1)).and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let hdr = |name: &str| lines.clone().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+    let body = &raw[end + 4..];
+    if hdr("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        let (mut out, mut rest) = (vec![], body);
+        loop {
+            let Some(p) = rest.windows(2).position(|w| w == b"\r\n") else { return if eof { Err(bad()) } else { Ok(None) } };
+            let n = usize::from_str_radix(std::str::from_utf8(&rest[..p]).map_err(|_| bad())?.split(';').next().unwrap().trim(), 16).map_err(|_| bad())?;
+            if n > 1 << 20 { return Err(bad()); }
+            if rest.len() < p + 2 + n + 2 { return if eof { Err(bad()) } else { Ok(None) }; }
+            if n == 0 { return Ok(Some((status, out))); }
+            out.extend_from_slice(&rest[p + 2..p + 2 + n]);
+            rest = &rest[p + 2 + n + 2..];
+        }
+    }
+    match hdr("content-length").map(|v| v.parse::<usize>()) {
+        Some(Ok(n)) if n <= 1 << 20 => Ok((body.len() >= n).then(|| (status, body[..n].to_vec()))),
+        Some(_) => Err(bad()),
+        None => Ok(eof.then(|| (status, body.to_vec()))),
+    }
+}
+
+fn map_status(status: u16) -> Error {
+    Error::Link(status, match status {
+        403 => "invalid provisioning code (expired?)",
+        409 => "capability downgrade",
+        411 => "device limit reached",
+        422 => "invalid request",
+        429 => "rate limited",
+        _ => "unexpected status",
+    })
+}
+
+/// Decrypt the envelope, build the link request, hand the raw HTTP bytes to `send`, and return the
+/// finished account on a 200. Nothing is persisted here.
+pub fn complete_link<R: rand::Rng + rand::CryptoRng>(
+    rng: &mut R,
+    cipher: &ProvisioningCipher,
+    envelope: &[u8],
+    send: impl FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<Account, Error> {
+    let m: ProvisionMessage = cipher.decrypt(envelope)?;
+    let aci_id = identity(m.aci_identity_key_public.as_ref(), m.aci_identity_key_private.as_ref(), "aci identity")?;
+    let pni_id = identity(m.pni_identity_key_public.as_ref(), m.pni_identity_key_private.as_ref(), "pni identity")?;
+    let code = m.provisioning_code.clone().filter(|c| !c.is_empty()).ok_or(Error::BadMessage("provisioningCode"))?;
+    let profile_key = m.profile_key.clone().ok_or(Error::BadMessage("profileKey"))?;
+    let aci = m.aci.clone().filter(|s| !s.is_empty()).ok_or(Error::BadMessage("aci"))?.to_lowercase();
+    let (password, reg, pni_reg) = (alnum(rng, 24), rng.random_range(1..16381u32), rng.random_range(1..16381u32));
+    let (req, keys) = link::build(rng, &link::LinkInput {
+        provisioning_code: &code, device_name: DEVICE_NAME, aci_identity: &aci_id, pni_identity: &pni_id,
+        registration_id: reg, pni_registration_id: pni_reg,
+    })?;
+    let body = serde_json::to_vec(&req).expect("plain struct");
+    let number = m.number.clone().filter(|n| !n.is_empty());
+    let raw = send(&http_request(&auth_username(number.as_deref(), &aci), &password, &body)).map_err(Error::Transport)?;
+    let (status, resp) = parse_response(&raw, true)?.ok_or_else(|| Error::Transport("no response".into()))?;
+    if status != 200 {
+        return Err(map_status(status));
+    }
+    let r: LinkResponse = serde_json::from_slice(&resp).map_err(|_| Error::Link(status, "unparseable response"))?;
+    let b = |v: &[u8]| B64.encode(v);
+    Ok(Account {
+        number,
+        aci: r.uuid,
+        pni: r.pni,
+        device_id: r.device_id,
+        password,
+        registration_id: reg,
+        pni_registration_id: pni_reg,
+        profile_key: b(&profile_key),
+        account_entropy_pool: m.account_entropy_pool.clone(),
+        aci_identity: b(&aci_id.serialize()),
+        pni_identity: b(&pni_id.serialize()),
+        aci_signed_pre_key: b(&keys.aci_signed.serialize()?),
+        pni_signed_pre_key: b(&keys.pni_signed.serialize()?),
+        aci_kyber_last_resort: b(&keys.aci_kyber.serialize()?),
+        pni_kyber_last_resort: b(&keys.pni_kyber.serialize()?),
+    })
+}

@@ -8,7 +8,12 @@ ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
 libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
+tresigma-core = { path = "../tresigma-core" }
 rand_core = "0.9"
+
+[features]
+# Test only: fake primary device + stubbed PUT /v1/devices/link (never in release builds).
+sim-primary = ["tresigma-core/sim-primary"]
 
 [build-dependencies]
 cc = "1"
