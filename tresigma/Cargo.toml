@@ -1,0 +1,18 @@
+[package]
+name = "tresigma"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
+qrcode = { version = "0.14", default-features = false }
+rand = "0.9"
+rand_core = "0.9"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
