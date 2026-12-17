@@ -1,0 +1,29 @@
+# cargo deny --all-features check   (run from tresigma/ so the lockfile is found; see scripts/check-release.sh)
+# AGPL-3.0-or-later project: every allowed license must be AGPLv3-compatible.
+[graph]
+targets = [{ triple = "armv6k-nintendo-3ds" }]
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC0-1.0", "AGPL-3.0-only", "AGPL-3.0-or-later", "GPL-3.0-only", "MPL-2.0"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Reviewed git sources. ctru-rs/shim-3ds/pthread-3ds are held at exact commits by Cargo.lock (see scripts/check-release.sh).
+allow-git = [
+  "https://github.com/rust3ds/ctru-rs",
+  "https://github.com/rust3ds/shim-3ds.git",
+  "https://github.com/rust3ds/pthread-3ds.git",
+  "https://github.com/signalapp/SparsePostQuantumRatchet.git",
+]
