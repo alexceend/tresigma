@@ -53,6 +53,7 @@ mod simdemo {
         }
     }
     fn log(s: &str) {
+        let _ = std::fs::create_dir_all(format!("{DIR}/ui"));
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{DIR}/ui/log.txt")) { let _ = writeln!(f, "{s}"); }
     }
 
