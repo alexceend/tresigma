@@ -21,7 +21,27 @@ Si b o c fallan: parar y reportar.
 ## Fase 1 — vinculación: QR, provisioning WebSocket, claves
 ## Fase 2 — recibir/enviar texto, almacenamiento en SD
 ## Fase 3 — UI (pantalla táctil, teclado), contactos/grupos
-## Fase 4 — adjuntos pequeños, pulido, hardware real
+## Fase 4 (ver abajo: adjuntos e imagenes), Fase 5 audio, Fase 6 llamadas; pulido y hardware real al final
+
+## Fase 4 — adjuntos e imagenes (ampliada)
+- Descarga: GET /v2/attachments/form o ruta CDN (cdn.signal.org usa RSA: mbedtls ya verificado en Fase 0). Descifrado AES-256-CBC + HMAC-SHA256 con la clave del AttachmentPointer; comprobar digest.
+- Render: decodificar JPEG/PNG/WebP con una libreria portable (stb_image / libjpeg-turbo / png) escalando a la marcha (descarte por bloques DCT) para no pasar de ~2-3 MB de RAM por imagen; limite de tamano de descarga (p.ej. 2 MB) y de resolucion (p.ej. 4000x4000 -> escalar 1/8). Mostrar en la pantalla superior (400x240) y miniaturas en el chat. GIF/stickers: primer fotograma.
+- Envio de imagenes: fuera de alcance inicial (la camara 3DS es de 0,3 MP): primero solo recibir/ver.
+- Puerta go/no-go: render de una imagen cifrada de prueba en Azahar y medir RAM/tiempo.
+
+## Fase 5 — notas de voz y audio
+- Formato de notas de voz de Signal: AAC (m4a) en Android/iOS, y Opus en clientes de escritorio; comprobar cual llega y por plataforma.
+- Reproduccion: ndsp (DSP de la 3DS) con PCM 16 bit. Decodificar Opus con libopus (C, portlib o cross-compile; ARM11 a 268 MHz deberia manejar voz a 16-24 kbps; medir). AAC: evaluar fdk-aac/faad2 (mas pesado; medir) o pedir solo Opus.
+- Grabacion: micro de la 3DS via libctru mic service (PCM 16 kHz), codificar Opus, cifrar y subir como adjunto con flag VOICE_MESSAGE.
+- Puerta go/no-go: decodificar y reproducir una nota Opus y otra AAC en Azahar (si el emulador emula DSP/mic) y en hardware real.
+
+## Fase 6 — llamadas (investigacion, NO compromiso)
+- Signal usa RingRTC (Rust, WebRTC propio): ICE/STUN/TURN, DTLS-SRTP, Opus, senalizacion por mensajes de llamada (CallMessage), llamadas de grupo con SFU. En una ARM11 de 268 MHz y ~64 MB utiles es muy probable que NO sea viable en tiempo real (criptografia SRTP + Opus + jitter buffer + ICE + red WiFi 802.11g de la 3DS).
+- Plan: (1) estudio de viabilidad medido: CPU de Opus encode/decode + SRTP AES-GCM + ICE minimo; (2) si es viable, solo llamadas de voz 1:1 sin video; (3) alternativa realista: rechazar/indicar "llamada entrante" y mostrar historial de llamadas via sync messages, sin audio.
+- Puerta go/no-go antes de escribir codigo de llamadas: benchmark de Opus+SRTP en hardware real. Video y llamadas de grupo: descartados.
+
+## Orden y dependencias
+Fase 1 (enlace real) -> Fase 2 verificada contra servidor -> Fase 4 imagenes -> Fase 5 audio -> Fase 6 solo si el benchmark pasa. Todo lo que dependa del servidor real requiere la prueba con una cuenta (escaneo del QR por el usuario).
 
 ## Resultados Fase 0 (2026-12-17)
 - 0a OK: hello-world corre en Azahar (phase0/hello).
