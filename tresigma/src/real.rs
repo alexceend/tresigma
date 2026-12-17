@@ -1,0 +1,300 @@
+//! `RealBackend`: the UI's `Backend` over tresigma-core. Single-threaded: `tick()` runs once per frame and does at most one
+//! blocking step (TLS connect, link PUT, one send), always after telling the UI what is about to happen.
+//! Phases: Link (provisioning websocket, QR regenerated on close/timeout) -> Run (`engine::Engine` on the authenticated socket).
+use crate::net::*;
+use crate::ui::backend::{Backend, Msg, Thread};
+use rand::rngs::OsRng;
+use rand_core::TryRngCore as _;
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::{Duration, Instant, SystemTime}};
+use tresigma_core::{
+    engine::{Engine, Notice},
+    flow::{self, Account},
+    provisioning::ProvisioningCipher,
+    store::{FsStorage, MessageDb, Store},
+};
+
+#[cfg(feature = "sim-primary")]
+type NetImpl = tresigma_core::sim_net::FakeNet;
+#[cfg(not(feature = "sim-primary"))]
+type NetImpl = TlsNet;
+type Eng = Engine<FsStorage, NetImpl>;
+
+const QR_LIFETIME: Duration = Duration::from_secs(60);
+
+enum Step { Idle, Connecting, Addr(Instant), Scan(Instant), Finishing(Vec<u8>) }
+
+struct Link {
+    step: Step,
+    ws: Option<Ws>,
+    cipher: Option<ProvisioningCipher>,
+    url: Option<String>,
+    status: String,
+    retry_at: Instant,
+    last_ka: Instant,
+    kid: u64,
+    #[cfg(feature = "sim-primary")]
+    sim_at: Option<Instant>,
+}
+
+enum LinkEv { None, Changed, Linked(Account) }
+
+impl Link {
+    fn new() -> Self {
+        Link { step: Step::Idle, ws: None, cipher: None, url: None, status: "Conectando...".into(), retry_at: Instant::now(), last_ka: Instant::now(), kid: 100,
+               #[cfg(feature = "sim-primary")] sim_at: None }
+    }
+
+    /// Drop the socket and start over with a fresh address/QR after `wait`.
+    fn restart(&mut self, why: &str, wait: Duration) {
+        self.ws = None;
+        unsafe { ts_close() };
+        self.cipher = None;
+        self.url = None;
+        self.step = Step::Idle;
+        self.status = why.into();
+        self.retry_at = Instant::now() + wait;
+    }
+
+    /// Next provisioning-socket message: Some(envelope bytes) once the primary sent the ProvisionEnvelope (already acked).
+    fn on_message(&mut self, m: &[u8]) -> R<Option<Vec<u8>>> {
+        let top = fields(m).ok_or("bad protobuf")?;
+        let Some(req) = top.iter().find(|f| f.0 == 2) else { return Ok(None) }; // responses to our keepalives
+        let rf = fields(req.2).ok_or("bad request")?;
+        let id = rf.iter().find(|f| f.0 == 4).map_or(0, |f| f.1);
+        let field = |n| rf.iter().find(|f| f.0 == n).map_or(&[][..], |f| f.2);
+        let ws = self.ws.as_ref().ok_or("no socket")?;
+        match (field(1), field(2)) {
+            (b"PUT", b"/v1/address") => {
+                let uuid = fields(field(3)).and_then(|b| b.iter().find(|f| f.0 == 1).map(|f| f.2.to_vec())).ok_or("no address in body")?;
+                let uuid = String::from_utf8(uuid).map_err(|_| "address not utf8")?;
+                ws.send(2, &ws_response(id, 200))?;
+                // The QR pub_key is exactly this cipher's public key; its private half decrypts the ProvisionEnvelope.
+                let cipher = ProvisioningCipher::generate(&mut OsRng.unwrap_err());
+                let pk = cipher.0.public_key.serialize(); // 33 bytes, 0x05 prefix
+                self.url = Some(format!("sgnl://linkdevice?uuid={}&pub_key={}", urlenc(&uuid), urlenc(&b64(&pk, false))));
+                self.cipher = Some(cipher);
+                self.step = Step::Scan(Instant::now());
+                self.status = "Escanea el QR con Signal".into();
+                self.last_ka = Instant::now();
+                #[cfg(feature = "sim-primary")]
+                { self.sim_at = Some(Instant::now() + Duration::from_secs(4)); }
+                Ok(None)
+            }
+            (b"PUT", b"/v1/message") => { ws.send(2, &ws_response(id, 200))?; Ok(Some(field(3).to_vec())) } // ack first, like LSR/libsignal
+            _ => { ws.send(2, &ws_response(id, 404))?; Ok(None) }
+        }
+    }
+
+    /// Waiting for the address (`scanning` false) or for the scan (true). `t0` = when this wait began.
+    fn wait(&mut self, t0: Instant, scanning: bool) -> LinkEv {
+        self.step = if scanning { Step::Scan(t0) } else { Step::Addr(t0) };
+        let now = Instant::now();
+        if now.duration_since(t0) > if scanning { QR_LIFETIME } else { Duration::from_secs(30) } {
+            self.restart(if scanning { "QR caducado, generando otro..." } else { "Sin direccion del servidor, reintentando..." }, Duration::from_secs(1));
+            return LinkEv::Changed;
+        }
+        let Some(ws) = self.ws.as_mut() else { return LinkEv::None };
+        let ev = match ws.poll(0) {
+            Ok(Ev::Msg(m)) => self.on_message(&m),
+            Ok(Ev::None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        match ev {
+            Err(e) => { self.restart(&format!("Se cerro la conexion ({e}), nuevo QR..."), Duration::from_secs(1)); return LinkEv::Changed; }
+            Ok(Some(env)) => { self.status = "Vinculando...".into(); self.step = Step::Finishing(env); return LinkEv::Changed; }
+            Ok(None) => {}
+        }
+        if scanning && self.last_ka.elapsed() > Duration::from_secs(30) {
+            self.last_ka = Instant::now();
+            self.kid += 1;
+            if let Err(e) = self.ws.as_ref().map_or(Ok(()), |w| w.send(2, &ws_request(self.kid, "GET", "/v1/keepalive/provisioning"))) {
+                self.restart(&format!("Se cerro la conexion ({e}), nuevo QR..."), Duration::from_secs(1));
+                return LinkEv::Changed;
+            }
+        }
+        #[cfg(feature = "sim-primary")]
+        if self.sim_at.is_some_and(|t| now >= t) {
+            // The simulated phone scans: envelope encrypted to the real ephemeral key of the shown QR.
+            self.sim_at = None;
+            let sim = tresigma_core::sim::SimPrimary::new(&mut OsRng.unwrap_err(), Some("+34600000000"));
+            let env = sim.envelope(&mut OsRng.unwrap_err(), &self.cipher.as_ref().expect("cipher").0.public_key);
+            SIM.with(|s| s.set(Some(sim)));
+            self.status = "Vinculando...".into();
+            self.step = Step::Finishing(env);
+            return LinkEv::Changed;
+        }
+        LinkEv::None
+    }
+
+    fn tick(&mut self) -> LinkEv {
+        match std::mem::replace(&mut self.step, Step::Idle) {
+            Step::Idle => {
+                if Instant::now() < self.retry_at { return LinkEv::None; }
+                self.status = "Conectando...".into();
+                self.step = Step::Connecting; // the UI draws this before the blocking handshake below
+                LinkEv::Changed
+            }
+            Step::Connecting => match Ws::connect("chat.signal.org", "/v1/websocket/provisioning/") {
+                Ok(w) => { self.ws = Some(w); self.step = Step::Addr(Instant::now()); LinkEv::Changed }
+                Err(e) => { self.restart(&format!("Sin conexion: {e}"), Duration::from_secs(5)); LinkEv::Changed }
+            },
+            Step::Addr(t0) => self.wait(t0, false),
+            Step::Scan(t0) => self.wait(t0, true),
+            Step::Finishing(env) => {
+                let cipher = self.cipher.take().expect("cipher");
+                let mut rng = OsRng.unwrap_err();
+                #[cfg(not(feature = "sim-primary"))]
+                let res = flow::complete_link(&mut rng, &cipher, &env, https_roundtrip);
+                #[cfg(feature = "sim-primary")]
+                let res = {
+                    // The simulated primary's stub stands in for chat.signal.org; no network is touched.
+                    let sim = SIM.with(|s| s.take()).expect("sim primary");
+                    flow::complete_link(&mut rng, &cipher, &env, |req| sim.stub_server(req))
+                };
+                match res {
+                    Ok(a) => { self.ws = None; unsafe { ts_close() }; LinkEv::Linked(a) }
+                    Err(e) => { self.restart(&format!("Fallo al vincular: {e}"), Duration::from_secs(3)); LinkEv::Changed }
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "sim-primary")]
+thread_local! { static SIM: std::cell::Cell<Option<tresigma_core::sim::SimPrimary>> = const { std::cell::Cell::new(None) }; }
+
+enum Phase { Link(Box<Link>), Run(Box<Eng>), Dead(String) }
+
+pub struct RealBackend {
+    dir: &'static str,
+    phase: Phase,
+    db: MessageDb<FsStorage>,
+    /// Thread ids are indexes (+1) into this append-only list, so they survive re-sorting.
+    ids: RefCell<Vec<String>>,
+    /// Newest incoming ts the user has seen per thread (shortcut: unread counts are per session, not persisted).
+    read: RefCell<HashMap<String, u64>>,
+    own: String,
+    pending: Vec<(String, String, u64)>,
+    err: Option<String>,
+    last_ts: u64,
+    status: String,
+}
+
+fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
+
+pub fn save_account(dir: &str, a: &Account) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    let _ = fs::create_dir("sdmc:/3ds");
+    let _ = fs::create_dir(dir);
+    let (tmp, dst) = (format!("{dir}/account.json.tmp"), format!("{dir}/account.json"));
+    if fs::metadata(&dst).is_ok() {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "account.json exists, refusing to overwrite"));
+    }
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(&a.to_json())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp, &dst)
+}
+
+fn open_engine(dir: &str, a: Account) -> Result<Eng, String> {
+    let fs = || FsStorage(std::path::PathBuf::from(dir));
+    // account.json is written first; the protocol store is created from it on first run (or after a crash in between).
+    let store = Store::open(fs()).or_else(|_| Store::from_account(fs(), &a)).map_err(|e| format!("almacen: {e}"))?;
+    #[cfg(feature = "sim-primary")]
+    let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
+    #[cfg(not(feature = "sim-primary"))]
+    let net = TlsNet::new(tresigma_core::engine::ws_path(&a));
+    Ok(Engine::new(store, a, net))
+}
+
+impl RealBackend {
+    pub fn new(dir: &'static str) -> Self {
+        let db = MessageDb::new(Rc::new(RefCell::new(FsStorage(std::path::PathBuf::from(dir)))));
+        let acct = std::fs::read(format!("{dir}/account.json")).ok().map(|b| Account::from_json(&b));
+        let (phase, own) = match acct {
+            None => (Phase::Link(Box::new(Link::new())), String::new()),
+            Some(Err(_)) => (Phase::Dead("account.json ilegible (no se toca)".into()), String::new()),
+            Some(Ok(a)) => { let own = a.aci.clone(); match open_engine(dir, a) { Ok(e) => (Phase::Run(Box::new(e)), own), Err(e) => (Phase::Dead(e), own) } }
+        };
+        let be = RealBackend { dir, phase, db, ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own, pending: vec![], err: None, last_ts: 0, status: String::new() };
+        for (aci, last) in be.db.threads().unwrap_or_default() { be.read.borrow_mut().insert(aci, last.ts); }
+        be
+    }
+
+    fn id(&self, aci: &str) -> u32 {
+        let mut v = self.ids.borrow_mut();
+        (v.iter().position(|x| x == aci).unwrap_or_else(|| { v.push(aci.into()); v.len() - 1 }) + 1) as u32
+    }
+    fn aci(&self, id: u32) -> Option<String> { self.ids.borrow().get((id as usize).wrapping_sub(1)).cloned() }
+    fn name(&self, aci: &str) -> String {
+        if aci == self.own { "Notas (yo)".into() } else { aci.chars().take(8).collect() } // shortcut: no contact sync, so the short ACI is the name
+    }
+    fn unread(&self, aci: &str, last_ts: u64) -> u32 {
+        let r = self.read.borrow().get(aci).copied().unwrap_or(0);
+        if last_ts <= r { return 0; }
+        self.db.load(aci).map_or(0, |m| m.iter().filter(|m| !m.outgoing && m.ts > r).count() as u32)
+    }
+    fn set_status(&mut self) -> bool {
+        let s = match &self.phase {
+            Phase::Link(l) => l.status.clone(),
+            Phase::Run(e) => self.err.clone().unwrap_or_else(|| e.status_text().into()),
+            Phase::Dead(m) => m.clone(),
+        };
+        let changed = s != self.status;
+        self.status = s;
+        changed
+    }
+}
+
+impl Backend for RealBackend {
+    fn list_threads(&self) -> Vec<Thread> {
+        self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
+            id: self.id(&aci), name: self.name(&aci), last: last.body.replace('\n', " "), ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+        }).collect()
+    }
+    fn messages(&self, id: u32) -> Vec<Msg> {
+        let Some(aci) = self.aci(id) else { return vec![] };
+        let all = self.db.load(&aci).unwrap_or_default();
+        if let Some(t) = all.iter().filter(|m| !m.outgoing).map(|m| m.ts).max() { self.read.borrow_mut().insert(aci.clone(), t); }
+        all.into_iter().map(|m| (m.outgoing, m.body, m.ts))
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| (true, p.1.clone(), p.2)))
+            .map(|(from_me, text, ts)| Msg { from_me, text, ts: ts / 1000 }).collect()
+    }
+    fn send_text(&mut self, id: u32, text: &str) {
+        let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        self.last_ts = now_ms().max(self.last_ts + 1);
+        self.pending.push((aci.clone(), text.into(), self.last_ts));
+        e.enqueue(&aci, text, self.last_ts);
+    }
+    fn status(&self) -> String { self.status.clone() }
+    fn link_url(&self) -> Option<String> { if let Phase::Link(l) = &self.phase { l.url.clone() } else { None } }
+    fn linked(&self) -> bool { !matches!(self.phase, Phase::Link(_)) }
+    fn tick(&mut self) -> bool {
+        let mut changed = false;
+        match &mut self.phase {
+            Phase::Link(l) => match l.tick() {
+                LinkEv::None => {}
+                LinkEv::Changed => changed = true,
+                LinkEv::Linked(a) => {
+                    changed = true;
+                    self.own = a.aci.clone();
+                    self.phase = match save_account(self.dir, &a) {
+                        Ok(()) => match open_engine(self.dir, a) { Ok(e) => Phase::Run(Box::new(e)), Err(e) => Phase::Dead(e) },
+                        Err(e) => Phase::Dead(format!("Vinculado pero NO se pudo guardar ({e}). Quita el dispositivo en el movil.")),
+                    };
+                }
+            },
+            Phase::Run(e) => {
+                for n in e.tick(&mut OsRng.unwrap_err(), 0) {
+                    match n {
+                        Notice::Changed => changed = true,
+                        Notice::Sent(ts) => { self.pending.retain(|p| p.2 != ts); self.err = None; }
+                        Notice::Failed(ts, why) => { self.pending.retain(|p| p.2 != ts); self.err = Some(format!("No enviado: {why}")); changed = true; }
+                    }
+                }
+            }
+            Phase::Dead(_) => {}
+        }
+        self.set_status() | changed
+    }
+}

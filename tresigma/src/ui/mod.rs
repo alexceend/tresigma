@@ -51,14 +51,25 @@ pub struct App<B: Backend> {
     draft: String,
     touch: Option<(i32, i32)>,
     qr: Option<(Vec<Color>, usize)>,
+    qr_url: Option<String>,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
-        let qr = be.link_url().and_then(|u| QrCode::with_error_correction_level(u, EcLevel::L).ok()).map(|q| (q.to_colors(), q.width()));
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr }
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None };
+        a.refresh_qr();
+        a
+    }
+
+    /// The link URL changes whenever the provisioning socket is renewed: rebuild the QR when it does.
+    fn refresh_qr(&mut self) {
+        let u = self.be.link_url();
+        if u == self.qr_url { return; }
+        self.qr = u.as_ref().and_then(|u| QrCode::with_error_correction_level(u, EcLevel::L).ok()).map(|q| (q.to_colors(), q.width()));
+        self.qr_url = u;
+        self.dirty = 2;
     }
 
     fn open_chat(&mut self) {
@@ -98,7 +109,8 @@ impl<B: Backend> App<B> {
             self.threads = self.be.list_threads();
             if self.scr == Scr::Chat { let s = self.chat.as_ref().map_or(0, |c| c.scroll); self.open_chat_by_id(); if let Some(c) = &mut self.chat { c.scroll = s; } }
         }
-        if self.scr == Scr::Link && self.be.linked() { self.scr = Scr::List; self.qr = None; self.threads = self.be.list_threads(); self.dirty = 2; }
+        if self.scr == Scr::Link { self.refresh_qr(); }
+        if self.scr == Scr::Link && self.be.linked() { self.scr = Scr::List; self.qr = None; self.qr_url = None; self.threads = self.be.list_threads(); self.dirty = 2; }
         let n = self.threads.len();
         match self.scr {
             Scr::Link => {}

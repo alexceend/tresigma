@@ -1798,6 +1798,7 @@ name = "tresigma-core"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "async-trait",
  "base64",
  "cbc",
  "ctr",

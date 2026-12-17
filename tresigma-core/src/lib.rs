@@ -6,11 +6,14 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
 pub mod device_name;
+pub mod engine;
 #[cfg(test)]
 mod e2e;
 pub mod flow;
 #[cfg(feature = "sim-primary")]
 pub mod sim;
+#[cfg(feature = "sim-primary")]
+pub mod sim_net;
 pub mod link;
 pub mod provisioning;
 pub mod prekeys;

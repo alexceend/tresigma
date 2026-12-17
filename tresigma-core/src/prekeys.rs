@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const UPLOAD_PATH: &str = "/v2/keys?identity=aci";
 pub const STATUS_PATH: &str = "/v2/keys?identity=aci";
 pub const BATCH: u32 = 100;
+/// What the app uploads when a pool is low: 20 Kyber1024 keygens are ~seconds on ARM11, 100 are not.
+pub const SMALL_BATCH: u32 = 20;
 pub const REFRESH_BELOW: u32 = 10;
 
 #[derive(Serialize)]

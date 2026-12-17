@@ -1,0 +1,389 @@
+//! feature `sim-primary`: an in-process fake of chat.signal.org's authenticated websocket (`engine::Net`).
+//! Test infrastructure only; nothing here opens a socket. It holds a simulated peer "Bob" (1:1 contact) and our
+//! phone (device 1 of our own ACI), validates what the engine sends (prekey upload, PUT /v1/messages with real
+//! decryption by the peers) and pushes peer messages back as websocket frames.
+use crate::{
+    engine::Net,
+    flow::Account,
+    proto::{envelope, web_socket_message, Envelope, WebSocketMessage, WebSocketRequestMessage, WebSocketResponseMessage},
+    receive::{self, Ctx, Event},
+    send,
+    store::{block_on, MessageDb, Storage, Store},
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use libsignal_protocol::*;
+use prost::Message as _;
+use serde_json::{json, Value};
+use std::{collections::{HashMap, VecDeque}, io, time::{Duration, Instant, SystemTime}};
+
+pub const BOB_ACI: &str = "bbbbbbbb-2222-4222-8333-555555555555";
+
+#[derive(Default)]
+pub struct MemStorage(pub HashMap<String, Vec<u8>>);
+impl Storage for MemStorage {
+    fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> { Ok(self.0.get(p).cloned()) }
+    fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> { self.0.insert(p.into(), d.to_vec()); Ok(()) }
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+        let d = self.0.remove(from).ok_or(io::ErrorKind::NotFound)?;
+        self.0.insert(to.into(), d);
+        Ok(())
+    }
+    fn remove(&mut self, p: &str) -> io::Result<()> { self.0.remove(p); Ok(()) }
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+        let pre = format!("{dir}/");
+        Ok(self.0.keys().filter_map(|k| k.strip_prefix(&pre)).filter(|r| !r.contains('/') && !r.ends_with(".tmp")).map(String::from).collect())
+    }
+}
+
+struct Peer { aci: String, dev: u32, store: Store<MemStorage>, db: MessageDb<MemStorage> }
+impl Peer {
+    fn new<R: rand::Rng + rand::CryptoRng>(rng: &mut R, aci: &str, dev: u32, pair: IdentityKeyPair) -> Self {
+        let mut store = Store::create(MemStorage::default(), pair, 1000 + dev).unwrap();
+        let kp = KeyPair::generate(rng);
+        let sig = pair.private_key().calculate_signature(&kp.public_key.serialize(), rng).unwrap();
+        block_on(store.signed.save_signed_pre_key(1.into(), &SignedPreKeyRecord::new(1.into(), Timestamp::from_epoch_millis(1), &kp, &sig))).unwrap();
+        store.kyber.save_last_resort(1.into(), &KyberPreKeyRecord::generate(kem::KeyType::Kyber1024, 1.into(), pair.private_key()).unwrap()).unwrap();
+        Peer { aci: aci.into(), dev, db: MessageDb::new(store.shared()), store }
+    }
+    fn local(&self) -> ProtocolAddress { ProtocolAddress::new(self.aci.clone(), DeviceId::new(self.dev as u8).unwrap()) }
+    /// `GET /v2/keys/{aci}/*` answer (no one-time EC key: first contact uses the last-resort Kyber key).
+    fn bundle_json(&self) -> Vec<u8> {
+        let pair = block_on(self.store.identity.get_identity_key_pair()).unwrap();
+        let spk = block_on(self.store.signed.get_signed_pre_key(1.into())).unwrap();
+        let k = block_on(self.store.kyber.get_kyber_pre_key(1.into())).unwrap();
+        let ent = |pk: Vec<u8>, sig: Vec<u8>| json!({"keyId": 1, "publicKey": B64.encode(pk), "signature": B64.encode(sig)});
+        let dev = json!({"deviceId": self.dev, "registrationId": 1000 + self.dev,
+            "signedPreKey": ent(spk.public_key().unwrap().serialize().to_vec(), spk.signature().unwrap()),
+            "pqPreKey": ent(k.public_key().unwrap().serialize().to_vec(), k.signature().unwrap())});
+        serde_json::to_vec(&json!({"identityKey": B64.encode(pair.identity_key().serialize()), "devices": [dev]})).unwrap()
+    }
+}
+
+fn request_frame(path: &str, id: u64) -> Vec<u8> {
+    WebSocketMessage { r#type: Some(web_socket_message::Type::Request as i32),
+        request: Some(WebSocketRequestMessage { verb: Some("PUT".into()), path: Some(path.into()), id: Some(id), ..Default::default() }), ..Default::default() }.encode_to_vec()
+}
+fn msg_frame(env: &Envelope, id: u64) -> Vec<u8> {
+    WebSocketMessage { r#type: Some(web_socket_message::Type::Request as i32),
+        request: Some(WebSocketRequestMessage { verb: Some("PUT".into()), path: Some("/api/v1/message".into()), body: Some(env.encode_to_vec()), id: Some(id), ..Default::default() }),
+        ..Default::default() }.encode_to_vec()
+}
+fn response_frame(id: u64, status: u32, body: Vec<u8>) -> Vec<u8> {
+    WebSocketMessage { r#type: Some(web_socket_message::Type::Response as i32),
+        response: Some(WebSocketResponseMessage { id: Some(id), status: Some(status), message: Some("OK".into()), body: Some(body), ..Default::default() }), ..Default::default() }.encode_to_vec()
+}
+
+pub struct FakeNet {
+    our_aci: String,
+    our_dev: u32,
+    rng: rand::rngs::StdRng,
+    bob: Peer,
+    phone: Peer,
+    out: VecDeque<(Instant, Vec<u8>)>,
+    first: Option<Vec<u8>>,
+    next_id: u64,
+    pub connected: bool,
+    pub first_delay: Duration,
+    pub reply_delay: Duration,
+    /// Prekey counts reported by `GET /v2/keys`.
+    pub count: u32,
+    /// Forced answers for the next `PUT /v1/messages/*` calls (status, body), e.g. 409/410.
+    pub force: VecDeque<(u16, Vec<u8>)>,
+    /// Make the next `poll` fail (connection drop) / the next `connect` fail.
+    pub drop_next: bool,
+    pub fail_connects: u32,
+    /// Observations for tests.
+    pub log: Vec<String>,
+    pub acks: Vec<u64>,
+    pub uploaded: (usize, usize),
+    pub connects: u32,
+}
+
+impl FakeNet {
+    /// `a` is the linked account (from `sim::run`). Bob's first message is prepared now (prekey message against our last-resort keys).
+    pub fn new(a: &Account) -> Self {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::from_os_rng();
+        let d = |s: &str| B64.decode(s).unwrap();
+        let ours = IdentityKeyPair::try_from(&*d(&a.aci_identity)).unwrap();
+        let bob_id = IdentityKeyPair::generate(&mut rng);
+        let bob = Peer::new(&mut rng, BOB_ACI, 1, bob_id);
+        let phone = Peer::new(&mut rng, &a.aci, 1, ours); // linked devices share the account identity
+        let spk = SignedPreKeyRecord::deserialize(&d(&a.aci_signed_pre_key)).unwrap();
+        let kpk = KyberPreKeyRecord::deserialize(&d(&a.aci_kyber_last_resort)).unwrap();
+        let bundle = PreKeyBundle::new(a.registration_id, DeviceId::new(a.device_id as u8).unwrap(), None, spk.id().unwrap(), spk.public_key().unwrap(),
+            spk.signature().unwrap(), kpk.id().unwrap(), kpk.public_key().unwrap(), kpk.signature().unwrap(), *ours.identity_key()).unwrap();
+        let mut f = FakeNet {
+            our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, out: VecDeque::new(), first: None, next_id: 1, connected: false,
+            first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
+            log: vec![], acks: vec![], uploaded: (0, 0), connects: 0,
+        };
+        block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
+        f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", 1_700_000_000_000));
+        f
+    }
+
+    /// Bob -> us frame (encrypts with Bob's session).
+    fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> {
+        let (our, dev) = (self.our_aci.clone(), self.our_dev);
+        let local = self.bob.local();
+        let body = send::encrypt(&mut self.bob.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], &send::text_content(text, ts), ts, SystemTime::now()).unwrap();
+        let ty = if body.messages[0].r#type == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet };
+        self.next_id += 1;
+        msg_frame(&Envelope {
+            r#type: Some(ty as i32), source_service_id: Some(BOB_ACI.into()), source_device_id: Some(1), destination_service_id: Some(our),
+            client_timestamp: Some(ts), content: Some(B64.decode(&body.messages[0].content).unwrap()), ..Default::default()
+        }, self.next_id)
+    }
+
+    /// Queue an extra Bob message (tests).
+    pub fn push_peer_text(&mut self, text: &str, ts: u64) { let f = self.peer_frame(text, ts); self.out.push_back((Instant::now(), f)); }
+    pub fn bob_messages(&self) -> Vec<(bool, String)> {
+        self.bob.db.load(&self.our_aci).unwrap().into_iter().map(|m| (m.outgoing, m.body)).collect()
+    }
+    pub fn phone_messages(&self, thread: &str) -> Vec<(bool, String)> {
+        self.phone.db.load(thread).unwrap().into_iter().map(|m| (m.outgoing, m.body)).collect()
+    }
+
+    fn peer_for(&mut self, aci: &str) -> Vec<&mut Peer> {
+        let mut v = vec![];
+        if aci == BOB_ACI { v.push(&mut self.bob); }
+        if aci == self.our_aci { v.push(&mut self.phone); }
+        v
+    }
+
+    fn put_messages(&mut self, aci: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        if let Some(f) = self.force.pop_front() { return f; }
+        let j: Value = serde_json::from_slice(body).unwrap();
+        let ts = j["timestamp"].as_u64().unwrap();
+        let msgs = j["messages"].as_array().unwrap().clone();
+        let devs: Vec<u32> = self.peer_for(aci).iter().map(|p| p.dev).collect();
+        if devs.is_empty() { return (404, vec![]); }
+        let sent: Vec<u32> = msgs.iter().map(|m| m["destinationDeviceId"].as_u64().unwrap() as u32).collect();
+        let (missing, extra): (Vec<u32>, Vec<u32>) = (devs.iter().filter(|d| !sent.contains(d)).copied().collect(), sent.iter().filter(|d| !devs.contains(d)).copied().collect());
+        if !missing.is_empty() || !extra.is_empty() { return (409, json!({"missingDevices": missing, "extraDevices": extra}).to_string().into_bytes()); }
+        let (our, our_dev) = (self.our_aci.clone(), self.our_dev);
+        let mut replies = vec![];
+        for m in &msgs {
+            let dev = m["destinationDeviceId"].as_u64().unwrap() as u32;
+            let (reg, ty) = (m["destinationRegistrationId"].as_u64().unwrap() as u32, m["type"].as_u64().unwrap());
+            if reg != 1000 + dev { return (410, json!({"staleDevices": [dev]}).to_string().into_bytes()); }
+            let env = Envelope {
+                r#type: Some(if ty == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet } as i32),
+                source_service_id: Some(our.clone()), source_device_id: Some(our_dev), destination_service_id: Some(aci.into()), client_timestamp: Some(ts),
+                content: Some(B64.decode(m["content"].as_str().unwrap()).unwrap()), ..Default::default()
+            };
+            let frame = msg_frame(&env, 1);
+            let rng = &mut self.rng;
+            let p = if aci == BOB_ACI { &mut self.bob } else { &mut self.phone };
+            let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now() };
+            match receive::handle_frame(&mut p.store, &mut p.db, &ctx, rng, &frame) {
+                Ok(h) => if let Event::Text { message, new: true, .. } = h.event { if aci == BOB_ACI { replies.push(message.body); } },
+                Err(_) => return (500, vec![]),
+            }
+        }
+        for t in replies { let f = self.peer_frame(&format!("Recibido: {t}"), ts + 1000); self.out.push_back((Instant::now() + self.reply_delay, f)); }
+        (200, json!({"needsSync": aci != our}).to_string().into_bytes())
+    }
+
+    fn handle_request(&mut self, r: WebSocketRequestMessage) -> (u16, Vec<u8>) {
+        let (verb, path) = (r.verb.unwrap_or_default(), r.path.unwrap_or_default());
+        self.log.push(format!("{verb} {path}"));
+        let body = r.body.unwrap_or_default();
+        match (verb.as_str(), path.as_str()) {
+            ("GET", "/v1/keepalive") => (200, vec![]),
+            ("GET", "/v2/keys?identity=aci") => (200, json!({"count": self.count, "pqCount": self.count}).to_string().into_bytes()),
+            ("PUT", "/v2/keys?identity=aci") => {
+                let j: Value = serde_json::from_slice(&body).unwrap();
+                let (ec, pq) = (j["preKeys"].as_array().unwrap().len(), j["pqPreKeys"].as_array().unwrap().len());
+                assert!(j["identityKey"].is_string() && j["pqPreKeys"][0]["signature"].is_string());
+                self.uploaded = (ec, pq);
+                self.count = ec as u32;
+                (200, vec![])
+            }
+            ("GET", p) if p.starts_with("/v2/keys/") => {
+                let aci = p["/v2/keys/".len()..].split('/').next().unwrap_or_default().to_string();
+                match self.peer_for(&aci).first() { Some(peer) => (200, peer.bundle_json()), None => (404, vec![]) }
+            }
+            ("PUT", p) if p.starts_with("/v1/messages/") => self.put_messages(&p["/v1/messages/".len()..].to_string(), &body),
+            _ => (404, vec![]),
+        }
+    }
+}
+
+impl Net for FakeNet {
+    fn connect(&mut self) -> Result<(), String> {
+        if self.fail_connects > 0 { self.fail_connects -= 1; return Err("TCP connect failed".into()); }
+        self.connected = true;
+        self.connects += 1;
+        if let Some(f) = self.first.take() { self.out.push_back((Instant::now() + self.first_delay, f)); }
+        self.out.push_back((Instant::now(), request_frame("/api/v1/queue/empty", 2)));
+        Ok(())
+    }
+    fn poll(&mut self, _ms: i32) -> Result<Option<Vec<u8>>, String> {
+        if !self.connected { return Err("connection closed".into()); }
+        if std::mem::take(&mut self.drop_next) { self.connected = false; return Err("connection closed".into()); }
+        if self.out.front().is_some_and(|(due, _)| *due <= Instant::now()) { return Ok(self.out.pop_front().map(|x| x.1)); }
+        Ok(None)
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+        if !self.connected { return Err("connection closed".into()); }
+        let m = WebSocketMessage::decode(frame).map_err(|_| "bad frame")?;
+        if let Some(r) = m.response { self.acks.push(r.id.unwrap_or(0)); return Ok(()); }
+        let r = m.request.ok_or("frame without request")?;
+        let id = r.id.unwrap_or(0);
+        let (st, body) = self.handle_request(r);
+        self.out.push_front((Instant::now(), response_frame(id, st as u32, body)));
+        Ok(())
+    }
+    fn close(&mut self) { self.connected = false; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{engine::{ws_path, Engine, Notice}, sim};
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
+    use std::{cell::Cell, rc::Rc};
+
+    fn link(rng: &mut StdRng) -> Account {
+        let cipher = crate::provisioning::ProvisioningCipher::generate(rng);
+        sim::run(rng, &cipher, None).unwrap()
+    }
+    fn engine(rng: &mut StdRng) -> Engine<MemStorage, FakeNet> {
+        let a = link(rng);
+        let store = Store::from_account(MemStorage::default(), &a).unwrap();
+        let net = FakeNet::new(&a);
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e
+    }
+    fn run_until(e: &mut Engine<MemStorage, FakeNet>, rng: &mut StdRng, mut done: impl FnMut(&Engine<MemStorage, FakeNet>) -> bool) -> Vec<Notice> {
+        let mut all = vec![];
+        for _ in 0..200 { all.extend(e.tick(rng, 0)); if done(e) { return all; } }
+        panic!("condition not reached; status {} warn {} log {:?}", e.status_text(), e.warn, e.net.log);
+    }
+    fn bodies(e: &Engine<MemStorage, FakeNet>, t: &str) -> Vec<(bool, String)> { e.db.load(t).unwrap().into_iter().map(|m| (m.outgoing, m.body)).collect() }
+
+    #[test]
+    fn login_path_and_status_strings() {
+        let a = link(&mut StdRng::from_os_rng());
+        let p = ws_path(&a);
+        assert_eq!(p, format!("/v1/websocket/?login={}.2&password={}", a.aci, a.password));
+        assert!(!p.contains(' ') && p.starts_with("/v1/websocket/?login=aaaaaaaa-"));
+    }
+
+    #[test]
+    fn full_loop_receive_replenish_send_reply_sync() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        assert_eq!(e.status_text(), "Conectando...");
+        // connect, Bob's first message (prekey message), queue-empty -> prekey status (0) -> upload 20+20
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        assert_eq!(e.status_text(), "Conectado");
+        assert_eq!(bodies(&e, BOB_ACI), [(false, "Hola desde el simulador: soy Bob".to_string())]);
+        assert_eq!((e.store.count("pk"), e.store.count("kpk")), (20, 20));
+        assert!(e.net.acks.len() >= 2, "message and queue-empty acked: {:?}", e.net.acks);
+        // user sends
+        e.enqueue(BOB_ACI, "hola bob ñá", 1_700_000_100_000);
+        let n = run_until(&mut e, &mut rng, |e| e.net.bob_messages().len() == 1 && bodies(e, BOB_ACI).len() == 3);
+        assert!(n.contains(&Notice::Sent(1_700_000_100_000)));
+        assert_eq!(e.net.bob_messages(), [(false, "hola bob ñá".to_string())]);
+        let h = bodies(&e, BOB_ACI);
+        assert_eq!((h[1].clone(), h[2].clone()), ((true, "hola bob ñá".into()), (false, "Recibido: hola bob ñá".into())));
+        // needsSync: the phone got the transcript for the Bob thread, sent by our device
+        assert_eq!(e.net.phone_messages(BOB_ACI), [(true, "hola bob ñá".to_string())]);
+        assert!(e.net.log.iter().any(|l| l == "PUT /v1/messages/aaaaaaaa-1111-4222-8333-444444444444"));
+        // ratchet keeps going
+        e.enqueue(BOB_ACI, "otra", 1_700_000_200_000);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 5);
+    }
+
+    #[test]
+    fn replenish_only_below_threshold() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.count = 50;
+        run_until(&mut e, &mut rng, |e| e.net.log.iter().any(|l| l.starts_with("GET /v2/keys?")));
+        for _ in 0..5 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.uploaded, (0, 0));
+        assert_eq!(e.store.count("pk"), 0);
+        let mut e = engine(&mut rng);
+        e.net.count = 9;
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+    }
+
+    #[test]
+    fn mismatch_and_stale_retry() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        e.net.force.push_back((410, br#"{"staleDevices":[1]}"#.to_vec()));
+        e.net.force.push_back((409, br#"{"missingDevices":[],"extraDevices":[7]}"#.to_vec()));
+        e.enqueue(BOB_ACI, "tras 410 y 409", 5_000);
+        let n = run_until(&mut e, &mut rng, |e| e.net.bob_messages().iter().any(|m| m.1 == "tras 410 y 409"));
+        assert!(n.contains(&Notice::Sent(5_000)));
+        assert_eq!(e.net.log.iter().filter(|l| l.starts_with("GET /v2/keys/bbbbbbbb")).count(), 1, "session existed; bundle fetched only after the 410");
+        // server refuses: reported as failure, not stored
+        e.net.force.push_back((500, vec![]));
+        e.enqueue(BOB_ACI, "no", 6_000);
+        let n = ticks(&mut e, &mut rng, 5);
+        assert!(n.iter().any(|x| matches!(x, Notice::Failed(6_000, m) if m.contains("500"))), "{n:?}");
+        assert!(!bodies(&e, BOB_ACI).iter().any(|m| m.1 == "no"));
+    }
+    fn ticks(e: &mut Engine<MemStorage, FakeNet>, rng: &mut StdRng, n: usize) -> Vec<Notice> { (0..n).flat_map(|_| e.tick(rng, 0)).collect() }
+
+    #[test]
+    fn unregistered_and_reconnect() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
+        e.enqueue("dddddddd-0000-4000-8000-000000000000", "x", 1);
+        let n = ticks(&mut e, &mut rng, 5);
+        assert!(n.iter().any(|x| matches!(x, Notice::Failed(1, m) if m.contains("no registrado"))), "{n:?}");
+        // connection drop -> not connected -> reconnects and keeps working
+        e.net.drop_next = true;
+        e.tick(&mut rng, 0);
+        assert_ne!(e.status_text(), "Conectado");
+        run_until(&mut e, &mut rng, |e| e.online());
+        assert_eq!(e.net.connects, 2);
+        // network down: status says so, then recovers
+        e.net.drop_next = true;
+        e.net.fail_connects = 2;
+        ticks(&mut e, &mut rng, 5);
+        assert_eq!(e.status_text(), "Sin red");
+        run_until(&mut e, &mut rng, |e| e.online());
+    }
+
+    #[derive(Default)]
+    struct Flaky(MemStorage, Rc<Cell<bool>>);
+    impl Storage for Flaky {
+        fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> { self.0.read(p) }
+        fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> { if self.1.get() { Err(io::ErrorKind::Other.into()) } else { self.0.write(p, d) } }
+        fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { self.0.rename(a, b) }
+        fn remove(&mut self, p: &str) -> io::Result<()> { self.0.remove(p) }
+        fn list(&self, d: &str) -> io::Result<Vec<String>> { self.0.list(d) }
+    }
+
+    #[test]
+    fn no_ack_when_storage_fails_then_redelivery_works() {
+        let mut rng = StdRng::from_os_rng();
+        let a = link(&mut rng);
+        let broken = Rc::new(Cell::new(false));
+        let store = Store::from_account(Flaky(MemStorage::default(), broken.clone()), &a).unwrap();
+        let mut net = FakeNet::new(&a);
+        net.first = None; // no automatic first message
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        while !e.online() { e.tick(&mut rng, 0); }
+        for _ in 0..3 { e.tick(&mut rng, 0); } // queue-empty + prekey check
+        let acks = e.net.acks.len();
+        broken.set(true);
+        e.net.push_peer_text("no se guarda", 77);
+        for _ in 0..3 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.acks.len(), acks, "no ack while the disk fails");
+        assert!(e.warn.contains("recepcion"));
+        assert!(e.db.load(BOB_ACI).unwrap().is_empty());
+    }
+}
