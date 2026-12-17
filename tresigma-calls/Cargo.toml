@@ -1,0 +1,19 @@
+[package]
+name = "tresigma-calls"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 6 feasibility benchmark (1:1 voice call compute budget). Study only, not a call feature."
+
+[dependencies]
+ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
+aes = "0.9"
+ctr = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
