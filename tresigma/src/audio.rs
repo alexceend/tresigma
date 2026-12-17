@@ -10,7 +10,7 @@ use tresigma_core::attach::Fmt;
 mod m4a;
 
 extern "C" {
-    fn g_aac_open_adts(d: *const u8, len: i64, rate: *mut u32, ch: *mut u32) -> *mut c_void;
+    fn g_aac_open_adts(d: *const u8, len: core::ffi::c_long, rate: *mut u32, ch: *mut u32) -> *mut c_void;
     fn g_aac_open_asc(asc: *const u8, n: u32, rate: *mut u32, ch: *mut u32) -> *mut c_void;
     fn g_aac_decode(p: *mut c_void, d: *const u8, len: u32, out: *mut i16, cap: i32, used: *mut u32) -> i32;
     fn g_aac_close(p: *mut c_void);
@@ -37,7 +37,7 @@ fn open(d: &[u8], f: Fmt) -> Result<(Dec, u32), String> {
     let (mut r, mut c) = (0u32, 0u32);
     match f {
         Fmt::Adts => {
-            let h = unsafe { g_aac_open_adts(d.as_ptr(), d.len() as i64, &mut r, &mut c) };
+            let h = unsafe { g_aac_open_adts(d.as_ptr(), d.len() as core::ffi::c_long, &mut r, &mut c) };
             if h.is_null() || d.len() < 3 { return Err("AAC no valido".into()); }
             // faad2 leaves the rate at 0 for ADTS until the first frame: use the header's sampling-frequency index
             Ok((Dec::Adts { h, pos: 0 }, SR[(d[2] >> 2 & 15) as usize % 13]))

@@ -146,8 +146,9 @@ fn main() {
     o.t(format!("calib: 40M instr = {} ticks ({:.3} tick/instr)", t, t as f64 / 40e6));
     o.log += &format!("   ={:.1} ms at 268.11MHz\n", ms(t));
 
-    let mut big = vec![1u8; 33 << 20]; // 1M lines x 32 B = 32 MB walk: every load is a cache miss on real HW
-    let t0 = unsafe { ob_ticks() }; unsafe { ob_memloop(big.as_mut_ptr(), 1 << 20) }; let t = unsafe { ob_ticks() } - t0;
+    // 4 MiB x 8 passes (= 1M lines): >> 16 KB L1, small enough for the Old 3DS heap (a 33 MiB Vec aborted there).
+    let mut big = vec![1u8; 4 << 20];
+    let t0 = unsafe { ob_ticks() }; for _ in 0..8 { unsafe { ob_memloop(big.as_mut_ptr(), 1 << 17) } } let t = unsafe { ob_ticks() } - t0;
     o.t(format!("memcal: 1M cache-line misses = {:.3} tick/instr", t as f64 / 3.145728e6));
     drop(big);
     // (encode rate, decode rate, bitrate, complexity, ptime)

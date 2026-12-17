@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::io::Write;
 
 extern "C" {
-    fn g_aac_open_adts(d: *const u8, len: i64, rate: *mut u32, ch: *mut u32) -> *mut c_void;
+    fn g_aac_open_adts(d: *const u8, len: core::ffi::c_long, rate: *mut u32, ch: *mut u32) -> *mut c_void;
     fn g_aac_open_asc(asc: *const u8, n: u32, rate: *mut u32, ch: *mut u32) -> *mut c_void;
     fn g_aac_decode(p: *mut c_void, d: *const u8, len: u32, out: *mut i16, cap: i32, used: *mut u32) -> i32;
     fn g_aac_close(p: *mut c_void);
@@ -41,7 +41,7 @@ struct AacAdts { h: *mut c_void, pos: usize, rate: u32 }
 impl AacAdts {
     fn new() -> Self {
         let (mut r, mut c) = (0, 0);
-        let h = unsafe { g_aac_open_adts(AAC.as_ptr(), AAC.len() as i64, &mut r, &mut c) };
+        let h = unsafe { g_aac_open_adts(AAC.as_ptr(), AAC.len() as core::ffi::c_long, &mut r, &mut c) };
         assert!(!h.is_null());
         // faad2 leaves the rate at 0 for ADTS until the first frame: read the sampling-frequency index from the header
         const SR: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
