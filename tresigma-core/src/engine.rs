@@ -80,6 +80,8 @@ pub struct Engine<S: Storage, N: Net> {
     fails: u32,
     next_try: Instant,
     last_err: String,
+    probe_pending: bool,
+    probe: String, // auth probe result: status codes and prekey counters only
     last_ev: String, // label of the last received event, never message content
     stat: [u32; 5], // frames, queue-empty, new texts, calls/logs, other (diagnostics only)
     last_ka: Instant,
@@ -98,7 +100,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let auto_decline = store.setting_bool("calls.auto_decline", false);
         Engine {
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
-            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(),
+            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
@@ -112,7 +114,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} probe={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.probe) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
@@ -292,7 +294,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
             self.connecting = false;
             match self.net.connect() {
-                Ok(()) => { self.up = true; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; }
+                Ok(()) => { self.up = true; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.probe_pending = true; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
@@ -312,7 +314,16 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.next_id += 1;
             if let Err(e) = self.net.send(&receive::keepalive(self.next_id)) { self.drop_conn(e); n.push(Notice::Changed); return n; }
         }
-        if self.want_keys {
+        if self.probe_pending {
+            self.probe_pending = false;
+            let d = match self.request("GET", "/v1/devices", None) { Ok((st, b)) => format!("devices {st} len={}", b.len()), Err(e) => format!("devices err={e}") };
+            let k = match self.request("GET", "/v2/keys?identity=aci", None) {
+                Ok((st, b)) => format!("keys {st} {}", if b.len() < 80 { String::from_utf8_lossy(&b).into_owned() } else { format!("len={}", b.len()) }),
+                Err(e) => format!("keys err={e}"),
+            };
+            self.probe = format!("{d}; {k}");
+            n.push(Notice::Changed);
+        } else if self.want_keys {
             self.want_keys = false;
             if let Err(e) = self.keys(rng) { self.warn = e; }
         } else if let Some(mut o) = self.outbox.pop_front() {
