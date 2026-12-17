@@ -6,10 +6,9 @@ edition = "2021"
 [dependencies]
 ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
 ctru-sys = { git = "https://github.com/rust3ds/ctru-rs" }
-
-[build-dependencies]
-cc = "1"
+tresigma-dec = { path = "../tresigma-dec" }
 
 [profile.release]
 opt-level = "s"
 lto = true
+overflow-checks = false
