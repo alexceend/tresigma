@@ -41,6 +41,7 @@ mod simdemo {
     use ctru::services::gfx::Screen;
     use std::io::Write;
 
+    extern "C" { fn APT_CheckNew3DS(out: *mut bool) -> i32; }
     fn heap() -> (i32, u32) {
         #[allow(improper_ctypes)]
         extern "C" { fn mallinfo() -> [i32; 10]; fn linearSpaceFree() -> u32; }
@@ -68,6 +69,9 @@ mod simdemo {
         let mut app = App::new(be);
         let (mut stage, mut sf, mut frames, mut hold, mut touch) = (100u32, 0u32, 0u32, 0u32, (0, 0));
         ui::install_apt_hook();
+        let mut new3ds = false;
+        let r = unsafe { APT_CheckNew3DS(&mut new3ds) };
+        log(&format!("APT_CheckNew3DS rc={r} new3ds={new3ds}"));
         // Argon2id calibration in guest time (Instant = svcGetSystemTick on the 3DS): picks KdfParams::DEFAULT.
         for (m, t) in [(1024, 1), (4096, 1), (4096, 3), (8192, 2)] {
             let t0 = std::time::Instant::now();

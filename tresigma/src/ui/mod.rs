@@ -61,9 +61,9 @@ pub fn apt_alive() -> bool { unsafe { aptMainLoop() } }
 enum LStage { Entry, Confirm }
 /// Passphrase entry state. Strings are pre-sized (400 bytes = 100 chars x 4) so they never reallocate and leave stray copies;
 /// they are wiped (`zeroize`) after each use.
-struct Lk { stage: LStage, pass: Zeroizing<String>, first: Zeroizing<String>, msg: String, work: bool, shown_wait: u32 }
+struct Lk { kbd: Kbd, stage: LStage, pass: Zeroizing<String>, first: Zeroizing<String>, msg: String, work: bool, shown_wait: u32 }
 impl Lk {
-    fn new() -> Self { Lk { stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
+    fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
 struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
@@ -186,6 +186,7 @@ impl<B: Backend> App<B> {
         self.scr = Scr::List;
         self.sel = 0;
         self.lk = Lk::new();
+        self.last_input = Instant::now();
         self.dirty = 2;
     }
 
@@ -213,9 +214,8 @@ impl<B: Backend> App<B> {
         }
         let w = self.be.lock_wait();
         if w != self.lk.shown_wait { self.lk.shown_wait = w; self.dirty = 2; }
-        self.kbd.mask = true;
-        self.kbd.enter = match (st, self.lk.stage) { (LockState::Unlock, _) => "Entrar", (_, LStage::Entry) => "Siguiente", _ => "Crear" };
-        if !matches!(self.kbd.handle(inp, &mut self.lk.pass), KbdEv::Send) { return; }
+        self.lk.kbd.enter = match (st, self.lk.stage) { (LockState::Unlock, _) => "Entrar", (_, LStage::Entry) => "Siguiente", _ => "Crear" };
+        if !matches!(self.lk.kbd.handle(inp, &mut self.lk.pass), KbdEv::Send) { return; }
         self.lk.msg.clear();
         let n = self.lk.pass.chars().count();
         if st == LockState::Unlock {
@@ -256,7 +256,7 @@ impl<B: Backend> App<B> {
         }
         if self.scr == Scr::Chat && matches!(self.be.att_status(), AttStatus::Image(_)) { self.scr = Scr::Viewer; self.typing = false; self.dirty = 2; }
         if self.scr == Scr::Link { self.refresh_qr(); }
-        if self.scr == Scr::Link && self.be.linked() { self.scr = Scr::List; self.qr = None; self.qr_url = None; self.threads = self.be.list_threads(); self.dirty = 2; }
+        if self.scr == Scr::Link && self.be.linked() { self.last_input = Instant::now(); self.scr = Scr::List; self.qr = None; self.qr_url = None; self.threads = self.be.list_threads(); self.dirty = 2; }
         let n = self.threads.len();
         match self.scr {
             Scr::Link => {}
@@ -327,7 +327,7 @@ impl<B: Backend> App<B> {
             else { (self.lk.msg.clone(), WARN) };
         top.text_c(200, 190, &msg, col);
         top.text(8, 216, "START: salir", DIM);
-        if self.lk.work { bot.clear(BG); bot.text_c(160, 110, "Trabajando...", FG); } else { self.kbd.draw(bot, &self.lk.pass); }
+        if self.lk.work { bot.clear(BG); bot.text_c(160, 110, "Trabajando...", FG); } else { self.lk.kbd.draw(bot, &self.lk.pass); }
     }
 
     pub fn draw(&self, top: &mut Canvas, bot: &mut Canvas) {

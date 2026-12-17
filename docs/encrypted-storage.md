@@ -18,7 +18,7 @@ Azahar configured as **Old 3DS** (`is_new_3ds=false`, 100% CPU clock), guest tim
 | **4096** | **3** | **945 ms (chosen, `KdfParams::DEFAULT`)** |
 | 8192 | 2 | 1275 ms |
 
-Unlock and first setup in the UI took 1.8 s and 1.6 s guest time including the frame draws, the AEAD and account loading. Peak heap stayed at 1.4 MB because Argon2 memory is the 4 MiB block array, freed and wiped right after. Azahar does not model the ARM11 cache (16 KB L1, no L2), and Argon2 is memory-bound, so real hardware can be 1.1x to 2x or more slower (about 1 to 2 s, possibly more). Parameters live in the header: if it is too slow, run `change_passphrase` with other parameters.
+Unlock and first setup in the UI took about 1.8 s and 1.6 s guest time including frame draws, the AEAD and account loading. The 4 MiB Argon2 block array is a transient allocation, freed and wiped after each derivation (the 1.4 MB "peak heap" in the sim log is sampled between frames and does not include it). Azahar does not model the ARM11 cache (16 KB L1, no L2), and Argon2 is memory-bound, so real hardware can be 1.1x to 2x or more slower (about 1 to 2 s, possibly more). Parameters live in the header: if it is too slow, run `change_passphrase` with other parameters.
 
 ## Lock model
 - First run (or legacy data): passphrase screen before the QR (minimum 8 characters, set + confirm, no "no passphrase" option). The passphrase is never kept: `Zeroizing<String>` with fixed capacity (no realloc copies) wiped right after use; keyboard shows `*`.
@@ -40,6 +40,8 @@ Unavoidable or not done:
 - File names, sizes and mtimes are plain: the SD reveals contact ACIs (`msg/`, `ses/`, `rid/`) and activity. Molly encrypts the whole database.
 - A power loss in the middle of the first write of a file leaves a partial `.tmp` that is promoted and then fails authentication (fail closed, but that file then needs manual removal).
 - `settings` and `unlock_fails` are unauthenticated.
+- Migration only covers files `list` shows: stray legacy `*.tmp` files stay on the SD in plaintext.
+- If the app ends in the error state (for example account.json fails authentication) the key is wiped on idle but nothing else is offered; fix by hand.
 - Lid-close/HOME locking uses `aptHook` (needs `aptMainLoop`, now called in both frame loops); it could not be exercised in Azahar.
 
 ## Console-bound key (feasibility, not implemented)

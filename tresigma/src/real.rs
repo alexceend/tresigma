@@ -216,7 +216,8 @@ pub fn save_account(st: &mut Enc, a: &Account) -> std::io::Result<()> {
 fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
     let fs = || EncStorage::new(FsStorage(std::path::PathBuf::from(dir)), slot.clone());
     // account.json is written first; the protocol store is created from it on first run (or after a crash in between).
-    let store = Store::open(fs()).or_else(|_| Store::from_account(fs(), &a)).map_err(|e| format!("almacen: {e}"))?;
+    let store = Store::open(fs()).or_else(|e| match e { tresigma_core::Error::BadMessage("no identity file") => Store::from_account(fs(), &a), e => Err(e) }) // an integrity failure must not be papered over by re-creating the identity
+        .map_err(|e| format!("almacen: {e}"))?;
     #[cfg(feature = "sim-primary")]
     let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.with_attachments(); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
     #[cfg(not(feature = "sim-primary"))]
@@ -319,6 +320,7 @@ impl Backend for RealBackend {
         Ok(())
     }
     fn lock(&mut self) {
+        if matches!(self.phase, Phase::Dead(_)) { self.slot.lock(); }
         if !matches!(self.phase, Phase::Run(_)) { return; }
         self.phase = Phase::Locked; // drops the engine: Account (zeroized on drop), Store, TlsNet
         unsafe { ts_close() };
