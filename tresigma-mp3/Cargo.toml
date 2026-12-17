@@ -1,0 +1,9 @@
+[package]
+name = "tresigma-mp3"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "MPEG-2 Layer III voice encoder: safe wrapper over the vendored shine (LGPL-2.0-or-later) C encoder"
+
+[build-dependencies]
+cc = "1"
