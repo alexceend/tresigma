@@ -29,11 +29,14 @@ Si b o c fallan: parar y reportar.
 - Envio de imagenes: fuera de alcance inicial (la camara 3DS es de 0,3 MP): primero solo recibir/ver.
 - Puerta go/no-go: render de una imagen cifrada de prueba en Azahar y medir RAM/tiempo.
 
-## Fase 5 — notas de voz y audio
-- Formato de notas de voz de Signal: AAC (m4a) en Android/iOS, y Opus en clientes de escritorio; comprobar cual llega y por plataforma.
-- Reproduccion: ndsp (DSP de la 3DS) con PCM 16 bit. Decodificar Opus con libopus (C, portlib o cross-compile; ARM11 a 268 MHz deberia manejar voz a 16-24 kbps; medir). AAC: evaluar fdk-aac/faad2 (mas pesado; medir) o pedir solo Opus.
-- Grabacion: micro de la 3DS via libctru mic service (PCM 16 kHz), codificar Opus, cifrar y subir como adjunto con flag VOICE_MESSAGE.
-- Puerta go/no-go: decodificar y reproducir una nota Opus y otra AAC en Azahar (si el emulador emula DSP/mic) y en hardware real.
+## Fase 5 — notas de voz y audio (investigado, ver tresigma-audio/)
+- Formato real en el cable (fuentes: Signal-Android, Signal-iOS, Signal-Desktop): Android AAC-LC en ADTS crudo 44,1 kHz mono 32 kbps; iOS .m4a (AAC-LC en MP4); Desktop MP3 (lame). NINGUN cliente oficial envia Opus. Decodificadores necesarios: AAC-LC (ADTS + demuxer M4A) y MP3. El content-type exacto de Desktop (audio/mpeg vs audio/mp3) sin confirmar. Campos AttachmentPointer: flags VOICE_MESSAGE=1, audioWaveform=21, audioDurationSeconds=22 (leidos con un resumen, verificar numeros antes de codificar).
+- Hecho: reproduccion por ndsp de AAC-LC ADTS/M4A, MP3 y Opus en Azahar (faad2 GPL-2 vendorizado, minimp3, libopus 1.5.2 punto fijo). Coste en el emulador: ~33-40 ms por segundo de audio (3-4% de un nucleo); estimacion ARM11 SIN MEDIR: 5-12%.
+- Grabacion: API del micro por ctru-sys (16360 Hz); el plumbing funciona en Azahar pero su micro esta mudo: contenido de audio SOLO verificable en hardware. Opus encode: complejidad 0 ~15-30% de un nucleo (estimado), complejidad 5 ~40-75%.
+- Envio: MP3 (encoder ligero tipo shine) o AAC; Opus solo si se verifica interop con Android/iOS.
+- Nota de licencia: faad2 es GPL-2; compatible con un cliente AGPL, tenerlo presente.
+- Azahar necesita un dspfirm.cdc de relleno en sdmc/3ds/ para iniciar ndsp (no esta en git).
+- Pendiente solo en hardware real: audio audible, latencia/underruns de ndsp, coste real en ARM11, calidad del micro.
 
 ## Fase 6 — llamadas (investigacion, NO compromiso)
 - Signal usa RingRTC (Rust, WebRTC propio): ICE/STUN/TURN, DTLS-SRTP, Opus, senalizacion por mensajes de llamada (CallMessage), llamadas de grupo con SFU. En una ARM11 de 268 MHz y ~64 MB utiles es muy probable que NO sea viable en tiempo real (criptografia SRTP + Opus + jitter buffer + ICE + red WiFi 802.11g de la 3DS).
