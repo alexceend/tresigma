@@ -6,3 +6,4 @@ target/
 *.lst
 vendor/
 phase0/wolfssl/
+.claude/

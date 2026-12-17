@@ -348,6 +348,7 @@ mod tests {
     fn incoming_call_is_declined_recorded_and_reported() {
         let mut rng = StdRng::from_os_rng();
         let mut e = engine(&mut rng);
+        e.auto_decline = true; // opt-in: the default is false
         run_until(&mut e, &mut rng, |e| e.net.uploaded == (20, 20));
         let t = now_ms();
         e.net.push_peer_call_offer(777, t, Duration::ZERO);

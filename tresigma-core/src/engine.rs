@@ -56,7 +56,7 @@ pub struct Engine<S: Storage, N: Net> {
     pub db: MessageDb<S>,
     /// Non-fatal problems (prekey upload refused, sync transcript failed...), last one only.
     pub warn: String,
-    /// `calls.auto_decline` from the `settings` file (default true).
+    /// `calls.auto_decline` from the `settings` file (default false: hanging up from the 3DS also ends the call on the phone).
     pub auto_decline: bool,
     /// First reconnect delay; doubles up to 60 s.
     pub min_backoff: Duration,
@@ -77,7 +77,7 @@ pub struct Engine<S: Storage, N: Net> {
 impl<S: Storage, N: Net> Engine<S, N> {
     pub fn new(store: Store<S>, acct: Account, net: N) -> Self {
         let now = Instant::now();
-        let auto_decline = store.setting_bool("calls.auto_decline", true);
+        let auto_decline = store.setting_bool("calls.auto_decline", false);
         Engine {
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(),
