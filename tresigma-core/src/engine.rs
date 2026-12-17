@@ -80,6 +80,7 @@ pub struct Engine<S: Storage, N: Net> {
     fails: u32,
     next_try: Instant,
     last_err: String,
+    last_ev: String, // label of the last received event, never message content
     stat: [u32; 5], // frames, queue-empty, new texts, calls/logs, other (diagnostics only)
     last_ka: Instant,
     next_id: u64,
@@ -97,7 +98,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let auto_decline = store.setting_bool("calls.auto_decline", false);
         Engine {
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
-            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5],
+            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
@@ -111,7 +112,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4]) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
@@ -195,6 +196,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
             // Err = storage failure or garbage: no ack, the server redelivers.
             Err(e) => self.warn = format!("recepcion: {e}"),
             Ok(h) => {
+                self.last_ev = match &h.event {
+                    Event::QueueEmpty => "queue-empty".into(), Event::Text { new, .. } => format!("text new={new}"),
+                    Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
+                    Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
+                    Event::Response { id, status, .. } => format!("response id={id} status={status}"),
+                };
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
                 match h.event {
                     Event::Text { new: true, .. } => { n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; } }
