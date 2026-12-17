@@ -6,7 +6,8 @@ mod font_data;
 pub mod gfx;
 mod kbd;
 
-use backend::{Backend, Msg, Thread};
+use backend::{AttInfo, AttStatus, Backend, Msg, Thread};
+use tresigma_core::attach::Kind;
 use ctru::prelude::*;
 use gfx::*;
 use kbd::{Kbd, KbdEv};
@@ -18,7 +19,7 @@ pub struct Input { pub down: KeyPad, pub held: KeyPad, pub touch: Option<(i32, i
 impl Input { fn any(&self) -> bool { !self.down.is_empty() || !self.held.is_empty() || self.touch.is_some() } }
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Scr { Link, List, Chat }
+pub enum Scr { Link, List, Chat, Viewer }
 
 type R4 = (i32, i32, i32, i32);
 fn inr(r: R4, t: Option<(i32, i32)>) -> bool { t.is_some_and(|(x, y)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) }
@@ -32,13 +33,22 @@ const R_DN: R4 = (288, 120, 32, 120);
 const R_DRAFT: R4 = (4, 6, 312, 66);
 const R_SEND: R4 = (4, 84, 152, 40);
 const R_WRITE: R4 = (164, 84, 152, 40);
-const R_SUP: R4 = (4, 134, 152, 40);
-const R_SDN: R4 = (164, 134, 152, 40);
+const R_SUP: R4 = (4, 134, 74, 40);
+const R_SDN: R4 = (82, 134, 74, 40);
+const R_ATT: R4 = (164, 134, 74, 40);
+const R_NXT: R4 = (242, 134, 74, 40);
 const R_BACK: R4 = (4, 190, 312, 40);
 const BUBBLE_W: i32 = 250;
 const TOAST_FRAMES: u32 = 360; // ~6 s at 60 fps
 
-struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32 }
+struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+
+/// (width, height) of the media row inside a bubble.
+fn media_size(a: &AttInfo) -> (i32, i32) {
+    match a.kind { Kind::Image => (64, 68), Kind::Voice | Kind::Audio => (192, 30), Kind::Other => (80, LINE + 4) }
+}
+fn bubble_h(c: &Chat, i: usize) -> i32 { c.lines[i].len() as i32 * LINE + 20 + c.msgs[i].att.as_ref().map_or(0, |a| media_size(a).1) }
+fn mmss(ms: u32) -> String { format!("{}:{:02}", ms / 60000, ms / 1000 % 60) }
 
 pub struct App<B: Backend> {
     pub be: B,
@@ -78,8 +88,10 @@ impl<B: Backend> App<B> {
     fn open_chat(&mut self) {
         let Some(t) = self.threads.get(self.sel) else { return };
         let msgs = self.be.messages(t.id);
-        let lines = msgs.iter().map(|m| wrap(&m.text, BUBBLE_W - 16)).collect();
-        self.chat = Some(Chat { id: t.id, name: t.name.clone(), msgs, lines, scroll: 0 });
+        let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
+        let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
+        let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
+        self.chat = Some(Chat { id: t.id, name: t.name.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
@@ -97,9 +109,31 @@ impl<B: Backend> App<B> {
         if let Some(i) = self.threads.iter().position(|t| t.id == id) { self.sel = i; }
         self.open_chat();
     }
-    fn total_h(c: &Chat) -> i32 { c.lines.iter().map(|l| l.len() as i32 * LINE + 20 + 6).sum() }
+    fn total_h(c: &Chat) -> i32 { (0..c.msgs.len()).map(|i| bubble_h(c, i) + 6).sum() }
     fn scroll_by(&mut self, d: i32) {
         if let Some(c) = &mut self.chat { c.scroll = (c.scroll + d).clamp(0, (Self::total_h(c) - 214).max(0)); }
+    }
+
+    /// Select the previous attachment message (wrapping) and scroll it into view.
+    fn cycle_att(&mut self) {
+        let Some(c) = &mut self.chat else { return };
+        let idx: Vec<usize> = (0..c.msgs.len()).filter(|&i| c.msgs[i].att.is_some()).collect();
+        if idx.is_empty() { return; }
+        c.sel = Some(match c.sel.and_then(|s| idx.iter().position(|&i| i == s)) { Some(0) | None => *idx.last().unwrap(), Some(k) => idx[k - 1] });
+        self.show_sel();
+    }
+    fn show_sel(&mut self) {
+        let Some(c) = &mut self.chat else { return };
+        let Some(i) = c.sel else { return };
+        let after: i32 = (i + 1..c.msgs.len()).map(|j| bubble_h(c, j) + 6).sum();
+        let h = bubble_h(c, i);
+        c.scroll = c.scroll.clamp(after + h - 212, after).max(0);
+    }
+    fn open_sel(&mut self) {
+        let Some(c) = &self.chat else { return };
+        let Some(m) = c.sel.and_then(|i| c.msgs.get(i)) else { return };
+        let (id, ms) = (c.id, m.ms);
+        if matches!(self.be.att_status(), AttStatus::Audio { ts, .. } if ts == ms) { self.be.att_toggle(); } else { self.be.att_open(id, ms); }
     }
 
     /// Returns false when the app should exit.
@@ -114,11 +148,15 @@ impl<B: Backend> App<B> {
             self.threads = self.be.list_threads();
             if self.scr == Scr::Chat { let s = self.chat.as_ref().map_or(0, |c| c.scroll); self.open_chat_by_id(); if let Some(c) = &mut self.chat { c.scroll = s; } }
         }
+        if self.scr == Scr::Chat && matches!(self.be.att_status(), AttStatus::Image(_)) { self.scr = Scr::Viewer; self.typing = false; self.dirty = 2; }
         if self.scr == Scr::Link { self.refresh_qr(); }
         if self.scr == Scr::Link && self.be.linked() { self.scr = Scr::List; self.qr = None; self.qr_url = None; self.threads = self.be.list_threads(); self.dirty = 2; }
         let n = self.threads.len();
         match self.scr {
             Scr::Link => {}
+            Scr::Viewer => {
+                if inp.down.contains(KeyPad::B) || inp.down.contains(KeyPad::A) || inp.tdown { self.be.att_stop(); self.scr = Scr::Chat; self.dirty = 2; }
+            }
             Scr::List => {
                 let d = &inp.down;
                 if d.contains(KeyPad::DPAD_DOWN) { self.sel = (self.sel + 1).min(n.saturating_sub(1)); }
@@ -146,9 +184,11 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
                 if inr(R_SUP, t) { self.scroll_by(8); }
                 if inr(R_SDN, t) { self.scroll_by(-8); }
+                if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
+                if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
                 if d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t))) { self.typing = true; }
                 if inp.tdown && inr(R_SEND, t) { self.send(); }
-                if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.scr = Scr::List; self.chat = None; self.draft.clear(); }
+                if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.be.att_stop(); self.scr = Scr::List; self.chat = None; self.draft.clear(); }
             }
         }
         true
@@ -161,6 +201,7 @@ impl<B: Backend> App<B> {
         match self.scr {
             Scr::Link => self.draw_link(top, bot),
             Scr::List => self.draw_list(top, bot),
+            Scr::Viewer => self.draw_viewer(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
         if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }
@@ -240,8 +281,9 @@ impl<B: Backend> App<B> {
         let Some(c) = &self.chat else { return };
         top.set_clip(22, 240);
         let mut bottom = 236 + c.scroll;
-        for (m, lines) in c.msgs.iter().zip(&c.lines).rev() {
-            let h = lines.len() as i32 * LINE + 20;
+        let st = self.be.att_status();
+        for (i, (m, lines)) in c.msgs.iter().zip(&c.lines).enumerate().rev() {
+            let h = bubble_h(c, i);
             let y = bottom - h;
             bottom = y - 6;
             if y + h < 22 { break; }
@@ -255,11 +297,15 @@ impl<B: Backend> App<B> {
                 continue;
             }
             let tw = Canvas::width(&hhmm(m.ts));
-            let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw) + 16;
+            let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
+            let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw) + 16;
             let x = if m.from_me { 400 - 14 - w } else { 8 };
+            if c.sel == Some(i) { top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); }
             top.rrect(x, y, w, h, if m.from_me { MINE } else { THEIRS });
             let tc = if m.from_me { ONMINE } else { FG };
-            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + i as i32 * LINE, l, tc); }
+            let mh = m.att.as_ref().map_or(0, |a| media_size(a).1);
+            if let Some(a) = &m.att { Self::draw_media(top, x + 8, y + 3, a, m.ms, &st, m.from_me); }
+            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + mh + i as i32 * LINE, l, tc); }
             top.text(x + w - 8 - tw, y + h - 17, &hhmm(m.ts), if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
         }
         let tot = Self::total_h(c);
@@ -271,7 +317,52 @@ impl<B: Backend> App<B> {
         top.set_clip(0, 240);
         top.fill(0, 0, 400, 22, PANEL);
         top.text(8, 3, &c.name, FG);
-        top.text(392 - Canvas::width(&format!("{} msgs", c.msgs.len())), 3, &format!("{} msgs", c.msgs.len()), DIM);
+        let (hdr, col) = match &st {
+            AttStatus::Busy(s) => (s.clone(), ACC),
+            AttStatus::Err(s) => (s.clone(), [0xf3, 0x8b, 0xa8]),
+            AttStatus::Audio { pos_ms, paused, .. } => (format!("{} {}", if *paused { "Pausa" } else { "Reproduciendo" }, mmss(*pos_ms)), OKC),
+            _ => (format!("{} msgs", c.msgs.len()), DIM),
+        };
+        top.text_fit(392 - Canvas::width(&hdr).min(280), 3, &hdr, 280, col);
+    }
+
+    /// Media row of a bubble at (x, y): thumbnail/placeholder for images, play button + waveform + duration for voice notes.
+    fn draw_media(cv: &mut Canvas, x: i32, y: i32, a: &AttInfo, ms: u64, st: &AttStatus, mine: bool) {
+        let ink = if mine { ONMINE } else { FG };
+        match a.kind {
+            Kind::Image => match &a.thumb {
+                Some(t) => { cv.blit(x + (64 - t.w as i32) / 2, y + (64 - t.h as i32) / 2, t.w as i32, t.h as i32, &t.data); }
+                None => {
+                    cv.fill(x, y, 64, 64, PANEL);
+                    cv.text_c(x + 32, y + 14, "Foto", FG);
+                    if a.w > 0 { cv.text_c(x + 32, y + 34, &format!("{}x{}", a.w, a.h), DIM); }
+                }
+            },
+            Kind::Voice | Kind::Audio => {
+                let playing = match st { AttStatus::Audio { ts, paused, pos_ms } if *ts == ms => Some((*paused, *pos_ms)), _ => None };
+                cv.rrect(x, y, 26, 26, ink);
+                let bg = if mine { MINE } else { THEIRS };
+                if matches!(playing, Some((false, _))) { cv.fill(x + 8, y + 7, 3, 12, bg); cv.fill(x + 15, y + 7, 3, 12, bg); }
+                else { for col in 0..8 { let hh = 12 - col * 12 / 8; cv.fill(x + 9 + col, y + 13 - hh / 2, 1, hh, bg); } }
+                let n = a.bars.len().max(1);
+                let frac = playing.map_or(0.0, |(_, p)| if a.dur_ms > 0 { (p as f32 / a.dur_ms as f32).min(1.0) } else { 0.0 });
+                for i in 0..40usize {
+                    let v = if a.bars.is_empty() { 60 } else { a.bars[i * n / 40] } as i32;
+                    let hh = 3 + v * 20 / 255;
+                    let col = if (i as f32 + 0.5) / 40.0 <= frac { ACC } else { ink };
+                    cv.fill(x + 30 + i as i32 * 3, y + 13 - hh / 2, 2, hh, col);
+                }
+                cv.text(x + 154, y + 5, &mmss(playing.map_or(a.dur_ms, |p| p.1)), ink);
+            }
+            Kind::Other => { cv.text(x, y, "[Adjunto]", ink); }
+        }
+    }
+
+    fn draw_viewer(&self, top: &mut Canvas, bot: &mut Canvas) {
+        top.clear([0, 0, 0]);
+        if let AttStatus::Image(i) = self.be.att_status() { top.blit((400 - i.w as i32) / 2, (240 - i.h as i32) / 2, i.w as i32, i.h as i32, &i.data); }
+        bot.clear(BG);
+        bot.text_c(160, 100, "B / toque: cerrar", FG);
     }
 
     fn draw_chat_bottom(&self, bot: &mut Canvas) {
@@ -282,7 +373,9 @@ impl<B: Backend> App<B> {
         let lines = wrap(&self.draft, 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { bot.text(12, 10 + i as i32 * LINE, l, FG); }
         let ok = !self.draft.trim().is_empty();
-        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_SUP, "Subir", FG), (R_SDN, "Bajar", FG), (R_BACK, "Atras (B)", FG)] {
+        let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
+        let ad = if has_att { FG } else { DIM };
+        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_SUP, "Subir", FG), (R_SDN, "Bajar", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG)] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }

@@ -308,11 +308,11 @@ fn message_db_bounds_and_dedupe() {
     let t = Tmp::new("db");
     let store = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
     let mut db = MessageDb::new(store.shared());
-    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}"), call: None }).unwrap()); }
-    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into(), call: None }).unwrap());
+    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}"), att: None, call: None }).unwrap()); }
+    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into(), att: None, call: None }).unwrap());
     let all = db.load(BOB).unwrap();
     assert_eq!((all.len(), all[0].body.as_str(), all[199].body.as_str()), (200, "m50", "m249"));
-    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into(), call: None }).is_err());
+    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into(), att: None, call: None }).is_err());
 }
 
 #[test]
@@ -472,7 +472,7 @@ fn sync_call_events_from_the_phone() {
     let t = now_ms();
     let ev = |call_id, dir: ce::Direction, e: ce::Event, ty: ce::Type, conv: Vec<u8>| sync_message::CallEvent {
         conversation_id: Some(conv), call_id: Some(call_id), timestamp: Some(t), r#type: Some(ty as i32), direction: Some(dir as i32), event: Some(e as i32) };
-    let bob_bin = crate::sim_net::uuid_bytes(BOB);
+    let bob_bin = (0..32).step_by(2).map(|i| u8::from_str_radix(&BOB.replace('-', "")[i..i + 2], 16).unwrap()).collect::<Vec<u8>>();
     for (n, (dir, e, want)) in [(ce::Direction::Incoming, ce::Event::NotAccepted, CallState::Missed), (ce::Direction::Incoming, ce::Event::Accepted, CallState::Answered),
         (ce::Direction::Outgoing, ce::Event::Accepted, CallState::Outgoing), (ce::Direction::Outgoing, ce::Event::NotAccepted, CallState::OutgoingMissed)].into_iter().enumerate() {
         let f = call_frame(&mut phone, &alice, t, None, Some(ev(100 + n as u64, dir, e, ce::Type::AudioCall, bob_bin.clone())), n as u64);

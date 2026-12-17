@@ -3,6 +3,7 @@
 //! replenishes prekeys (small batches), keepalive, reconnect with backoff. One heavy step per `tick`.
 //! Unverified against the real server (docs/linking-protocol.md 0.1): only exercised against `sim::FakeNet`.
 use crate::{
+    attach,
     flow::Account,
     prekeys,
     proto::{web_socket_message, WebSocketMessage, WebSocketRequestMessage},
@@ -20,6 +21,18 @@ pub trait Net {
     fn poll(&mut self, ms: i32) -> Result<Option<Vec<u8>>, String>;
     fn send(&mut self, frame: &[u8]) -> Result<(), String>;
     fn close(&mut self);
+    /// Open a SECOND, short-lived TLS connection to `host` (CDN, unauthenticated) and send `request`. The websocket stays up.
+    fn dl_open(&mut self, host: &str, request: &[u8]) -> Result<(), String>;
+    /// Wait up to `ms` for response bytes: `None` = nothing yet, `Some(empty)` = the server closed the connection.
+    fn dl_read(&mut self, ms: i32) -> Result<Option<Vec<u8>>, String>;
+    fn dl_close(&mut self);
+}
+
+pub enum Dl {
+    /// (bytes so far, Content-Length if known)
+    Progress(usize, Option<usize>),
+    /// The complete (still encrypted) blob.
+    Done(Vec<u8>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +85,8 @@ pub struct Engine<S: Storage, N: Net> {
     outbox: VecDeque<Out>,
     want_keys: bool,
     unseen: u32,
+    dl: Option<attach::Http>,
+    dl_t: Instant,
 }
 
 impl<S: Storage, N: Net> Engine<S, N> {
@@ -81,7 +96,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         Engine {
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(),
-            last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0,
+            last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
 
@@ -93,6 +108,37 @@ impl<S: Storage, N: Net> Engine<S, N> {
         else { "Reconectando..." }
     }
     pub fn online(&self) -> bool { self.up }
+
+    /// Start downloading an attachment blob (one at a time; replaces any download in progress).
+    pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
+        self.dl_cancel();
+        let (host, req) = attach::plan(p)?;
+        self.net.dl_open(host, &req)?;
+        self.dl = Some(attach::Http::new(attach::CAP));
+        self.dl_t = Instant::now();
+        Ok(())
+    }
+    /// Pull what has arrived, for at most ~`budget_ms` of wall time. Errors close the download.
+    pub fn dl_step(&mut self, budget_ms: u64) -> Result<Dl, String> {
+        let t0 = Instant::now();
+        loop {
+            let r = self.net.dl_read(if t0.elapsed().as_millis() == 0 { 5 } else { 0 });
+            let Some(h) = self.dl.as_mut() else { return Err("sin descarga".into()) };
+            let res = match r {
+                Err(e) => Err(e),
+                Ok(None) if self.dl_t.elapsed() > Duration::from_secs(30) => Err("descarga sin respuesta".into()),
+                Ok(None) => Ok(false),
+                Ok(Some(c)) if c.is_empty() => h.eof().map(|_| true),
+                Ok(Some(c)) => { self.dl_t = Instant::now(); h.feed(&c) }
+            };
+            match res {
+                Err(e) => { self.dl_cancel(); return Err(e); }
+                Ok(true) => { self.net.dl_close(); return Ok(Dl::Done(self.dl.take().map(attach::Http::into_body).unwrap_or_default())); }
+                Ok(false) => if t0.elapsed().as_millis() as u64 >= budget_ms { let (a, b) = h.progress(); return Ok(Dl::Progress(a, b)); },
+            }
+        }
+    }
+    pub fn dl_cancel(&mut self) { if self.dl.take().is_some() { self.net.dl_close(); } }
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
         self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0, raw: None });
@@ -219,7 +265,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             // delivered; our other devices get a transcript (failure is only a warning)
             if let Err(e) = self.deliver(rng, &own, &send::sync_sent_content(&o.dest, &o.text, o.ts), o.ts, true) { self.warn = format!("sync: {e}"); }
         }
-        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), call: None }).map_err(es)?;
+        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), att: None, call: None }).map_err(es)?;
         Ok(())
     }
 

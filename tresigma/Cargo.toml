@@ -9,6 +9,7 @@ libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
 qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
 tresigma-core = { path = "../tresigma-core" }
+tresigma-media = { path = "../tresigma-media" }
 rand_core = "0.9"
 
 [[bin]]

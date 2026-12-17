@@ -1,17 +1,39 @@
 //! What the UI needs from the messaging layer. The real store implements `Backend` later.
-use std::cell::Cell;
+use std::{cell::Cell, rc::Rc};
+use tresigma_core::attach::Kind;
+use tresigma_media::Rgb;
 
 #[derive(Clone)]
 pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32 }
 #[derive(Clone)]
 /// `call`: a call-history line ("Llamada perdida"), drawn as a centred system line instead of a bubble.
-pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64, pub call: bool }
+pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64, pub call: bool, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64 }
+/// Attachment metadata for a bubble (no blob). `thumb` is filled once the user has opened it in this session.
+#[derive(Clone)]
+pub struct AttInfo { pub kind: Kind, pub dur_ms: u32, pub bars: Vec<u8>, pub w: u32, pub h: u32, pub thumb: Option<Rc<Rgb>> }
+#[derive(Clone)]
+pub enum AttStatus {
+    Idle,
+    /// A step is running (text shown in the header).
+    Busy(String),
+    Err(String),
+    /// Decoded image to show fullscreen.
+    Image(Rc<Rgb>),
+    Audio { ts: u64, paused: bool, pos_ms: u32 },
+}
 
 pub trait Backend {
     fn list_threads(&self) -> Vec<Thread>;
     fn messages(&self, thread: u32) -> Vec<Msg>;
     fn send_text(&mut self, thread: u32, text: &str);
     fn status(&self) -> String;
+    /// Download + decrypt + decode (or play) the attachment of message `ts`, one bounded step per `tick`.
+    fn att_open(&mut self, _thread: u32, _ts: u64) {}
+    /// Pause/resume the voice note being played.
+    fn att_toggle(&mut self) {}
+    /// Close the image viewer / stop audio / cancel the download.
+    fn att_stop(&mut self) {}
+    fn att_status(&self) -> AttStatus { AttStatus::Idle }
     /// `sgnl://linkdevice?...` to show as QR while unlinked.
     fn link_url(&self) -> Option<String> { None }
     fn linked(&self) -> bool { true }
@@ -29,7 +51,7 @@ impl Mock {
     pub fn new() -> Self {
         let t0 = 1_766_000_000u64 / 86400 * 86400 + 9 * 3600 + 5 * 60;
         let c = |id, name: &str, un, msgs: &[(bool, &str)]| {
-            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false }).collect();
+            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false, att: None, ms: 0 }).collect();
             let l = m.last().unwrap().clone();
             (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un }, m)
         };
@@ -53,7 +75,7 @@ impl Backend for Mock {
         self.now += 60;
         let now = self.now;
         if let Some(t) = self.threads.iter_mut().find(|t| t.0.id == id) {
-            t.1.push(Msg { from_me: true, text: text.into(), ts: now, call: false });
+            t.1.push(Msg { from_me: true, text: text.into(), ts: now, call: false, att: None, ms: 0 });
             t.0.last = text.into(); t.0.ts = now; t.0.unread = 0;
         }
     }

@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 rand = "0.9"
 async-trait = "0.1"
 serde_json = "1"
+tresigma-media = { path = "../tresigma-media", optional = true }
 
 [build-dependencies]
 prost-build = "0.14"
@@ -26,4 +27,4 @@ hex = "0.4"
 
 [features]
 # Test-only: fabricate a primary device + a local stub of PUT /v1/devices/link. NEVER enable in release builds.
-sim-primary = []
+sim-primary = ["dep:tresigma-media"]

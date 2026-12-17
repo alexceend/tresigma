@@ -16,6 +16,7 @@ use std::{cell::RefCell, future::Future, io, rc::Rc};
 pub const MAX_SESSION_BYTES: usize = 192 * 1024;
 pub const MAX_THREAD_MESSAGES: usize = 200;
 const MAX_BODY: usize = 8 * 1024;
+const MAX_POINTER: usize = 2048;
 const MAX_KYBER_BASE_KEYS: usize = 64;
 
 pub trait Storage {
@@ -310,13 +311,15 @@ pub struct Message {
     pub body: String,
     /// `Some` = system line in the thread ("Llamada perdida"), not a text.
     pub call: Option<crate::call::CallState>,
+    /// Encoded `AttachmentPointer` (metadata only; the blob is never stored).
+    pub att: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upsert { Offer, Hangup, Sync }
 
 /// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
-/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text) | len u32 BE | body.
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment) | len u32 BE | body | [att len u16 BE | pointer].
 pub struct MessageDb<S>(Shared<S>);
 
 impl<S: Storage> MessageDb<S> {
@@ -336,8 +339,15 @@ impl<S: Storage> MessageDb<S> {
         while r.len() >= 13 {
             let n = u32::from_be_bytes(r[9..13].try_into().unwrap()) as usize;
             if r.len() < 13 + n { break; }
-            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned() });
-            r = &r[13 + n..];
+            let (mut end, mut att) = (13 + n, None);
+            if r[8] & 0x10 != 0 {
+                let Some(l) = r.get(end..end + 2).map(|x| u16::from_be_bytes([x[0], x[1]]) as usize) else { break };
+                let Some(a) = r.get(end + 2..end + 2 + l) else { break };
+                att = Some(a.to_vec());
+                end += 2 + l;
+            }
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att });
+            r = &r[end..];
         }
         Ok(out)
     }
@@ -347,6 +357,7 @@ impl<S: Storage> MessageDb<S> {
         let mut all = self.load(thread)?;
         if all.iter().any(|x| x.ts == m.ts && x.outgoing == m.outgoing) { return Ok(false); }
         let mut m = m.clone();
+        if m.att.as_ref().is_some_and(|a| a.len() > MAX_POINTER) { m.att = None; }
         if m.body.len() > MAX_BODY {
             let mut n = MAX_BODY;
             while !m.body.is_char_boundary(n) { n -= 1; }
@@ -362,9 +373,10 @@ impl<S: Storage> MessageDb<S> {
         let mut out = vec![];
         for m in &all[skip..] {
             out.extend_from_slice(&m.ts.to_be_bytes());
-            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1));
+            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8);
             out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
             out.extend_from_slice(m.body.as_bytes());
+            if let Some(a) = &m.att { out.extend_from_slice(&(a.len() as u16).to_be_bytes()); out.extend_from_slice(a); }
         }
         put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))
     }
@@ -380,7 +392,7 @@ impl<S: Storage> MessageDb<S> {
             (Some(m), Upsert::Hangup) if m.call == Some(Ringing) => m.call = Some(state),
             (Some(_), _) => return Ok(false),
             (None, Upsert::Hangup) => return Ok(false), // hangup for a call we never saw an offer for
-            (None, _) => all.push(Message { ts, outgoing: state.outgoing(), body: key, call: Some(state) }),
+            (None, _) => all.push(Message { ts, outgoing: state.outgoing(), body: key, call: Some(state), att: None }),
         }
         self.save(thread, &all)?;
         Ok(true)

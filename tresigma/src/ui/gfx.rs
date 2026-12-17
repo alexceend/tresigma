@@ -24,6 +24,19 @@ impl<'a> Canvas<'a> {
         self.fill(x + 1, y, w - 2, h, c);
         self.fill(x, y + 1, w, h - 2, c);
     }
+    /// Opaque RGB888 image at (x, y), clipped.
+    pub fn blit(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: &[u8]) {
+        for gx in 0..w {
+            let px = x + gx;
+            if px < 0 || px >= self.w { continue; }
+            for gy in 0..h {
+                let py = y + gy;
+                if py < self.clip.0 || py >= self.clip.1 { continue; }
+                let (o, s) = (self.off(px, py), (gy * w + gx) as usize * 3);
+                self.buf[o] = rgb[s + 2]; self.buf[o + 1] = rgb[s + 1]; self.buf[o + 2] = rgb[s];
+            }
+        }
+    }
     pub fn clear(&mut self, c: Rgb) { let (a, b) = self.clip; self.clip = (0, 240); self.fill(0, 0, self.w, 240, c); self.clip = (a, b); }
 
     fn glyph(c: char) -> usize { let cp = c as usize; if (0x20..0x100).contains(&cp) { cp - 0x20 } else { 0x3f - 0x20 } }
