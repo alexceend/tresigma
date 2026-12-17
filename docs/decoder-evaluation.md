@@ -41,3 +41,6 @@ Symphonia is MPL-2.0 (file-level copyleft). MPL-2.0 s3.3 explicitly permits comb
 - minimp3 / mp3-decoder crates: C wrappers (docs say unsound; not acceptable). puremp3: pure Rust, unmaintained, MP3 only, std Read.
 - nanomp3: no_std, but a c2rust translation of minimp3 (memory-safety not equivalent to idiomatic safe Rust); not tested.
 - rusty_aac, syom, oxideav-aac: newer pure-Rust AAC crates, maturity unverified; not tested. fdk-aac is C.
+
+## Outcome (branch feat/symphonia)
+Adopted: `tresigma-dec` crate (symphonia `=0.6.1`, aac+mp3+isomp4, overflow-checks off in release) is used by the app (`tresigma/src/audio.rs`) and the `tresigma-audio` demo; faad2, minimp3, `m4a.rs`, the C glue and the faad2 host bench were deleted. Opus (libopus, demo only) is unchanged.

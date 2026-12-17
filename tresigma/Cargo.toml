@@ -11,6 +11,7 @@ qrcode = { version = "0.14", default-features = false }
 rand = "0.9"
 tresigma-core = { path = "../tresigma-core" }
 tresigma-media = { path = "../tresigma-media" }
+tresigma-dec = { path = "../tresigma-dec" }
 rand_core = "0.9"
 zeroize = "1"
 
@@ -31,4 +32,5 @@ cc = "1"
 [profile.release]
 opt-level = "s"
 lto = true
+overflow-checks = false # explicit: symphonia isomp4 can overflow on crafted input, wrapping is harmless
 panic = "abort" # a panic is a crash either way on 3DS; abort drops the unwinding tables and never runs code in a corrupt state

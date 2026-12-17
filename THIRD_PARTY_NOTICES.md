@@ -11,12 +11,22 @@ codigo fuente completo correspondiente al binario debe ofrecerse a quien lo reci
 | Componente | Licencia | Estado |
 |---|---|---|
 | libsignal (vendor/) | AGPL-3.0-only | verificado |
-| faad2 (tresigma-audio/third_party) | GPL-2.0-or-later (cabeceras: "version 2 ... or any later version") | verificado; compatible con AGPLv3 (GPL-2.0-or-later se puede combinar bajo GPLv3/AGPLv3) |
+| symphonia 0.6.1 (symphonia, -core, -common, -metadata, -codec-aac, -bundle-mp3, -format-isomp4; crates.io, pinned `=0.6.1`) | MPL-2.0 (file-level copyleft) | verificado en los Cargo.toml de cada crate; ver seccion MPL-2.0 abajo |
+| bitflags, bytemuck, lazy_static, log, num-complex, num-traits, regex-lite, smallvec (dependencias de symphonia) | MIT / Apache-2.0 (bytemuck tambien Zlib) | verificado en Cargo.toml |
 | jpeg-decoder 0.3.2 (tresigma-media/third_party, PARCHEADO una linea en worker/mod.rs) | MIT OR Apache-2.0 | por verificar; documentar la modificacion |
-| minimp3 | CC0 | por verificar |
 | libopus 1.5.2 | BSD-3-Clause | por verificar |
 | mbedtls 2.28.8 (portlib devkitPro) | Apache-2.0 o GPL-2.0-or-later | por verificar; Apache-2.0 es compatible con AGPLv3 (GPL-2.0-or-later se puede combinar bajo GPLv3/AGPLv3) |
 | ctru-rs / libctru (git) | por verificar | por verificar |
 | qrcode, prost, RustCrypto, etc. | MIT/Apache-2.0 (tipico) | por verificar con `cargo license`/`cargo deny` |
 
 Las filas "por verificar" no se han comprobado contra los ficheros de licencia reales.
+
+## symphonia (MPL-2.0)
+Los decodificadores de AAC-LC, MP3 y el demuxer MP4 (antes faad2, minimp3 y `m4a.rs`) son symphonia 0.6.1, usado sin modificar desde crates.io
+a traves de `tresigma-dec`. Los ficheros de symphonia siguen bajo MPL-2.0; el resto de tresigma es AGPL-3.0-or-later. La MPL-2.0 (s3.3) permite
+combinarlos en una "Larger Work" bajo AGPL; los crates llevan el texto MPL estandar, sin la marca "Incompatible With Secondary Licenses".
+- Aviso de copyright: Copyright (c) Philip Deljanov and the Symphonia contributors; licencia en cada crate (`LICENSE`).
+- Codigo fuente (MPL-2.0 s3.2): https://github.com/pdeljanov/Symphonia (tag v0.6.1) o los tarballs de crates.io `symphonia*-0.6.1`;
+  la version exacta esta fijada en `tresigma/Cargo.lock` y `tresigma-audio/Cargo.lock`. Quien reciba el `.3dsx` puede pedir esas fuentes
+  (no hay modificaciones nuestras en ficheros MPL).
+- Texto de la licencia: https://www.mozilla.org/MPL/2.0/

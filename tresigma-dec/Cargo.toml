@@ -1,0 +1,13 @@
+[package]
+name = "tresigma-dec"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Voice-note decoder (AAC-LC ADTS/M4A, MP3) on symphonia with input/output/error caps"
+
+[dependencies]
+# Exact pin: MPL-2.0 (see THIRD_PARTY_NOTICES.md). Only the codecs/containers voice notes use.
+symphonia = { version = "=0.6.1", default-features = false, features = ["aac", "mp3", "isomp4"] }
+
+[profile.release]
+overflow-checks = false

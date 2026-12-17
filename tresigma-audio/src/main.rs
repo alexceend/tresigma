@@ -1,7 +1,6 @@
 #![feature(allocator_api)]
 //! Phase 5 audio demo: plays the same ~10 s voice clip as Android (AAC-ADTS), iOS (M4A), Desktop (MP3) and Opus through
 //! ndsp with streaming decode, then runs the mic plumbing + Opus encode benchmark. Log: sdmc:/tresigma-audio/log.txt
-mod m4a;
 
 use ctru::linear::LinearAllocator;
 use ctru::prelude::*;
@@ -10,13 +9,6 @@ use std::ffi::c_void;
 use std::io::Write;
 
 extern "C" {
-    fn g_aac_open_adts(d: *const u8, len: core::ffi::c_long, rate: *mut u32, ch: *mut u32) -> *mut c_void;
-    fn g_aac_open_asc(asc: *const u8, n: u32, rate: *mut u32, ch: *mut u32) -> *mut c_void;
-    fn g_aac_decode(p: *mut c_void, d: *const u8, len: u32, out: *mut i16, cap: i32, used: *mut u32) -> i32;
-    fn g_aac_close(p: *mut c_void);
-    fn g_mp3_open() -> *mut c_void;
-    fn g_mp3_decode(m: *mut c_void, d: *const u8, len: i32, out: *mut i16, used: *mut i32, hz: *mut i32) -> i32;
-    fn g_mp3_close(m: *mut c_void);
     fn opus_decoder_create(fs: i32, ch: i32, err: *mut i32) -> *mut c_void;
     fn opus_decode(d: *mut c_void, data: *const u8, len: i32, pcm: *mut i16, frame: i32, fec: i32) -> i32;
     fn opus_decoder_destroy(d: *mut c_void);
@@ -37,64 +29,12 @@ fn now() -> u64 { unsafe { ctru_sys::svcGetSystemTick() } }
 /// Pull-style mono decoder: append decoded PCM to `out`; false = end of stream.
 trait Dec { fn rate(&self) -> u32; fn next(&mut self, out: &mut Vec<i16>) -> bool; }
 
-struct AacAdts { h: *mut c_void, pos: usize, rate: u32 }
-impl AacAdts {
-    fn new() -> Self {
-        let (mut r, mut c) = (0, 0);
-        let h = unsafe { g_aac_open_adts(AAC.as_ptr(), AAC.len() as core::ffi::c_long, &mut r, &mut c) };
-        assert!(!h.is_null());
-        // faad2 leaves the rate at 0 for ADTS until the first frame: read the sampling-frequency index from the header
-        const SR: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
-        let _ = (&mut r, &mut c); AacAdts { h, pos: 0, rate: SR[(AAC[2] >> 2 & 15) as usize % 13] }
-    }
+struct Sym(tresigma_dec::Decoder);
+impl Dec for Sym {
+    fn rate(&self) -> u32 { self.0.rate() }
+    fn next(&mut self, out: &mut Vec<i16>) -> bool { self.0.next(out).unwrap_or(false) }
 }
-impl Dec for AacAdts {
-    fn rate(&self) -> u32 { self.rate }
-    fn next(&mut self, out: &mut Vec<i16>) -> bool {
-        if self.pos >= AAC.len() { return false; }
-        let mut buf = [0i16; 2048]; let mut used = 0;
-        let n = unsafe { g_aac_decode(self.h, AAC[self.pos..].as_ptr(), (AAC.len() - self.pos) as u32, buf.as_mut_ptr(), 2048, &mut used) };
-        self.pos += used.max(1) as usize;
-        if n > 0 { out.extend_from_slice(&buf[..n as usize]); } // n<=0 on the priming/error frame: just continue
-        true
-    }
-}
-impl Drop for AacAdts { fn drop(&mut self) { unsafe { g_aac_close(self.h) } } }
-
-struct AacM4a { h: *mut c_void, m: m4a::M4a, i: usize, rate: u32 }
-impl AacM4a {
-    fn new() -> Self {
-        let m = m4a::parse(M4A).expect("m4a parse"); let (mut r, mut c) = (0, 0);
-        let h = unsafe { g_aac_open_asc(m.asc.as_ptr(), m.asc.len() as u32, &mut r, &mut c) };
-        assert!(!h.is_null()); AacM4a { h, m, i: 0, rate: r }
-    }
-}
-impl Dec for AacM4a {
-    fn rate(&self) -> u32 { self.rate }
-    fn next(&mut self, out: &mut Vec<i16>) -> bool {
-        let Some(&(o, z)) = self.m.frames.get(self.i) else { return false };
-        self.i += 1;
-        let mut buf = [0i16; 2048]; let mut used = 0;
-        let n = unsafe { g_aac_decode(self.h, M4A[o..].as_ptr(), z as u32, buf.as_mut_ptr(), 2048, &mut used) };
-        if n > 0 { out.extend_from_slice(&buf[..n as usize]); }
-        true
-    }
-}
-impl Drop for AacM4a { fn drop(&mut self) { unsafe { g_aac_close(self.h) } } }
-
-struct Mp3 { h: *mut c_void, pos: usize, hz: u32 }
-impl Dec for Mp3 {
-    fn rate(&self) -> u32 { self.hz }
-    fn next(&mut self, out: &mut Vec<i16>) -> bool {
-        if self.pos >= MP3.len() { return false; }
-        let mut buf = [0i16; 2304]; let (mut used, mut hz) = (0, 0);
-        let n = unsafe { g_mp3_decode(self.h, MP3[self.pos..].as_ptr(), (MP3.len() - self.pos).min(16384) as i32, buf.as_mut_ptr(), &mut used, &mut hz) };
-        if used == 0 { return false; }
-        self.pos += used as usize; if hz > 0 { self.hz = hz as u32; }
-        out.extend_from_slice(&buf[..n as usize]); true
-    }
-}
-impl Drop for Mp3 { fn drop(&mut self) { unsafe { g_mp3_close(self.h) } } }
+fn sym(d: &[u8], ext: &str) -> Box<dyn Dec> { Box::new(Sym(tresigma_dec::Decoder::new(d.to_vec(), ext).expect("decoder"))) }
 
 const OPUS_RATE: i32 = 16000;
 struct Opus { d: *mut c_void, pos: usize }
@@ -233,8 +173,7 @@ fn main() {
     let mut all = vec![];
     for (name, mk) in [("AAC-LC ADTS (And)", 0), ("AAC-LC M4A (iOS)", 1), ("MP3 (Desktop)", 2), ("Opus 24k", 3)] {
         let dec: Box<dyn Dec> = match mk {
-            0 => Box::new(AacAdts::new()), 1 => Box::new(AacM4a::new()),
-            2 => Box::new(Mp3 { h: unsafe { g_mp3_open() }, pos: 0, hz: 44100 }),
+            0 => sym(AAC, "aac"), 1 => sym(M4A, "m4a"), 2 => sym(MP3, "mp3"),
             _ => { let mut e = 0; Box::new(Opus { d: unsafe { opus_decoder_create(OPUS_RATE, 1, &mut e) }, pos: 0 }) }
         };
         all.push(play(&ndsp, &apt, &gfx, &mut log, name, dec));

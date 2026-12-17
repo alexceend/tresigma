@@ -31,10 +31,10 @@ Si b o c fallan: parar y reportar.
 
 ## Fase 5 — notas de voz y audio (investigado, ver tresigma-audio/)
 - Formato real en el cable (fuentes: Signal-Android, Signal-iOS, Signal-Desktop): Android AAC-LC en ADTS crudo 44,1 kHz mono 32 kbps; iOS .m4a (AAC-LC en MP4); Desktop MP3 (lame). NINGUN cliente oficial envia Opus. Decodificadores necesarios: AAC-LC (ADTS + demuxer M4A) y MP3. El content-type exacto de Desktop (audio/mpeg vs audio/mp3) sin confirmar. Campos AttachmentPointer: flags VOICE_MESSAGE=1, audioWaveform=21, audioDurationSeconds=22 (leidos con un resumen, verificar numeros antes de codificar).
-- Hecho: reproduccion por ndsp de AAC-LC ADTS/M4A, MP3 y Opus en Azahar (faad2 GPL-2 vendorizado, minimp3, libopus 1.5.2 punto fijo). Coste en el emulador: ~33-40 ms por segundo de audio (3-4% de un nucleo); estimacion ARM11 SIN MEDIR: 5-12%.
+- Hecho: reproduccion por ndsp de AAC-LC ADTS/M4A, MP3 y Opus en Azahar (inicialmente faad2/minimp3 vendorizados, sustituidos despues por symphonia 0.6.1 puro Rust, MPL-2.0; libopus 1.5.2 punto fijo). Coste en el emulador: ~33-40 ms por segundo de audio (3-4% de un nucleo); estimacion ARM11 SIN MEDIR: 5-12%.
 - Grabacion: API del micro por ctru-sys (16360 Hz); el plumbing funciona en Azahar pero su micro esta mudo: contenido de audio SOLO verificable en hardware. Opus encode: complejidad 0 ~15-30% de un nucleo (estimado), complejidad 5 ~40-75%.
 - Envio: MP3 (encoder ligero tipo shine) o AAC; Opus solo si se verifica interop con Android/iOS.
-- Nota de licencia: faad2 es GPL-2; compatible con un cliente AGPL, tenerlo presente.
+- Nota de licencia: symphonia es MPL-2.0 (copyleft por fichero), compatible con AGPL; ver THIRD_PARTY_NOTICES.md.
 - Azahar necesita un dspfirm.cdc de relleno en sdmc/3ds/ para iniciar ndsp (no esta en git).
 - Pendiente solo en hardware real: audio audible, latencia/underruns de ndsp, coste real en ARM11, calidad del micro.
 

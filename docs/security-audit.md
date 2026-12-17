@@ -224,3 +224,5 @@ Ordered, each item a small PR.
 - libsignal and spqr internals (session size growth, `DuplicatedMessage` behaviour under SPQR, `validate_with_trust_roots` details) were read at the call sites only.
 - The network-facing behaviour of `feat/calls-fallback` beyond the diff of `receive.rs`, `call.rs` and `store.rs`.
 - No dependency-level audit (`cargo audit`/`deny`) was possible offline, and the devkitPro toolchain and portlibs binaries were taken as given.
+
+**Update:** the C decoders (faad2, minimp3) and `m4a.rs` were replaced by symphonia 0.6.1 with input/output/decode-error caps (`tresigma-dec`), which addresses S5 for M4A and the C-decoder items in section 4; see docs/decoder-evaluation.md.
