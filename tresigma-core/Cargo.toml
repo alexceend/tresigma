@@ -1,0 +1,24 @@
+[package]
+name = "tresigma-core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
+aes = "0.9"
+cbc = "0.2"
+ctr = "0.10"
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = "0.11"
+prost = "0.14"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+rand = "0.9"
+
+[build-dependencies]
+prost-build = "0.14"
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
