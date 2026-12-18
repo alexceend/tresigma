@@ -54,9 +54,29 @@ pub enum Notice {
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
 struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
 
+/// Make a diagnostics line safe to keep in plaintext on the SD: UUIDs (ACIs) -> `<id>`, runs of 6+ digits (phone numbers, ids) -> `<num>`,
+/// everything after "password=" cut. libsignal error texts embed the peer address ("untrusted identity for address <aci>.<dev>").
+pub fn redact_diag(s: &str) -> String {
+    let s = s.split("password=").next().unwrap_or("");
+    let b: Vec<char> = s.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    let is_uuid = |w: &[char]| w.len() == 36 && w.iter().enumerate().all(|(k, c)| if [8, 13, 18, 23].contains(&k) { *c == '-' } else { c.is_ascii_hexdigit() });
+    while i < b.len() {
+        if i + 36 <= b.len() && is_uuid(&b[i..i + 36]) { out.push_str("<id>"); i += 36; continue; }
+        if b[i].is_ascii_digit() {
+            let j = (i..b.len()).find(|&k| !b[k].is_ascii_digit()).unwrap_or(b.len());
+            if j - i >= 6 { out.push_str("<num>"); } else { out.extend(&b[i..j]); }
+            i = j; continue;
+        }
+        out.push(b[i]); i += 1;
+    }
+    out
+}
+
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
-const AV_CAP: usize = 512 * 1024;
+const MAX_HELD: usize = 16;
+const AV_CAP: usize = 1024 * 1024; // iOS uploads 1024 px q0.95 JPEGs (docs/media-protocols.md A)
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Read receipts are only sent for messages newer than this (older ones are marked locally): no burst after an upgrade.
 const RCPT_WINDOW_MS: u64 = 3 * DAY_MS;
@@ -135,6 +155,10 @@ pub struct Engine<S: Storage, N: Net> {
     prof_next: Instant,
     bg: Option<Bg>,
     rq: Vec<(String, u8, Vec<u64>)>,
+    /// Frames of group messages whose sender key has not arrived (not acked), replayed after the next distribution message.
+    held: Vec<Vec<u8>>,
+    gstat: [u32; 3], // group msgs stored, sender keys stored, frames held for lack of a key (diagnostics only)
+    replay_held: bool,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
 
@@ -151,9 +175,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(5), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], pstat: [0; 8],
+            prof_next: now, bg: None, rq: vec![], held: vec![], gstat: [0; 3], replay_held: false, pstat: [0; 8],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
-            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
+            roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
@@ -167,7 +191,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
@@ -259,15 +283,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
     }
 
-    fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) {
-        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline };
+    fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) { self.handle_ex(rng, f, n, false) }
+
+    fn handle_ex<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>, replay: bool) {
+        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline, replay };
         self.stat[0] += 1;
         match receive::handle_frame(&mut self.store, &mut self.db, &ctx, rng, f) {
             // Err = storage failure or garbage: no ack, the server redelivers.
             Err(e) => self.warn = format!("recepcion: {e}"),
             Ok(h) => {
                 self.last_ev = match &h.event {
-                    Event::QueueEmpty => "queue-empty".into(), Event::Text { new, message, .. } => format!("{} new={new}", if message.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker) { "sticker" } else { "text" }),
+                    Event::QueueEmpty => "queue-empty".into(), Event::Text { new, thread, .. } if crate::group::is_group(thread) => format!("group msg new={new}"),
+                    Event::Text { new, message, .. } => format!("{} new={new}", if message.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker) { "sticker" } else { "text" }),
+                    Event::SenderKey(w) => format!("senderkey: {w}"), Event::SenderKeyHeld => "senderkey: no key yet, not acked (held)".into(),
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
@@ -276,11 +304,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 };
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
                 if let Some((aci, key)) = &h.key { self.learn_key(aci, key); }
+                // phone number from the sealed-sender certificate: last-resort display name (stored encrypted, never logged)
+                if let Some((aci, num)) = &h.number { if self.prof.update(aci, |c| if c.number != *num { c.number = num.clone(); }).unwrap_or(false) { n.push(Notice::Changed); } }
+                if h.event == Event::SenderKeyHeld && !replay && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
+                if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
+                if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }
+                if matches!(&h.event, Event::Text { thread, new: true, .. } if crate::group::is_group(thread)) { self.gstat[0] += 1; }
                 match h.event {
-                    Event::Text { new: true, thread, message, .. } => {
+                    Event::Text { new: true, thread, message, sender, .. } => {
                         n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; }
-                        self.name_from_contacts(&thread);
-                        if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&thread, RCPT_DELIVERY, message.ts); }
+                        // in a group the delivery receipt goes to the member who wrote it, never to the group thread
+                        let peer = if crate::group::is_group(&thread) { sender.clone() } else { thread.clone() };
+                        self.name_from_contacts(&peer);
+                        if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&peer, RCPT_DELIVERY, message.ts); }
                     }
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
                     Event::ReadSync { n: c } => if c > 0 { n.push(Notice::Changed); },
@@ -330,10 +366,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// The user is looking at `thread`: mark its unread incoming messages read and (if `receipts.read`) tell the sender.
     pub fn mark_read(&mut self, thread: &str) {
         if thread == self.acct.aci { return; }
+        // groups: mark locally only (shortcut: no per-member READ receipts yet)
+        let group = crate::group::is_group(thread);
         let Ok(all) = self.db.load(thread) else { return };
         let ts: Vec<u64> = all.iter().filter(|m| !m.outgoing && m.call.is_none() && m.rcpt < 2).map(|m| m.ts).collect();
         if ts.is_empty() || self.db.set_rcpt(thread, &ts, false, 2).is_err() { return; }
-        if self.rcpt_read && !self.quiet {
+        if self.rcpt_read && !self.quiet && !group {
             let now = now_ms();
             for t in ts.into_iter().filter(|t| now.saturating_sub(*t) < RCPT_WINDOW_MS) { self.rcpt_queue(thread, RCPT_READ, t); }
         }
@@ -345,7 +383,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let now = now_ms();
         // once a day, but also whenever we have never kept the contact names (`cn`): older installs only stored them for existing threads
         let have_cn = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some();
-        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 3_600_000 } { return; } // hourly until the phone has answered once
+        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 600_000 } { return; } // every 10 min until the phone has answered once
         let req = proto::sync_message::Request { r#type: Some(proto::sync_message::request::Type::Contacts as i32) };
         let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
@@ -460,6 +498,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if !self.prof_scanned {
             self.prof_scanned = true;
             for aci in self.prof.all() {
+                // failures are retried once per session (3 tries each), not forever-marked
+                let _ = self.prof.update(&aci, |c| if c.av_failed && c.thumb.is_none() { c.av_failed = false; c.tries = 0; });
                 if self.prof.get(&aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.contains(&aci) { self.prof_todo.push_back(aci.clone()); }
                 if self.prof.get(&aci).is_some_and(|c| !c.path.is_empty() && c.thumb.is_none() && !c.av_failed) { self.av_todo.push_back(aci); }
             }
@@ -602,6 +642,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.next_id += 1;
             if let Err(e) = self.net.send(&receive::keepalive(self.next_id)) { self.drop_conn(e); n.push(Notice::Changed); return n; }
         }
+        if self.replay_held {
+            self.replay_held = false;
+            for f in std::mem::take(&mut self.held) {
+                if !self.up { break; }
+                self.handle_ex(rng, &f, &mut n, true);
+            }
+        }
         if !self.quiet { self.rcpt_flush(); self.bg_start(); }
         if self.bg.is_some() { self.bg_step(&mut n); }
         if self.probe_pending {
@@ -633,5 +680,18 @@ impl<S: Storage, N: Net> Engine<S, N> {
             }
         } else if !self.quiet && Instant::now() >= self.prof_next && self.prof_step() { n.push(Notice::Changed); }
         n
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_diag;
+    #[test]
+    fn diag_lines_lose_ids_numbers_and_secrets() {
+        let l = "recepcion: untrusted identity for address 0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.2 from +34600123456 password=hunter2";
+        let r = redact_diag(l);
+        assert!(!r.contains("0a0a") && !r.contains("34600123456") && !r.contains("hunter2"), "{r}");
+        assert!(r.contains("<id>.2") && r.contains("<num>"));
+        assert_eq!(redact_diag("frames=79 qempty=1 todo=0/0"), "frames=79 qempty=1 todo=0/0");
     }
 }

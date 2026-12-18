@@ -181,24 +181,35 @@ mod simdemo {
                 46 if sf == 5 => { tap = Some((160, 210)); } // Atras
                 46 if sf == 25 => { app.be.sim_profiles(3); } // the phone's contacts sync names Bob
                 46 if sf > 40 && app.be.list_threads().first().is_some_and(|t| t.name == "Roberto (movil)") => { snap = Some("profiles_5_phone_name"); stage = 50; sf = 0; }
+                // groups (receive-only): sender-key distribution + messages in a group thread, read-only chat
+                50 if sf == 2 || sf == 6 || sf == 10 => { press = Some(KeyPad::B); } // close the keyboard / leave Bob's chat (B is a no-op in the list)
+                50 if sf == 14 => { app.be.sim_group(true); } // Carla's message arrives BEFORE her key: held, then opens
+                50 if sf > 40 && threads.iter().any(|t| t.group && app.be.messages(t.id).len() >= 3 && app.be.messages(t.id).iter().any(|m| m.who == "Carla Prueba")) => { snap = Some("groups_1_list"); stage = 51; sf = 0; }
+                51 if sf == 5 => { let i = threads.iter().position(|t| t.group).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); } // its row on the bottom screen
+                51 if sf == 30 => { snap = Some("groups_2_chat"); tap = Some((240, 104)); } // Escribir: ignored in a group
+                51 if sf == 40 => { tap = Some((60, 104)); } // Enviar: ignored too
+                51 if sf == 60 => { snap = Some("groups_3_readonly"); for t in threads.iter().filter(|t| t.group) { log(&format!("groups: thread '{}' last '{}'", t.name, t.last)); for m in app.be.messages(t.id) { log(&format!("  who='{}' me={} '{}'", m.who, m.from_me, m.text)); } } }
+                51 if sf == 70 => { tap = Some((160, 210)); } // Atras
+                51 if sf == 90 => { stage = 60; sf = 0; }
+                50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }
                 // stickers + previews: Bob sends a sticker while we sit on the list (pre-fetched), open the chat, photo preview, cache after a "restart"
-                50 if matches!(sf, 2 | 8 | 14) => { if app.scr == ui::Scr::Chat { press = Some(KeyPad::B); } } // B closes the keyboard, then leaves the chat
-                50 if sf == 22 => { app.be.sim_sticker(1); log(&format!("sticker 1 sent by Bob (screen {:?})", app.scr as u8)); }
-                50 if sf > 30 && app.scr == ui::Scr::List && app.be.list_threads().first().is_some_and(|t| t.last.starts_with("[Sticker]")) && app.be.messages(1).last().and_then(|m| m.att.as_ref()).is_some_and(|a| a.thumb.is_some()) => { log(&format!("sticker pre-fetched from the list screen: {}", app.be.sim_diag())); snap = Some("stickers_1_list"); stage = 51; sf = 0; }
-                50 if sf > 60 * 40 => { log(&format!("sticker timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
-                51 if sf == 5 => { press = Some(KeyPad::A); } // open the first row (a held touch would land on the draft box and raise the keyboard)
-                51 if sf == 30 => { snap = Some("stickers_2_chat"); }
-                51 if sf == 36 => { press = Some(KeyPad::Y); } // previous attachment: sticker -> our voice note -> Bob's voice note -> the photo
-                51 if sf == 40 => { press = Some(KeyPad::Y); }
-                51 if sf == 44 => { press = Some(KeyPad::Y); }
-                51 if sf == 60 && app.be.messages(1).iter().any(|m| m.att.as_ref().is_some_and(|a| a.kind == tresigma_core::attach::Kind::Image && a.thumb.is_some())) => { log(&format!("photo preview present: {}", app.be.sim_diag())); snap = Some("previews_1_chat_photo"); stage = 52; sf = 0; }
-                51 if sf > 60 * 40 => { log(&format!("photo preview timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
-                52 if sf == 5 => { press = Some(KeyPad::X); } // the viewer still shows the full-size photo
-                52 if app.scr == ui::Scr::Viewer && sf > 10 => { snap = Some("previews_2_viewer"); stage = 53; sf = 0; }
-                53 if sf == 10 => { press = Some(KeyPad::B); }
-                53 if sf == 20 => { tap = Some((160, 210)); } // Atras to the list
-                53 if sf == 40 => { app.be.sim_drop_thumbs(); log(&format!("thumbs dropped; CDN gets sticker={} photo={}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"))); press = Some(KeyPad::A); }
-                53 if sf == 80 => { log(&format!("after reopen: CDN gets sticker={} photo={}; {}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"), app.be.sim_diag())); snap = Some("previews_3_from_cache"); stage = 30; sf = 0; }
+                60 if matches!(sf, 2 | 8 | 14) => { if app.scr == ui::Scr::Chat { press = Some(KeyPad::B); } } // B closes the keyboard, then leaves the chat
+                60 if sf == 22 => { app.be.sim_sticker(1); log(&format!("sticker 1 sent by Bob (screen {:?})", app.scr as u8)); }
+                60 if sf > 30 && app.scr == ui::Scr::List && app.be.list_threads().first().is_some_and(|t| t.last.starts_with("[Sticker]")) && app.be.messages(1).last().and_then(|m| m.att.as_ref()).is_some_and(|a| a.thumb.is_some()) => { log(&format!("sticker pre-fetched from the list screen: {}", app.be.sim_diag())); snap = Some("stickers_1_list"); stage = 61; sf = 0; }
+                60 if sf > 60 * 40 => { log(&format!("sticker timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
+                61 if sf == 5 => { press = Some(KeyPad::A); } // open the first row (a held touch would land on the draft box and raise the keyboard)
+                61 if sf == 30 => { snap = Some("stickers_2_chat"); }
+                61 if sf == 36 => { press = Some(KeyPad::Y); } // previous attachment: sticker -> our voice note -> Bob's voice note -> the photo
+                61 if sf == 40 => { press = Some(KeyPad::Y); }
+                61 if sf == 44 => { press = Some(KeyPad::Y); }
+                61 if sf == 60 && app.be.messages(1).iter().any(|m| m.att.as_ref().is_some_and(|a| a.kind == tresigma_core::attach::Kind::Image && a.thumb.is_some())) => { log(&format!("photo preview present: {}", app.be.sim_diag())); snap = Some("previews_1_chat_photo"); stage = 62; sf = 0; }
+                61 if sf > 60 * 40 => { log(&format!("photo preview timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
+                62 if sf == 5 => { press = Some(KeyPad::X); } // the viewer still shows the full-size photo
+                62 if app.scr == ui::Scr::Viewer && sf > 10 => { snap = Some("previews_2_viewer"); stage = 63; sf = 0; }
+                63 if sf == 10 => { press = Some(KeyPad::B); }
+                63 if sf == 20 => { tap = Some((160, 210)); } // Atras to the list
+                63 if sf == 40 => { app.be.sim_drop_thumbs(); log(&format!("thumbs dropped; CDN gets sticker={} photo={}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"))); press = Some(KeyPad::A); }
+                63 if sf == 80 => { log(&format!("after reopen: CDN gets sticker={} photo={}; {}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"), app.be.sim_diag())); snap = Some("previews_3_from_cache"); stage = 30; sf = 0; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
                 _ => {}
             }

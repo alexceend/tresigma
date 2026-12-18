@@ -1867,6 +1867,7 @@ dependencies = [
  "sha2",
  "signal-crypto",
  "tresigma-media",
+ "uuid",
  "zeroize",
 ]
 

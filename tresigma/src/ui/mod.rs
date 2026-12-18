@@ -68,9 +68,16 @@ impl Lk {
     fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
-struct Chat { id: u32, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+struct Chat { id: u32, group: bool, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
 /// (width, height) of the media row inside a bubble.
+/// Two little heads: marks a group in the conversation list, drawn over the avatar's bottom-right corner.
+fn group_badge(cv: &mut Canvas, x: i32, y: i32) {
+    cv.rrect(x, y, 14, 12, BG);
+    cv.rrect(x + 1, y + 1, 12, 10, ACC);
+    for hx in [x + 3, x + 8] { cv.fill(hx, y + 2, 3, 3, ONMINE); cv.fill(hx - 1, y + 6, 5, 3, ONMINE); }
+}
+
 fn media_size(a: &AttInfo) -> (i32, i32) {
     match a.kind {
         Kind::Image | Kind::Sticker => a.thumb.as_ref().map_or((64, 68), |t| (t.w as i32, t.h as i32 + 4)),
@@ -78,7 +85,9 @@ fn media_size(a: &AttInfo) -> (i32, i32) {
         Kind::Other => (80, LINE + 4),
     }
 }
-fn bubble_h(c: &Chat, i: usize) -> i32 { c.lines[i].len() as i32 * LINE + 20 + c.msgs[i].att.as_ref().map_or(0, |a| media_size(a).1) }
+/// Height of the sender-name line above an incoming group bubble.
+fn who_h(m: &Msg) -> i32 { if m.who.is_empty() || m.from_me || m.call { 0 } else { LINE } }
+fn bubble_h(c: &Chat, i: usize) -> i32 { c.lines[i].len() as i32 * LINE + 20 + who_h(&c.msgs[i]) + c.msgs[i].att.as_ref().map_or(0, |a| media_size(a).1) }
 fn mmss(ms: u32) -> String { format!("{}:{:02}", ms / 60000, ms / 1000 % 60) }
 
 pub struct App<B: Backend> {
@@ -130,13 +139,13 @@ impl<B: Backend> App<B> {
         let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
         let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
         let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
-        self.chat = Some(Chat { id: t.id, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
+        self.chat = Some(Chat { id: t.id, group: t.group, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
         let Some(c) = &self.chat else { return };
         let text = self.draft.trim().to_string();
-        if text.is_empty() { return; }
+        if text.is_empty() || c.group { return; } // groups are read-only
         self.be.send_text(c.id, &text);
         self.draft.clear();
         self.typing = false;
@@ -301,9 +310,10 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
                 if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
-                if d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t)) { self.enter_rec(); }
-                if d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t))) { self.typing = true; }
-                if inp.tdown && inr(R_SEND, t) { self.send(); }
+                let ro = self.chat.as_ref().is_some_and(|c| c.group); // group chats are read-only
+                if !ro && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
+                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { self.typing = true; }
+                if !ro && inp.tdown && inr(R_SEND, t) { self.send(); }
                 if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.be.att_stop(); self.scr = Scr::List; self.chat = None; self.draft.clear(); }
             }
         }
@@ -396,6 +406,7 @@ impl<B: Backend> App<B> {
             let y = 24 + (k - first) as i32 * TOP_ROW;
             if k == self.sel { top.rrect(2, y, 396, TOP_ROW - 2, SEL); }
             top.avatar(6, y + 1, 22, t.avatar.as_deref(), &t.name);
+            if t.group { group_badge(top, 20, y + 14); }
             top.text_fit(34, y + 4, &t.name, 106, FG);
             top.text_fit(146, y + 4, &t.last, 190, if k == self.sel { FG } else { DIM });
             top.text(344, y + 4, &hhmm(t.ts), if k == self.sel { FG } else { DIM });
@@ -414,6 +425,7 @@ impl<B: Backend> App<B> {
             let pressed = inr((0, y, 288, LIST_ROW), self.touch);
             bot.rrect(2, y + 2, 284, LIST_ROW - 4, if pressed { SEL } else if k == self.sel { ROWSEL } else { PANEL });
             bot.avatar(8, y + 11, 24, t.avatar.as_deref(), &t.name);
+            if t.group { group_badge(bot, 22, y + 25); }
             bot.text_fit(40, y + 6, &t.name, 170, FG);
             bot.text_fit(40, y + 24, &t.last, 196, DIM);
             bot.text(236, y + 6, &hhmm(t.ts), DIM);
@@ -447,14 +459,16 @@ impl<B: Backend> App<B> {
             }
             let tw = Canvas::width(&hhmm(m.ts)) + if m.from_me && m.state > 0 { 16 } else { 0 }; // + room for the ticks
             let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
-            let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw) + 16;
+            let wh = who_h(m);
+            let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw).max(if wh > 0 { Canvas::width(&m.who).min(BUBBLE_W - 16) } else { 0 }) + 16;
             let x = if m.from_me { 400 - 14 - w } else { 8 };
             if c.sel == Some(i) { top.rrect(x - 4, y - 4, w + 8, h + 8, FG); top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); } // 4 px two-tone ring: unmistakable on any bubble
             top.rrect(x, y, w, h, if m.from_me { MINE } else { THEIRS });
             let tc = if m.from_me { ONMINE } else { FG };
             let mh = m.att.as_ref().map_or(0, |a| media_size(a).1);
-            if let Some(a) = &m.att { Self::draw_media(top, x + 8, y + 3, a, m.ms, &st, m.from_me); }
-            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + mh + i as i32 * LINE, l, tc); }
+            if wh > 0 { top.text_fit(x + 8, y + 3, &m.who, BUBBLE_W - 16, initial_color(&m.who)); }
+            if let Some(a) = &m.att { Self::draw_media(top, x + 8, y + 3 + wh, a, m.ms, &st, m.from_me); }
+            for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + wh + mh + i as i32 * LINE, l, tc); }
             let tm = hhmm(m.ts);
             let tx = x + w - 8 - Canvas::width(&tm);
             top.text(tx, y + h - 17, &tm, if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
@@ -523,13 +537,15 @@ impl<B: Backend> App<B> {
         bot.clear(BG);
         let r = R_DRAFT;
         bot.rrect(r.0, r.1, r.2, r.3, PANEL);
-        if self.draft.is_empty() { bot.text(12, 12, "Toca para escribir...", DIM); }
+        let ro = self.chat.as_ref().is_some_and(|c| c.group);
+        if ro { bot.text_c(160, 30, "Grupo: solo lectura", DIM); }
+        else if self.draft.is_empty() { bot.text(12, 12, "Toca para escribir...", DIM); }
         let lines = wrap(&self.draft, 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { bot.text(12, 10 + i as i32 * LINE, l, FG); }
-        let ok = !self.draft.trim().is_empty();
+        let ok = !ro && !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", FG)] {
+        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", if ro { DIM } else { FG }), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if ro { DIM } else { FG })] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }

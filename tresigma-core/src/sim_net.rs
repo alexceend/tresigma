@@ -12,11 +12,22 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use libsignal_protocol::*;
+use libsignal_protocol::{group_encrypt, create_sender_key_distribution_message};
 use prost::Message as _;
 use serde_json::{json, Value};
 use std::{collections::{HashMap, VecDeque}, io, time::{Duration, Instant, SystemTime}};
 
 pub const BOB_ACI: &str = "bbbbbbbb-2222-4222-8333-555555555555";
+/// Second group member of the simulator (sealed-sender 1:1 distribution message, profile name "Carla Prueba").
+pub const CARLA_ACI: &str = "cccccccc-2222-4222-8333-666666666666";
+/// Master key of the simulated group, and its two messages' timestamps are `t0 + ...` (see `push_group_chat`).
+pub const GROUP_MASTER: [u8; 32] = [0x5a; 32];
+
+/// Sealed-sender trust root of the simulator (fixed private key; only the `sim-primary` engine trusts it, see `Engine::new`).
+pub fn sim_root() -> KeyPair {
+    let sk = PrivateKey::deserialize(&[0x11; 32]).expect("fixed root key");
+    KeyPair::new(sk.public_key().expect("public"), sk)
+}
 
 /// 16-byte binary form of an ACI string (what `CallEvent.conversationId` carries for a 1:1 conversation).
 pub fn uuid_bytes(aci: &str) -> Vec<u8> { (0..32).step_by(2).map(|i| u8::from_str_radix(&aci.replace('-', "")[i..i + 2], 16).unwrap()).collect() }
@@ -81,6 +92,7 @@ pub struct FakeNet {
     our_dev: u32,
     rng: rand::rngs::StdRng,
     bob: Peer,
+    carla: Peer,
     phone: Peer,
     our_bundle: PreKeyBundle,
     out: VecDeque<(Instant, Vec<u8>)>,
@@ -118,6 +130,9 @@ pub struct FakeNet {
     pub up_heads: Vec<String>,
     /// Profile keys of Bob and of our own account (the one the simulated ProvisionMessage carries).
     pub bob_key: [u8; 32],
+    pub carla_key: [u8; 32],
+    /// Receipts our engine sent to Carla, as her receive path decoded them.
+    pub carla_rcpts: Vec<(u8, Vec<u64>)>,
     pub our_key: [u8; 32],
     /// Receipts our engine sent to Bob, as Bob's own receive path decoded them: (level 1 delivery / 2 read, timestamps).
     pub bob_rcpts: Vec<(u8, Vec<u64>)>,
@@ -152,22 +167,25 @@ impl FakeNet {
         let ours = IdentityKeyPair::try_from(&*d(&a.aci_identity)).unwrap();
         let bob_id = IdentityKeyPair::generate(&mut rng);
         let bob = Peer::new(&mut rng, BOB_ACI, 1, bob_id);
+        let carla_id = IdentityKeyPair::generate(&mut rng);
+        let carla = Peer::new(&mut rng, CARLA_ACI, 1, carla_id);
         let phone = Peer::new(&mut rng, &a.aci, 1, ours); // linked devices share the account identity
         let spk = SignedPreKeyRecord::deserialize(&d(&a.aci_signed_pre_key)).unwrap();
         let kpk = KyberPreKeyRecord::deserialize(&d(&a.aci_kyber_last_resort)).unwrap();
         let bundle = PreKeyBundle::new(a.registration_id, DeviceId::new(a.device_id as u8).unwrap(), None, spk.id().unwrap(), spk.public_key().unwrap(),
             spk.signature().unwrap(), kpk.id().unwrap(), kpk.public_key().unwrap(), kpk.signature().unwrap(), *ours.identity_key()).unwrap();
         let mut f = FakeNet {
-            our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
+            our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, carla, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
-            bob_key: [0x55; 32], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000,
+            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000,
         };
         static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
         static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
         f.cdn.insert("/profiles/sim-bob".into(), crate::profile::gcm_seal(&f.bob_key, [7; 12], BOB_JPG));
         f.cdn.insert("/profiles/sim-me".into(), crate::profile::gcm_seal(&f.our_key, [8; 12], ME_JPG));
         block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.bob.local(), &mut f.bob.store.session, &mut f.bob.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
+        block_on(process_prekey_bundle(&ProtocolAddress::new(a.aci.clone(), bundle.device_id().unwrap()), &f.carla.local(), &mut f.carla.store.session, &mut f.carla.store.identity, &bundle, SystemTime::now(), &mut f.rng)).unwrap();
         let t0 = f.t0;
         f.first = Some(f.peer_frame("Hola desde el simulador: soy Bob", t0));
         f
@@ -177,9 +195,11 @@ impl FakeNet {
     fn peer_frame(&mut self, text: &str, ts: u64) -> Vec<u8> { let c = text_with_key(text, ts, &self.bob_key); self.frame_from(true, &c, ts) }
 
     /// `bob` (else our phone, device 1 of our ACI) -> us frame for arbitrary unpadded `Content`.
-    fn frame_from(&mut self, bob: bool, content: &[u8], ts: u64) -> Vec<u8> {
+    fn frame_from(&mut self, bob: bool, content: &[u8], ts: u64) -> Vec<u8> { self.frame_from_peer(if bob { 1 } else { 0 }, content, ts) }
+    /// Same for peer `0` = our phone, `1` = Bob, `2` = Carla.
+    fn frame_from_peer(&mut self, peer: u8, content: &[u8], ts: u64) -> Vec<u8> {
         let (our, dev) = (self.our_aci.clone(), self.our_dev);
-        let who = if bob { &mut self.bob } else { &mut self.phone };
+        let who = match peer { 1 => &mut self.bob, 2 => &mut self.carla, _ => &mut self.phone };
         let (local, src) = (who.local(), who.aci.clone());
         let body = send::encrypt(&mut who.store, &mut self.rng, &local, &our, &[DeviceId::new(dev as u8).unwrap()], content, ts, SystemTime::now()).unwrap();
         let ty = if body.messages[0].r#type == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet };
@@ -278,6 +298,69 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
+    /// A group member's sealed-sender Sender Key message (`SenderKeyMessage` inside an UnidentifiedSenderMessageContent) for us, as the
+    /// server's multi-recipient fan-out would hand it to our device. `peer` 1 = Bob, 2 = Carla.
+    fn group_msg_frame(&mut self, peer: u8, dist: uuid::Uuid, body: &str, ts: u64) -> Vec<u8> {
+        use crate::proto::{Content, DataMessage, GroupContextV2};
+        let key = if peer == 1 { self.bob_key } else { self.carla_key };
+        let dm = DataMessage { body: Some(body.into()), timestamp: Some(ts), profile_key: Some(key.to_vec()), group_v2: Some(GroupContextV2 { master_key: Some(GROUP_MASTER.to_vec()), revision: Some(1) }), ..Default::default() };
+        let plain = crate::store::pad(Content { data_message: Some(dm), ..Default::default() }.encode_to_vec());
+        let (root, server) = (sim_root(), KeyPair::generate(&mut self.rng));
+        let ours = ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap());
+        let who = if peer == 1 { &mut self.bob } else { &mut self.carla };
+        let pk = *block_on(who.store.identity.get_identity_key_pair()).unwrap().public_key();
+        let cert = SenderCertificate::new(who.aci.clone(), None, pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms() + 3_600_000),
+            ServerCertificate::new(1, server.public_key, &root.private_key, &mut self.rng).unwrap(), &server.private_key, &mut self.rng).unwrap();
+        let local = who.local();
+        let skm = block_on(group_encrypt(&mut who.store.sender, &local, dist, &plain, &mut self.rng)).unwrap();
+        let usmc = UnidentifiedSenderMessageContent::new(CiphertextMessageType::SenderKey, cert, skm.serialized().to_vec(), ContentHint::Resendable, Some(crate::group::group_id(&GROUP_MASTER).unwrap().to_vec())).unwrap();
+        let ct = block_on(sealed_sender_encrypt_from_usmc(&ours, &usmc, &who.store.identity, &mut self.rng)).unwrap();
+        self.next_id += 1;
+        msg_frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(self.our_aci.clone()), client_timestamp: Some(ts), server_guid: Some(format!("sim-guid-{}", self.next_id)), content: Some(ct), ..Default::default() }, self.next_id)
+    }
+
+    /// The `Content` carrying a member's SenderKeyDistributionMessage for `dist`.
+    fn skdm_content(&mut self, peer: u8, dist: uuid::Uuid) -> Vec<u8> {
+        let who = if peer == 1 { &mut self.bob } else { &mut self.carla };
+        let local = who.local();
+        let m = block_on(create_sender_key_distribution_message(&local, dist, &mut who.store.sender, &mut self.rng)).unwrap();
+        crate::proto::Content { sender_key_distribution_message: Some(m.serialized().to_vec()), ..Default::default() }.encode_to_vec()
+    }
+
+    /// A simulated group conversation (master key `GROUP_MASTER`): Bob distributes his sender key in an identified 1:1 message, then writes;
+    /// Carla distributes hers sealed (1:1 sealed sender), then writes; our phone's sent-transcript closes it. Timestamps: `t0 + 20_000 + n`.
+    /// With `carla_first` her message is queued BEFORE her distribution message (a retry-less delivery race).
+    pub fn push_group_chat(&mut self, delay: Duration, carla_first: bool) {
+        use crate::proto::{sync_message::Sent, Content, DataMessage, GroupContextV2, SyncMessage};
+        let t = self.t0 + 20_000;
+        let (db, dc) = (uuid::Uuid::from_u128(0xb0b), uuid::Uuid::from_u128(0xca21a));
+        let c = self.skdm_content(1, db);
+        let skdm_bob = self.frame_from_peer(1, &c, t);
+        let bob_msg = self.group_msg_frame(1, db, "Hola grupo, soy Bob", t + 1);
+        let c = self.skdm_content(2, dc);
+        // Carla's distribution message goes sealed (1:1 sealed sender)
+        let skdm_carla = {
+            let (root, server) = (sim_root(), KeyPair::generate(&mut self.rng));
+            let pk = *block_on(self.carla.store.identity.get_identity_key_pair()).unwrap().public_key();
+            let cert = SenderCertificate::new(CARLA_ACI.into(), None, pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms() + 3_600_000),
+                ServerCertificate::new(1, server.public_key, &root.private_key, &mut self.rng).unwrap(), &server.private_key, &mut self.rng).unwrap();
+            let ours = ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap());
+            let ct = block_on(sealed_sender_encrypt(&ours, &cert, &crate::store::pad(c), &mut self.carla.store.session, &mut self.carla.store.identity, SystemTime::now(), &mut self.rng)).unwrap();
+            self.next_id += 1;
+            msg_frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(self.our_aci.clone()), client_timestamp: Some(t + 2), server_guid: Some(format!("sim-guid-{}", self.next_id)), content: Some(ct), ..Default::default() }, self.next_id)
+        };
+        let carla_msg = self.group_msg_frame(2, dc, "Yo llevo las bebidas", t + 3);
+        self.ensure_phone_session();
+        let sent = Sent { timestamp: Some(t + 4), message: Some(DataMessage { body: Some("Voy en 10 minutos".into()), timestamp: Some(t + 4), profile_key: Some(self.our_key.to_vec()),
+            group_v2: Some(GroupContextV2 { master_key: Some(GROUP_MASTER.to_vec()), revision: Some(1) }), ..Default::default() }), ..Default::default() };
+        let c = Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let phone = self.frame_from_peer(0, &c, t + 4);
+        let mut v = vec![skdm_bob, bob_msg];
+        if carla_first { v.extend([carla_msg, skdm_carla]); } else { v.extend([skdm_carla, carla_msg]); }
+        v.push(phone);
+        for f in v { self.out.push_back((Instant::now() + delay, f)); }
+    }
+
     /// Our phone read Bob's messages `ts` (sync Read).
     pub fn push_phone_read(&mut self, from: &str, ts: Vec<u64>, delay: Duration) {
         use crate::proto::{sync_message::Read, Content, SyncMessage};
@@ -336,6 +419,7 @@ impl FakeNet {
     fn peer_for(&mut self, aci: &str) -> Vec<&mut Peer> {
         let mut v = vec![];
         if aci == BOB_ACI { v.push(&mut self.bob); }
+        if aci == CARLA_ACI { v.push(&mut self.carla); }
         if aci == self.our_aci { v.push(&mut self.phone); }
         v
     }
@@ -363,13 +447,14 @@ impl FakeNet {
             };
             let frame = msg_frame(&env, 1);
             let rng = &mut self.rng;
-            let p = if aci == BOB_ACI { &mut self.bob } else { &mut self.phone };
-            let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: true };
+            let p = if aci == BOB_ACI { &mut self.bob } else if aci == CARLA_ACI { &mut self.carla } else { &mut self.phone };
+            let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: true, replay: false };
             match receive::handle_frame(&mut p.store, &mut p.db, &ctx, rng, &frame) {
                 Ok(h) => match h.event {
                     Event::Text { message, new: true, .. } if aci == BOB_ACI => replies.push(message.body),
                     Event::CallLog { call_id, .. } if aci == BOB_ACI => self.bob_calls.push(format!("hangup {call_id}")),
                     Event::Receipt { level, ts, .. } if aci == BOB_ACI => self.bob_rcpts.push((level, ts)),
+                    Event::Receipt { level, ts, .. } if aci == CARLA_ACI => self.carla_rcpts.push((level, ts)),
                     _ => {}
                 },
                 Err(_) => return (500, vec![]),
@@ -406,9 +491,9 @@ impl FakeNet {
     /// `GET /v1/profile/{aci}/{version}`: the version must be the one derived from the account's key (else 404, like the server).
     fn profile(&self, rest: &str) -> (u16, Vec<u8>) {
         let (aci, ver) = rest.split_once('/').unwrap_or((rest, ""));
-        let (key, given, family, path) = if aci == BOB_ACI { (self.bob_key, "Bob", "Simulado", "profiles/sim-bob") } else if aci == self.our_aci { (self.our_key, "Yo", "Mismo", "profiles/sim-me") } else { return (404, vec![]) };
+        let (key, given, family, path) = if aci == BOB_ACI { (self.bob_key, "Bob", "Simulado", "profiles/sim-bob") } else if aci == CARLA_ACI { (self.carla_key, "Carla", "Prueba", "") } else if aci == self.our_aci { (self.our_key, "Yo", "Mismo", "profiles/sim-me") } else { return (404, vec![]) };
         if (aci == BOB_ACI && self.bob_no_profile) || crate::profile::key_version(&key, aci).as_deref() != Some(ver) { return (404, vec![]); }
-        let j = json!({"name": crate::profile::seal_name(&key, [5; 12], given, family), "avatar": path, "about": null, "capabilities": {}, "badges": []});
+        let j = json!({"name": crate::profile::seal_name(&key, [5; 12], given, family), "avatar": if path.is_empty() { Value::Null } else { json!(path) }, "about": null, "capabilities": {}, "badges": []});
         (200, j.to_string().into_bytes())
     }
 
@@ -541,7 +626,7 @@ mod tests {
     }
     fn run_until(e: &mut Engine<MemStorage, FakeNet>, rng: &mut StdRng, mut done: impl FnMut(&Engine<MemStorage, FakeNet>) -> bool) -> Vec<Notice> {
         let mut all = vec![];
-        for _ in 0..200 { all.extend(e.tick(rng, 0)); if done(e) { return all; } }
+        for _ in 0..400 { all.extend(e.tick(rng, 0)); if done(e) { return all; } }
         panic!("condition not reached; status {} warn {} log {:?}", e.status_text(), e.warn, e.net.log);
     }
     fn bodies(e: &Engine<MemStorage, FakeNet>, t: &str) -> Vec<(bool, String)> { e.db.load(t).unwrap().into_iter().map(|m| (m.outgoing, m.body)).collect() }
@@ -994,5 +1079,57 @@ mod tests {
         let err = (0..6).find_map(|_| job.step(&mut e, 0).err()).expect("fails");
         assert!(err.contains("TCP"), "{err}");
         assert!(UploadJob::new(vec![]).is_err() && UploadJob::new(vec![0; crate::upload::MAX_BLOB + 1]).is_err());
+    }
+
+    fn group_thread() -> String { crate::group::thread_key(&crate::group::group_id(&GROUP_MASTER).unwrap()) }
+    fn group_rows(e: &Engine<MemStorage, FakeNet>) -> Vec<(String, bool, Option<&'static str>)> {
+        let (bob, carla) = (crate::profile::uuid_bytes(BOB_ACI), crate::profile::uuid_bytes(CARLA_ACI));
+        e.db.load(&group_thread()).unwrap().into_iter().map(|m| (m.body, m.outgoing, if m.from.is_none() { None } else if m.from == bob { Some("bob") } else if m.from == carla { Some("carla") } else { Some("?") })).collect()
+    }
+    fn rows_ok(e: &Engine<MemStorage, FakeNet>) {
+        let want = [("Hola grupo, soy Bob", false, Some("bob")), ("Yo llevo las bebidas", false, Some("carla")), ("Voy en 10 minutos", true, None)];
+        assert_eq!(group_rows(e).iter().map(|(b, o, w)| (b.as_str(), *o, *w)).collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn group_chat_lands_in_the_group_thread_with_senders_and_receipts_to_members() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.net.push_group_chat(Duration::ZERO, false);
+        let t0 = Instant::now();
+        while !(group_rows(&e).len() == 3 && done_profiles(&e) && e.prof.get(CARLA_ACI).is_some_and(|c| c.fetched) && !e.net.bob_rcpts.is_empty() && !e.net.carla_rcpts.is_empty()) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{}", e.diag());
+            e.tick(&mut rng, 0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        rows_ok(&e);
+        // nothing leaked into the senders' 1:1 threads
+        assert_eq!(bodies(&e, BOB_ACI).len(), 1);
+        assert!(e.db.load(CARLA_ACI).unwrap().is_empty());
+        // sender names come from their profile keys (carried by the group messages)
+        assert_eq!(e.prof.get(CARLA_ACI).unwrap().name, "Carla Prueba");
+        // delivery receipts went to the MEMBERS (never to the group thread), for their own message timestamps
+        let t = e.net.t0 + 20_000;
+        assert!(e.net.bob_rcpts.iter().any(|(l, ts)| *l == 1 && ts.contains(&(t + 1))), "{:?}", e.net.bob_rcpts);
+        assert_eq!(e.net.carla_rcpts, [(1, vec![t + 3])]);
+        assert!(!e.net.log.iter().any(|l| l.contains("/g-")), "{:?}", e.net.log);
+        assert!(e.diag().contains("group=[3, 2, 0]"), "{}", e.diag()); // 3 group msgs stored (2 members + the phone transcript), 2 sender keys, none held
+
+        assert_eq!(e.store.count("sk"), 2); // one sender key per member, persisted
+    }
+
+    #[test]
+    fn group_message_before_its_key_is_held_then_opens_after_the_distribution_message() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.push_group_chat(Duration::ZERO, true); // Carla's message arrives BEFORE her distribution message
+        run_until(&mut e, &mut rng, |e| group_rows(e).len() == 3);
+        rows_ok(&e);
+        assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag()); // one frame was held
+        // every frame (2 distribution messages, 3 group messages, queue-empty) was acked exactly once, the held one only after it opened
+        let mut a: Vec<u64> = e.net.acks.iter().copied().filter(|i| *i > 2).collect(); // ids 1-2 collide with Bob's first message / queue-empty
+        a.sort();
+        a.dedup();
+        assert_eq!((a.len(), e.net.acks.len() >= 6), (e.net.acks.iter().filter(|i| **i > 2).count(), true), "{:?}", e.net.acks);
     }
 }

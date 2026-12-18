@@ -100,7 +100,7 @@ pub fn deliver(from: &Acct, to: &Acct, dest_aci: &str, body: &send::OutgoingBody
 }
 
 pub fn recv(to: &mut Acct, roots: &[PublicKey], f: &[u8]) -> (Event, Option<Vec<u8>>) {
-    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: roots, now: SystemTime::now(), auto_decline: true };
+    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: roots, now: SystemTime::now(), auto_decline: true, replay: false };
     let h = receive::handle_frame(&mut to.store, &mut to.db, &ctx, &mut rand::rng(), f).unwrap();
     (h.event, h.response)
 }
@@ -274,7 +274,7 @@ fn envelope_edge_cases() {
     let f = frame(&Envelope { r#type: Some(1), source_service_id: Some(BOB.into()), source_device_id: Some(1), content: Some(vec![1, 2, 3]), ..Default::default() }, 7);
     assert!(matches!(recv(&mut alice, &[], &f), (Event::Undecryptable(_), Some(_))));
     // garbage frame: error, no ack
-    let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: true };
+    let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: true, replay: false };
     assert!(receive::handle_frame(&mut alice.store, &mut alice.db, &ctx, &mut rng, &[0xff, 0xff]).is_err());
     // a response frame (keepalive reply) is surfaced and not answered
     let r = WebSocketMessage { r#type: Some(2), response: Some(WebSocketResponseMessage { id: Some(101), status: Some(200), ..Default::default() }), ..Default::default() }.encode_to_vec();
@@ -396,7 +396,7 @@ fn offer(call_id: u64, video: bool, dest_dev: Option<u32>) -> CallMessage {
 fn hangup(call_id: u64, ty: cmsg::hangup::Type) -> CallMessage { CallMessage { hangup: Some(cmsg::Hangup { id: Some(call_id), r#type: Some(ty as i32), device_id: Some(1) }), ..Default::default() } }
 fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 }
 fn recv_with(to: &mut Acct, auto: bool, f: &[u8]) -> Event {
-    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: auto };
+    let ctx = Ctx { aci: to.aci, device_id: to.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: auto, replay: false };
     receive::handle_frame(&mut to.store, &mut to.db, &ctx, &mut rand::rng(), f).unwrap().event
 }
 fn last_call(a: &Acct, t: &str) -> (Option<CallState>, String) { let m = a.db.load(t).unwrap().pop().unwrap(); (m.call, m.body) }
@@ -511,4 +511,78 @@ fn settings_file_and_call_state_roundtrip() {
     assert!(!db.upsert_call(BOB, 1, 5, CallState::Missed, Upsert::Sync).unwrap());
     assert!(db.upsert_call(BOB, 1, 5, CallState::Answered, Upsert::Sync).unwrap());
     assert_eq!(db.load(BOB).unwrap()[0].call, Some(CallState::Answered));
+}
+
+/// Group (GroupV2) receive path end to end: sealed-sender Sender Key messages, the distribution message that arrives (or not) first,
+/// the ack policy, thread routing and the stored sender.
+#[test]
+fn group_messages_via_sender_key() {
+    use crate::group;
+    let mut rng = rand::rng();
+    let mut alice = new_acct(ALICE, 2, IdentityKeyPair::generate(&mut rng));
+    let mut bob = new_acct(BOB, 1, IdentityKeyPair::generate(&mut rng));
+    let (root, server) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
+    let bob_pk = *block_on(bob.store.identity.get_identity_key_pair()).unwrap().public_key();
+    let now_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let cert = SenderCertificate::new(BOB.into(), Some("+34600111222".into()), bob_pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms + 3_600_000),
+        ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap(), &server.private_key, &mut rng).unwrap();
+    let roots = [root.public_key];
+    let alice_addr = ProtocolAddress::new(ALICE.into(), DeviceId::new(2).unwrap());
+    let b = send::parse_bundles(&bundle_json(&alice, None)).unwrap();
+    let bl = bob.local();
+    send::process_bundles(&mut bob.store, &mut rng, &bl, ALICE, &b, SystemTime::now()).unwrap();
+
+    let master = [7u8; 32];
+    let gid = group::group_id(&master).unwrap();
+    let thread = group::thread_key(&gid);
+    let dist = uuid::Uuid::from_u128(42);
+    let skdm = block_on(libsignal_protocol::create_sender_key_distribution_message(&bob.local(), dist, &mut bob.store.sender, &mut rng)).unwrap();
+    let env = |guid: &str, ct: Vec<u8>| frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(ALICE.into()), client_timestamp: Some(77), server_guid: Some(guid.into()), content: Some(ct), ..Default::default() }, 9);
+    let group_frame = |bob: &mut Acct, guid: &str, body: &str, ts: u64| {
+        let dm = DataMessage { body: Some(body.into()), timestamp: Some(ts), group_v2: Some(GroupContextV2 { master_key: Some(master.to_vec()), revision: Some(1) }), profile_key: Some(vec![9; 32]), ..Default::default() };
+        let plain = pad(Content { data_message: Some(dm), ..Default::default() }.encode_to_vec());
+        let bl = bob.local();
+        let skm = block_on(libsignal_protocol::group_encrypt(&mut bob.store.sender, &bl, dist, &plain, &mut rand::rng())).unwrap();
+        let usmc = UnidentifiedSenderMessageContent::new(CiphertextMessageType::SenderKey, cert.clone(), skm.serialized().to_vec(), ContentHint::Resendable, Some(gid.to_vec())).unwrap();
+        env(guid, block_on(sealed_sender_encrypt_from_usmc(&alice_addr, &usmc, &bob.store.identity, &mut rand::rng())).unwrap())
+    };
+    let skdm_frame = |bob: &mut Acct| {
+        let plain = pad(Content { sender_key_distribution_message: Some(skdm.serialized().to_vec()), ..Default::default() }.encode_to_vec());
+        env("guid-skdm", block_on(sealed_sender_encrypt(&alice_addr, &cert, &plain, &mut bob.store.session, &mut bob.store.identity, SystemTime::now(), &mut rand::rng())).unwrap())
+    };
+    let run = |a: &mut Acct, f: &[u8], replay: bool| {
+        let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &roots, now: SystemTime::now(), auto_decline: true, replay };
+        receive::handle_frame(&mut a.store, &mut a.db, &ctx, &mut rand::rng(), f).unwrap()
+    };
+
+    // 1. the group message beats its distribution message: NOT acked (twice), then acked and dropped on the third delivery
+    let m1 = group_frame(&mut bob, "guid-1", "hola grupo", 1000);
+    for _ in 0..2 { let h = run(&mut alice, &m1, false); assert_eq!(h.event, Event::SenderKeyHeld); assert!(h.response.is_none()); }
+    let h = run(&mut alice, &m1, false);
+    assert!(matches!(h.event, Event::SenderKey(w) if w.contains("dropped")) && h.response.is_some());
+    // a held replay in the same session is not another delivery
+    let m2 = group_frame(&mut bob, "guid-2", "segundo", 2000);
+    assert!(run(&mut alice, &m2, false).response.is_none());
+    for _ in 0..5 { assert_eq!(run(&mut alice, &m2, true).event, Event::SenderKeyHeld); }
+    // 2. the distribution message arrives; the held frame now opens and lands in the GROUP thread, not in Bob's 1:1 thread
+    let h = run(&mut alice, &skdm_frame(&mut bob), false);
+    assert_eq!(h.number, Some((BOB.to_string(), "+34600111222".to_string()))); // phone number of the sealed-sender certificate, for the engine's name fallback
+    assert!(h.skdm && h.response.is_some() && matches!(h.event, Event::SenderKey(_)));
+    let h = run(&mut alice, &m2, true);
+    assert!(h.response.is_some());
+    let Event::Text { thread: t, sender, message, new, .. } = h.event else { panic!("{:?}", h.event) };
+    assert_eq!((t.as_str(), sender.as_str(), message.body.as_str(), message.outgoing, new), (thread.as_str(), BOB, "segundo", false, true));
+    assert_eq!(h.key, Some((BOB.to_string(), vec![9; 32])));
+    assert!(alice.db.load(BOB).unwrap().is_empty());
+    let stored = alice.db.load(&thread).unwrap();
+    assert_eq!((stored.len(), stored[0].from), (1, crate::profile::uuid_bytes(BOB)));
+    // 3. later messages work without another distribution; the same sender+ts is a duplicate, a different member with the same ts is not
+    let m3 = group_frame(&mut bob, "guid-3", "tercero", 3000);
+    assert!(matches!(run(&mut alice, &m3, false).event, Event::Text { new: true, .. }));
+    assert!(matches!(run(&mut alice, &m3, false).event, Event::Undecryptable(_))); // same frame again: the sender key chain already advanced
+    alice.reload();
+    let stored = alice.db.load(&thread).unwrap();
+    assert_eq!(stored.iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["segundo", "tercero"]);
+    assert!(stored.iter().all(|m| m.from == crate::profile::uuid_bytes(BOB)));
+    assert!(alice.db.threads().unwrap().iter().any(|(t, _)| *t == thread));
 }
