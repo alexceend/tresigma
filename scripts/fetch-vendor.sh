@@ -19,3 +19,4 @@ if [ -n "$(git -C vendor/libsignal status --porcelain)" ]; then
   git -C vendor/libsignal status --short >&2; exit 1
 fi
 echo "vendor/libsignal OK: $TAG ($COMMIT), clean tree"
+scripts/vendor-checksums.sh   # vendored C/Rust sources that live in the repo (shine, patched jpeg-decoder/image-webp, root CA, tls.c)

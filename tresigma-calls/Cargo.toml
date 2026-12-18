@@ -2,6 +2,7 @@
 name = "tresigma-calls"
 version = "0.1.0"
 edition = "2021"
+license = "AGPL-3.0-or-later"
 description = "Phase 6 feasibility benchmark (1:1 voice call compute budget). Study only, not a call feature."
 
 [dependencies]

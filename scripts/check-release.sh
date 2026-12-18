@@ -47,7 +47,12 @@ ELF=tresigma/target/armv6k-nintendo-3ds/release/tresigma.elf
 MARKERS='SIM-provisioning-code|aaaaaaaa-1111-4222|bbbbbbbb-1111-4222|tresigma-sim|simulador|sim-primary|SimPrimary|simdemo'
 if strings -a "$ELF" | grep -E "$MARKERS"; then fail "simulator strings in $ELF"; fi
 
-# 3. dependency policy (optional tools)
-if command -v cargo-deny >/dev/null; then (cd tresigma && cargo deny --all-features --config ../deny.toml check) ; else echo "check-release: cargo-deny not installed, skipped"; fi
-if command -v cargo-audit >/dev/null; then (cd tresigma && cargo audit) ; else echo "check-release: cargo-audit not installed, skipped"; fi
+# 3. dependency policy: MANDATORY on every lockfile (R-9). Install: cargo install --locked cargo-deny cargo-audit
+command -v cargo-deny >/dev/null || fail "cargo-deny not installed (cargo install --locked cargo-deny)"
+command -v cargo-audit >/dev/null || fail "cargo-audit not installed (cargo install --locked cargo-audit)"
+for d in tresigma tresigma-audio tresigma-calls tresigma-core tresigma-dec tresigma-media tresigma-mp3 fuzz; do
+  (cd "$d" && cargo deny --all-features --config ../deny.toml check >/dev/null 2>&1) || fail "cargo deny failed in $d (run it there for details)"
+  # warnings (unmaintained crates) are documented in docs/supply-chain.md; vulnerabilities and yanked crates fail
+  (cd "$d" && cargo audit --deny yanked >/dev/null 2>&1) || fail "cargo audit failed in $d (vulnerability or yanked crate)"
+done
 echo "check-release: OK ($ELF clean)"

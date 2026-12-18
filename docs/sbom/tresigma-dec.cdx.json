@@ -1,0 +1,669 @@
+{
+ "bomFormat": "CycloneDX",
+ "components": [
+  {
+   "author": "Josh Stone <cuviper@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#autocfg@1.5.2",
+   "description": "Automatic cfg for Rust compiler features",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/autocfg/"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/cuviper/autocfg"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "Apache-2.0 OR MIT"
+    }
+   ],
+   "name": "autocfg",
+   "purl": "pkg:cargo/autocfg@1.5.2",
+   "scope": "excluded",
+   "type": "library",
+   "version": "1.5.2"
+  },
+  {
+   "author": "The Rust Project Developers",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.2",
+   "description": "A macro to generate structures which behave like bitflags. ",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/bitflags"
+    },
+    {
+     "type": "website",
+     "url": "https://github.com/bitflags/bitflags"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/bitflags/bitflags"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "bitflags",
+   "purl": "pkg:cargo/bitflags@2.13.2",
+   "scope": "required",
+   "type": "library",
+   "version": "2.13.2"
+  },
+  {
+   "author": "Lokathor <zefria@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#bytemuck@1.25.2",
+   "description": "A crate for mucking around with piles of bytes.",
+   "externalReferences": [
+    {
+     "type": "vcs",
+     "url": "https://github.com/Lokathor/bytemuck"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "Zlib OR Apache-2.0 OR MIT"
+    }
+   ],
+   "name": "bytemuck",
+   "purl": "pkg:cargo/bytemuck@1.25.2",
+   "scope": "required",
+   "type": "library",
+   "version": "1.25.2"
+  },
+  {
+   "author": "Marvin L\u00f6bel <loebel.marvin@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+   "description": "A macro for declaring lazily evaluated statics in Rust.",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/lazy_static"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/rust-lang-nursery/lazy-static.rs"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "lazy_static",
+   "purl": "pkg:cargo/lazy_static@1.5.1",
+   "scope": "required",
+   "type": "library",
+   "version": "1.5.1"
+  },
+  {
+   "author": "The Rust Project Developers",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+   "description": "A lightweight logging facade for Rust ",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/log"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/rust-lang/log"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "log",
+   "purl": "pkg:cargo/log@0.4.35",
+   "scope": "required",
+   "type": "library",
+   "version": "0.4.35"
+  },
+  {
+   "author": "The Rust Project Developers",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#num-complex@0.4.6",
+   "description": "Complex numbers implementation for Rust",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/num-complex"
+    },
+    {
+     "type": "website",
+     "url": "https://github.com/rust-num/num-complex"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/rust-num/num-complex"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "num-complex",
+   "purl": "pkg:cargo/num-complex@0.4.6",
+   "scope": "required",
+   "type": "library",
+   "version": "0.4.6"
+  },
+  {
+   "author": "The Rust Project Developers",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#num-traits@0.2.19",
+   "description": "Numeric traits for generic mathematics",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/num-traits"
+    },
+    {
+     "type": "website",
+     "url": "https://github.com/rust-num/num-traits"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/rust-num/num-traits"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "num-traits",
+   "purl": "pkg:cargo/num-traits@0.2.19",
+   "scope": "required",
+   "type": "library",
+   "version": "0.2.19"
+  },
+  {
+   "author": "The Rust Project Developers, Andrew Gallant <jamslam@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#regex-lite@0.1.9",
+   "description": "A lightweight regex engine that optimizes for binary size and compilation time. ",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/regex-lite"
+    },
+    {
+     "type": "website",
+     "url": "https://github.com/rust-lang/regex/tree/master/regex-lite"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/rust-lang/regex"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "regex-lite",
+   "purl": "pkg:cargo/regex-lite@0.1.9",
+   "scope": "required",
+   "type": "library",
+   "version": "0.1.9"
+  },
+  {
+   "author": "The Servo Project Developers",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.6",
+   "description": "'Small vector' optimization: store up to a small number of items on the stack",
+   "externalReferences": [
+    {
+     "type": "documentation",
+     "url": "https://docs.rs/smallvec/"
+    },
+    {
+     "type": "website",
+     "url": "https://smallvec.rs"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/smallvec/smallvec"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MIT OR Apache-2.0"
+    }
+   ],
+   "name": "smallvec",
+   "purl": "pkg:cargo/smallvec@1.16.6",
+   "scope": "required",
+   "type": "library",
+   "version": "1.16.6"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-bundle-mp3@0.6.1",
+   "description": "Pure Rust MP1, MP2, and MP3 demuxer and decoder (a part of project Symphonia).",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "98ea5ffc8716bff677dfb3b01b420c7b758de901a72b8c330bf2040ab74b4add"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-bundle-mp3",
+   "purl": "pkg:cargo/symphonia-bundle-mp3@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>, Kostya Shishkov <kostya.shiskov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-codec-aac@0.6.1",
+   "description": "Pure Rust AAC decoder (a part of project Symphonia).",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "f5bf8e39552d34a3c4c98333370e62f48c92456d2e814f273b5c3ad7c4a5f45c"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-codec-aac",
+   "purl": "pkg:cargo/symphonia-codec-aac@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-common@0.6.1",
+   "description": "Project Symphonia utilities for codecs and formats.",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "2acc3fcc18ec9b8cdd48614e259c4cf0d27b71d41e5d9b120b42c5adab12d7c4"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-common",
+   "purl": "pkg:cargo/symphonia-common@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1",
+   "description": "Project Symphonia shared structs, traits, and features.",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "01c412864d599d4750d0c3d684d7e093ec05e5309681ef5252cc1096a437f6e0"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-core",
+   "purl": "pkg:cargo/symphonia-core@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-format-isomp4@0.6.1",
+   "description": "Pure Rust ISO/MP4 demuxer (a part of project Symphonia).",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "0e681a70e1870d34e02abf1dbc51e4267c3f1827801474e8870be8c689fc4dc3"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-format-isomp4",
+   "purl": "pkg:cargo/symphonia-format-isomp4@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-metadata@0.6.1",
+   "description": "Project Symphonia multimedia tag and metadata readers.",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "83713a97705d77bdef7cdbc0768fd6e5a54e4cd7e48d60a806ae85639e2c87c6"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia-metadata",
+   "purl": "pkg:cargo/symphonia-metadata@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  },
+  {
+   "author": "Philip Deljanov <philip.deljanov@gmail.com>",
+   "bom-ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia@0.6.1",
+   "description": "Pure Rust media container and audio decoding library.",
+   "externalReferences": [
+    {
+     "type": "website",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    },
+    {
+     "type": "vcs",
+     "url": "https://github.com/pdeljanov/Symphonia"
+    }
+   ],
+   "hashes": [
+    {
+     "alg": "SHA-256",
+     "content": "a7edef6a96b696d4e0cab5ee9ebb7ca155ed95f30a6b45bbb8b97d2727f02424"
+    }
+   ],
+   "licenses": [
+    {
+     "expression": "MPL-2.0"
+    }
+   ],
+   "name": "symphonia",
+   "purl": "pkg:cargo/symphonia@0.6.1",
+   "scope": "required",
+   "type": "library",
+   "version": "0.6.1"
+  }
+ ],
+ "dependencies": [
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia@0.6.1"
+   ],
+   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#autocfg@1.5.2"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.2"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#bytemuck@1.25.2"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#num-traits@0.2.19"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#num-complex@0.4.6"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#autocfg@1.5.2"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#num-traits@0.2.19"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#regex-lite@0.1.9"
+  },
+  {
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.6"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-bundle-mp3@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-common@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-codec-aac@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-metadata@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-common@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.13.2",
+    "registry+https://github.com/rust-lang/crates.io-index#bytemuck@1.25.2",
+    "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#num-complex@0.4.6",
+    "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.6"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-common@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-metadata@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-format-isomp4@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+    "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
+    "registry+https://github.com/rust-lang/crates.io-index#regex-lite@0.1.9",
+    "registry+https://github.com/rust-lang/crates.io-index#smallvec@1.16.6",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia-metadata@0.6.1"
+  },
+  {
+   "dependsOn": [
+    "registry+https://github.com/rust-lang/crates.io-index#lazy_static@1.5.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-bundle-mp3@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-codec-aac@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-core@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-format-isomp4@0.6.1",
+    "registry+https://github.com/rust-lang/crates.io-index#symphonia-metadata@0.6.1"
+   ],
+   "ref": "registry+https://github.com/rust-lang/crates.io-index#symphonia@0.6.1"
+  }
+ ],
+ "metadata": {
+  "component": {
+   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0",
+   "components": [
+    {
+     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0 bin-target-0",
+     "licenses": [
+      {
+       "expression": "AGPL-3.0-or-later"
+      }
+     ],
+     "name": "tresigma_dec",
+     "purl": "pkg:cargo/tresigma-dec@0.1.0?download_url=file://.#src/lib.rs",
+     "type": "library",
+     "version": "0.1.0"
+    }
+   ],
+   "description": "Voice-note decoder (AAC-LC ADTS/M4A, MP3) on symphonia with input/output/error caps",
+   "licenses": [
+    {
+     "expression": "AGPL-3.0-or-later"
+    }
+   ],
+   "name": "tresigma-dec",
+   "purl": "pkg:cargo/tresigma-dec@0.1.0?download_url=file://.",
+   "scope": "required",
+   "type": "library",
+   "version": "0.1.0"
+  },
+  "properties": [
+   {
+    "name": "cdx:rustc:sbom:target:triple",
+    "value": "armv6k-nintendo-3ds"
+   }
+  ],
+  "tools": [
+   {
+    "name": "cargo-cyclonedx",
+    "vendor": "CycloneDX",
+    "version": "0.5.10"
+   }
+  ]
+ },
+ "specVersion": "1.5",
+ "version": 1
+}

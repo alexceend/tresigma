@@ -1,4 +1,4 @@
-# cargo deny --all-features check   (run from tresigma/ so the lockfile is found; see scripts/check-release.sh)
+# cargo deny --all-features --config ../deny.toml check   (run from each crate dir so its lockfile is found; scripts/check-release.sh loops over all of them)
 # AGPL-3.0-or-later project: every allowed license must be AGPLv3-compatible.
 [graph]
 targets = [{ triple = "armv6k-nintendo-3ds" }]
@@ -10,6 +10,9 @@ yanked = "deny"
 [licenses]
 version = 2
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Unicode-DFS-2016", "Zlib", "CC0-1.0", "AGPL-3.0-only", "AGPL-3.0-or-later", "GPL-3.0-only", "MPL-2.0"]
+
+# Dev-only fuzz harness (fuzz/), never linked into the .3dsx: libFuzzer's runtime is (MIT OR Apache-2.0) AND NCSA.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [bans]
 multiple-versions = "warn"
