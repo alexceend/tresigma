@@ -54,10 +54,29 @@ pub enum Notice {
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
 struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
 
+/// Make a diagnostics line safe to keep in plaintext on the SD: UUIDs (ACIs) -> `<id>`, runs of 6+ digits (phone numbers, ids) -> `<num>`,
+/// everything after "password=" cut. libsignal error texts embed the peer address ("untrusted identity for address <aci>.<dev>").
+pub fn redact_diag(s: &str) -> String {
+    let s = s.split("password=").next().unwrap_or("");
+    let b: Vec<char> = s.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    let is_uuid = |w: &[char]| w.len() == 36 && w.iter().enumerate().all(|(k, c)| if [8, 13, 18, 23].contains(&k) { *c == '-' } else { c.is_ascii_hexdigit() });
+    while i < b.len() {
+        if i + 36 <= b.len() && is_uuid(&b[i..i + 36]) { out.push_str("<id>"); i += 36; continue; }
+        if b[i].is_ascii_digit() {
+            let j = (i..b.len()).find(|&k| !b[k].is_ascii_digit()).unwrap_or(b.len());
+            if j - i >= 6 { out.push_str("<num>"); } else { out.extend(&b[i..j]); }
+            i = j; continue;
+        }
+        out.push(b[i]); i += 1;
+    }
+    out
+}
+
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
 const MAX_HELD: usize = 16;
-const AV_CAP: usize = 512 * 1024;
+const AV_CAP: usize = 1024 * 1024; // iOS uploads 1024 px q0.95 JPEGs (docs/media-protocols.md A)
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Read receipts are only sent for messages newer than this (older ones are marked locally): no burst after an upgrade.
 const RCPT_WINDOW_MS: u64 = 3 * DAY_MS;
@@ -540,6 +559,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if !self.prof_scanned {
             self.prof_scanned = true;
             for aci in self.prof.all() {
+                // failures are retried once per session (3 tries each), not forever-marked
+                let _ = self.prof.update(&aci, |c| if c.av_failed && c.thumb.is_none() { c.av_failed = false; c.tries = 0; });
                 if self.prof.get(&aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.contains(&aci) { self.prof_todo.push_back(aci.clone()); }
                 if self.prof.get(&aci).is_some_and(|c| !c.path.is_empty() && c.thumb.is_none() && !c.av_failed) { self.av_todo.push_back(aci); }
             }
@@ -730,5 +751,18 @@ impl<S: Storage, N: Net> Engine<S, N> {
             }
         } else if !self.quiet && Instant::now() >= self.prof_next && self.prof_step() { n.push(Notice::Changed); }
         n
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_diag;
+    #[test]
+    fn diag_lines_lose_ids_numbers_and_secrets() {
+        let l = "recepcion: untrusted identity for address 0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a.2 from +34600123456 password=hunter2";
+        let r = redact_diag(l);
+        assert!(!r.contains("0a0a") && !r.contains("34600123456") && !r.contains("hunter2"), "{r}");
+        assert!(r.contains("<id>.2") && r.contains("<num>"));
+        assert_eq!(redact_diag("frames=79 qempty=1 todo=0/0"), "frames=79 qempty=1 todo=0/0");
     }
 }

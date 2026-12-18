@@ -219,11 +219,15 @@ pub fn save_account(st: &mut Enc, a: &Account) -> std::io::Result<()> {
     st.rename("account.json.tmp", "account.json")
 }
 
-/// Append one state line to `<dir>/diag.txt` (error strings only; anything after "password=" is cut as a belt-and-braces redaction).
+/// Append one state line to `<dir>/diag.txt`. The file is PLAINTEXT on the SD, so the line is redacted first (ids, numbers, secrets) and the
+/// file restarts when it passes 48 KiB (no unbounded growth, no long activity history).
 fn diag_log(dir: &str, line: &str) {
     use std::io::Write;
-    let line = line.split("password=").next().unwrap_or("");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/diag.txt")) { let _ = writeln!(f, "{line}"); }
+    let path = format!("{dir}/diag.txt");
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 48 * 1024);
+    let mut o = std::fs::OpenOptions::new();
+    if big { o.write(true).truncate(true).create(true); } else { o.create(true).append(true); }
+    if let Ok(mut f) = o.open(&path) { let _ = writeln!(f, "{}", tresigma_core::engine::redact_diag(line)); }
 }
 
 fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
