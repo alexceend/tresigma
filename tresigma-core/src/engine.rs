@@ -285,6 +285,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 };
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
                 if let Some((aci, key)) = &h.key { self.learn_key(aci, key); }
+                // phone number from the sealed-sender certificate: last-resort display name (stored encrypted, never logged)
+                if let Some((aci, num)) = &h.number { if self.prof.update(aci, |c| if c.number != *num { c.number = num.clone(); }).unwrap_or(false) { n.push(Notice::Changed); } }
                 if h.event == Event::SenderKeyHeld && !replay && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
                 if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
                 if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }

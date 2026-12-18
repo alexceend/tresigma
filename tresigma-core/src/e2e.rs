@@ -524,7 +524,7 @@ fn group_messages_via_sender_key() {
     let (root, server) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
     let bob_pk = *block_on(bob.store.identity.get_identity_key_pair()).unwrap().public_key();
     let now_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
-    let cert = SenderCertificate::new(BOB.into(), None, bob_pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms + 3_600_000),
+    let cert = SenderCertificate::new(BOB.into(), Some("+34600111222".into()), bob_pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms + 3_600_000),
         ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap(), &server.private_key, &mut rng).unwrap();
     let roots = [root.public_key];
     let alice_addr = ProtocolAddress::new(ALICE.into(), DeviceId::new(2).unwrap());
@@ -566,6 +566,7 @@ fn group_messages_via_sender_key() {
     for _ in 0..5 { assert_eq!(run(&mut alice, &m2, true).event, Event::SenderKeyHeld); }
     // 2. the distribution message arrives; the held frame now opens and lands in the GROUP thread, not in Bob's 1:1 thread
     let h = run(&mut alice, &skdm_frame(&mut bob), false);
+    assert_eq!(h.number, Some((BOB.to_string(), "+34600111222".to_string()))); // phone number of the sealed-sender certificate, for the engine's name fallback
     assert!(h.skdm && h.response.is_some() && matches!(h.event, Event::SenderKey(_)));
     let h = run(&mut alice, &m2, true);
     assert!(h.response.is_some());

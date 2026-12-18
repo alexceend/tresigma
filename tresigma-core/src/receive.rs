@@ -74,6 +74,8 @@ pub struct Handled {
     pub key: Option<(String, Vec<u8>)>,
     /// A Sender Key distribution message was stored from this frame (held group messages may open now).
     pub skdm: bool,
+    /// (sender ACI, E.164) from a sealed-sender certificate. Personal data: the engine stores it in the contact record and never logs it.
+    pub number: Option<(String, String)>,
 }
 
 pub fn ack(id: u64, status: u32) -> Vec<u8> {
@@ -99,6 +101,9 @@ fn svc(s: &Option<String>, b: &Option<Vec<u8>>) -> Option<ServiceId> {
     b.as_deref().and_then(ServiceId::parse_from_service_id_binary).or_else(|| s.as_deref().and_then(ServiceId::parse_from_service_id_string))
 }
 
+/// `+` and 6-15 digits (E.164); anything else is not worth showing.
+fn valid_e164(n: &str) -> bool { n.strip_prefix('+').is_some_and(|d| (6..=15).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit())) }
+
 fn aci_str(s: &ServiceId) -> Option<String> {
     matches!(s, ServiceId::Aci(_)).then(|| s.service_id_string())
 }
@@ -106,7 +111,7 @@ fn aci_str(s: &ServiceId) -> Option<String> {
 /// Decrypt one envelope. `Ok(None)` = not for us / nothing to decrypt.
 fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, ctx: &Ctx, env: &Envelope, rng: &mut R,
-) -> Result<Result<(String, u32, Vec<u8>), &'static str>, SignalProtocolError> {
+) -> Result<Result<(String, u32, Vec<u8>, Option<String>), &'static str>, SignalProtocolError> {
     let local = ProtocolAddress::new(ctx.aci.to_string(), crate::device_id(ctx.device_id).map_err(SignalProtocolError::InvalidArgument)?);
     let content = env.content.as_deref().unwrap_or_default();
     let ty = envelope::Type::try_from(env.r#type.unwrap_or(0)).unwrap_or(envelope::Type::Unknown);
@@ -115,6 +120,7 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
         let dev = crate::device_id(env.source_device_id.unwrap_or(0)).map_err(SignalProtocolError::InvalidArgument)?;
         Ok(ProtocolAddress::new(id, dev))
     };
+    let mut number = None;
     let (sender, plain) = match ty {
         envelope::Type::DoubleRatchet => {
             let a = from_env()?;
@@ -138,6 +144,7 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
             if uuid == ctx.aci && u32::from(dev) == ctx.device_id {
                 return Err(SignalProtocolError::SealedSenderSelfSend);
             }
+            number = usmc.sender()?.sender_e164()?.filter(|n| valid_e164(n)).map(String::from);
             let a = ProtocolAddress::new(uuid, dev);
             let p = match usmc.msg_type()? {
                 CiphertextMessageType::Whisper => block_on(message_decrypt_signal(&SignalMessage::try_from(usmc.contents()?)?, &a, &local, &mut store.session, &mut store.identity, rng))?,
@@ -154,7 +161,7 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
         envelope::Type::PlaintextContent => return Ok(Err("plaintext content (decryption error receipt)")),
         envelope::Type::Unknown => return Ok(Err("unknown envelope type")),
     };
-    Ok(Ok((sender.name().to_string(), u32::from(sender.device_id()), plain)))
+    Ok(Ok((sender.name().to_string(), u32::from(sender.device_id()), plain, number)))
 }
 
 /// Body and the first attachment pointer (shortcut: extra attachments of a message are dropped). None = nothing to show.
@@ -253,22 +260,23 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
 pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8],
 ) -> Result<Handled, Error> {
-    let mut skdm = false;
-    let mut h = handle_inner(store, db, ctx, rng, frame, &mut skdm)?;
+    let (mut skdm, mut num) = (false, None);
+    let mut h = handle_inner(store, db, ctx, rng, frame, &mut skdm, &mut num)?;
     h.skdm = skdm;
+    h.number = num;
     Ok(h)
 }
 
 fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
-    store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8], skdm: &mut bool,
+    store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8], skdm: &mut bool, num: &mut Option<(String, String)>,
 ) -> Result<Handled, Error> {
     let m = WebSocketMessage::decode(frame).map_err(|_| Error::Protobuf)?;
     if let Some(r) = m.response.filter(|_| m.r#type == Some(web_socket_message::Type::Response as i32)) {
-        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false });
+        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false, number: None });
     }
     let req = m.request.ok_or(Error::BadMessage("websocket frame without request"))?;
     let id = req.id.unwrap_or(0);
-    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false });
+    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false, number: None });
     match (req.verb.as_deref(), req.path.as_deref()) {
         (Some("PUT"), Some("/api/v1/queue/empty")) => return done(Event::QueueEmpty),
         (Some("PUT"), Some("/api/v1/message")) => {}
@@ -284,15 +292,16 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
         // is NOT acked: the server keeps it and redelivers on the next connection, when the distribution message may have arrived.
         // After MAX_DEFERRALS deliveries we ack and drop it (it would otherwise be redelivered forever).
         Err(SignalProtocolError::NoSenderKeyState { .. }) => {
-            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false }); }
+            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None }); }
             let guid: String = env.server_guid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| format!("{}-{}", env.source_service_id.as_deref().unwrap_or("x"), env.client_timestamp.unwrap_or(0)));
             let n = crate::group::defer_bump(&store.shared(), &guid).map_err(|e| Error::Io(e.to_string()))?;
             if n >= crate::group::MAX_DEFERRALS { done(Event::SenderKey("no key for a group message after 3 deliveries: acked and dropped")) }
-            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false }) }
+            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None }) }
         }
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),
-        Ok(Ok((sender, dev, plain))) => {
+        Ok(Ok((sender, dev, plain, number))) => {
+            if let Some(n) = number.filter(|_| sender != ctx.aci) { *num = Some((sender.clone(), n)); }
             if sender != ctx.aci {
                 if let (Some(b), Ok(d)) = (skdm_bytes(&plain), crate::device_id(dev)) {
                     match SenderKeyDistributionMessage::try_from(&b[..]).and_then(|m| block_on(process_sender_key_distribution_message(&ProtocolAddress::new(sender.clone(), d), &m, &mut store.sender))) {

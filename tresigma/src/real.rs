@@ -13,6 +13,7 @@ use tresigma_core::{
     crypt::{self, CryptError, EncStorage, KdfParams, KeySlot},
     engine::{Engine, Net as _, Notice},
     flow::{self, Account},
+    group,
     provisioning::ProvisioningCipher,
     store::{FsStorage, MessageDb, Store, Storage},
 };
@@ -283,7 +284,14 @@ impl RealBackend {
     fn contact(&self, aci: &str) -> Option<Rc<tresigma_core::profile::Contact>> {
         if let Phase::Run(e) = &self.phase { e.prof.get(aci) } else { None }
     }
+    /// Who wrote an incoming group message (phone name, profile name or short ACI); None outside groups and for our own messages.
+    fn who(&self, m: &tresigma_core::store::Message) -> Option<String> {
+        let b = m.from?;
+        let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        Some(self.name(&format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])))
+    }
     fn name(&self, aci: &str) -> String {
+        if group::is_group(aci) { return group::short_label(aci); }
         if aci == self.own { return "Notas (yo)".into(); }
         self.contact(aci).and_then(|c| c.display().map(String::from)).unwrap_or_else(|| short_name(&self.own, aci))
     }
@@ -329,6 +337,11 @@ impl RealBackend {
         let _ = std::fs::write(path, &blob);
         format!("Bob got {:?} flags {:?} cdn {:?} size {:?} dur {:?}s waveform {} uploadTs {:?}; blob {} B digest_ok {digest_ok} decrypt {:?}; plaintext {} B -> {path}",
             p.content_type, p.flags, p.cdn_number, p.size, p.audio_duration_seconds, p.audio_waveform.as_ref().map_or(0, Vec::len), p.upload_timestamp, e.net.cdn_blob(&k).map_or(0, Vec::len), r.is_ok(), blob.len())
+    }
+
+    /// A simulated group conversation (Bob + Carla distribute sender keys and write, our phone answers); `carla_first` = race.
+    pub fn sim_group(&mut self, carla_first: bool) {
+        if let Phase::Run(e) = &mut self.phase { e.net.push_group_chat(Duration::ZERO, carla_first); }
     }
 
     /// Scripted profile/receipt events: 0 = Bob delivered our last message, 1 = Bob read it, 2 = our phone wrote to an unknown contact
@@ -384,7 +397,11 @@ impl Backend for RealBackend {
     }
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), last: if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci),
+            last: {
+                let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
+                match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
+            }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
         }).collect()
     }
     fn messages(&self, id: u32) -> Vec<Msg> {
@@ -396,13 +413,15 @@ impl Backend for RealBackend {
                 kind: attach::kind(&p), dur_ms: attach::dur_ms(&p), bars: attach::bars(p.audio_waveform.as_deref().unwrap_or(&[]), 40),
                 w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(),
             });
-            Msg { state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts }
+            let who = self.who(&m).unwrap_or_default();
+            Msg { state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts, who }
         })
-            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2 }))
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2, who: String::new() }))
             .collect()
     }
     fn send_text(&mut self, id: u32, text: &str) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        if group::is_group(&aci) { return; } // groups are read-only (sending needs sender-key fan-out, see docs/groups.md)
         self.last_ts = now_ms().max(self.last_ts + 1);
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
@@ -433,7 +452,7 @@ impl Backend for RealBackend {
         self.voice.start()
     }
     fn voice_stop(&mut self) { self.voice.stop(); }
-    fn voice_send(&mut self, id: u32) { if let Some(aci) = self.aci(id) { self.voice.send(aci); } }
+    fn voice_send(&mut self, id: u32) { if let Some(aci) = self.aci(id).filter(|a| !group::is_group(a)) { self.voice.send(aci); } }
     fn voice_cancel(&mut self) {
         if self.voice.busy() { if let Phase::Run(e) = &mut self.phase { e.net.dl_close(); } }
         self.voice.cancel();

@@ -85,6 +85,8 @@ pub struct Contact {
     pub key: Option<[u8; KEY_LEN]>,
     pub name: String,
     pub phone: String,
+    /// E.164 number from a sealed-sender certificate: last-resort display name. Personal data: never logged.
+    pub number: String,
     pub path: String,
     pub fetched: bool,
     pub tries: u8,
@@ -99,14 +101,15 @@ fn clip(s: &str) -> &str {
 }
 
 impl Contact {
-    /// Phone's name first (what Signal itself shows), then the profile name; `None` = fall back to the short ACI.
+    /// Phone's name first (what Signal itself shows), then the profile name, then the phone number; `None` = fall back to the short ACI.
     pub fn display(&self) -> Option<&str> {
-        [self.phone.as_str(), self.name.as_str()].into_iter().find(|s| !s.is_empty())
+        [self.phone.as_str(), self.name.as_str(), self.number.as_str()].into_iter().find(|s| !s.is_empty())
     }
     pub fn encode(&self) -> Vec<u8> {
-        let mut o = vec![1u8, self.key.is_some() as u8 | (self.fetched as u8) << 1 | (self.av_failed as u8) << 2 | (self.thumb.is_some() as u8) << 3, self.tries];
+        let mut o = vec![1u8, self.key.is_some() as u8 | (self.fetched as u8) << 1 | (self.av_failed as u8) << 2 | (self.thumb.is_some() as u8) << 3 | (!self.number.is_empty() as u8) << 4, self.tries];
         o.extend_from_slice(&self.key.unwrap_or([0; KEY_LEN]));
         for s in [&self.name, &self.phone, &self.path] { let s = clip(s); o.push(s.len() as u8); o.extend_from_slice(s.as_bytes()); }
+        if !self.number.is_empty() { let s = clip(&self.number); o.push(s.len() as u8); o.extend_from_slice(s.as_bytes()); } // flag bit 4; records without it are the old layout
         if let Some(t) = &self.thumb { o.extend_from_slice(&[t.w, t.h]); o.extend_from_slice(&t.rgb); }
         o
     }
@@ -116,12 +119,13 @@ impl Contact {
         let mut r = &b[3 + KEY_LEN..];
         let mut s = || -> Option<String> { let n = *r.first()? as usize; let v = r.get(1..1 + n)?; let out = String::from_utf8(v.to_vec()).ok()?; r = &r[1 + n..]; Some(out) };
         let (name, phone, path) = (s()?, s()?, s()?);
+        let number = if f & 16 != 0 { s()? } else { String::new() };
         let thumb = if f & 8 != 0 {
             let (w, h) = (*r.first()?, *r.get(1)?);
             let rgb = r.get(2..2 + w as usize * h as usize * 3)?.to_vec();
             Some(Thumb { w, h, rgb })
         } else { None };
-        Some(Contact { key: (f & 1 != 0).then(|| b[3..3 + KEY_LEN].try_into().unwrap()), name, phone, path, fetched: f & 2 != 0, tries: b[2], av_failed: f & 4 != 0, thumb })
+        Some(Contact { key: (f & 1 != 0).then(|| b[3..3 + KEY_LEN].try_into().unwrap()), name, phone, number, path, fetched: f & 2 != 0, tries: b[2], av_failed: f & 4 != 0, thumb })
     }
 }
 
@@ -181,8 +185,19 @@ mod tests {
     }
     #[test]
     fn contact_record_round_trip() {
-        let c = Contact { key: Some([9; 32]), name: "Ana".into(), phone: "Ana (móvil)".into(), path: "profiles/abc".into(), fetched: true, tries: 2, av_failed: false, thumb: Some(Thumb { w: 2, h: 1, rgb: vec![1, 2, 3, 4, 5, 6] }) };
+        let c = Contact { key: Some([9; 32]), name: "Ana".into(), phone: "Ana (móvil)".into(), path: "profiles/abc".into(), fetched: true, tries: 2, av_failed: false, thumb: Some(Thumb { w: 2, h: 1, rgb: vec![1, 2, 3, 4, 5, 6] }), number: String::new() };
         assert_eq!(Contact::decode(&c.encode()).unwrap(), c);
+        // new optional number: round trip with and without a thumbnail, and a record written before the field existed still loads
+        let old = c.encode();
+        for t in [c.thumb.clone(), None] { let n = Contact { number: "+34600111222".into(), thumb: t, ..c.clone() }; assert_eq!(Contact::decode(&n.encode()).unwrap(), n); }
+        assert_eq!(Contact::decode(&old).unwrap().number, "");
+        assert_eq!(old[1] & 16, 0);
+        // display priority: phone name > profile name > number > nothing (the caller then shows the short ACI)
+        let mut p = Contact { number: "+34600111222".into(), ..Default::default() };
+        assert_eq!(p.display(), Some("+34600111222"));
+        p.name = "Ana".into(); assert_eq!(p.display(), Some("Ana"));
+        p.phone = "Ana (móvil)".into(); assert_eq!(p.display(), Some("Ana (móvil)"));
+        assert_eq!(Contact::default().display(), None);
         let d = Contact::default();
         assert_eq!(Contact::decode(&d.encode()).unwrap(), d);
         assert!(Contact::decode(&c.encode()[..40]).is_none());

@@ -180,7 +180,18 @@ mod simdemo {
                 44 if sf == 8 => { snap = Some("profiles_4_read"); stage = 46; sf = 0; }
                 46 if sf == 5 => { tap = Some((160, 210)); } // Atras
                 46 if sf == 25 => { app.be.sim_profiles(3); } // the phone's contacts sync names Bob
-                46 if sf > 40 && app.be.list_threads().first().is_some_and(|t| t.name == "Roberto (movil)") => { snap = Some("profiles_5_phone_name"); stage = 30; sf = 0; }
+                46 if sf > 40 && app.be.list_threads().first().is_some_and(|t| t.name == "Roberto (movil)") => { snap = Some("profiles_5_phone_name"); stage = 50; sf = 0; }
+                // groups (receive-only): sender-key distribution + messages in a group thread, read-only chat
+                50 if sf == 2 || sf == 6 || sf == 10 => { press = Some(KeyPad::B); } // close the keyboard / leave Bob's chat (B is a no-op in the list)
+                50 if sf == 14 => { app.be.sim_group(true); } // Carla's message arrives BEFORE her key: held, then opens
+                50 if sf > 40 && threads.iter().any(|t| t.group && app.be.messages(t.id).len() >= 3 && app.be.messages(t.id).iter().any(|m| m.who == "Carla Prueba")) => { snap = Some("groups_1_list"); stage = 51; sf = 0; }
+                51 if sf == 5 => { tap = Some((100, 20)); } // the group is the newest conversation: first row
+                51 if sf == 30 => { snap = Some("groups_2_chat"); tap = Some((240, 104)); } // Escribir: ignored in a group
+                51 if sf == 40 => { tap = Some((60, 104)); } // Enviar: ignored too
+                51 if sf == 60 => { snap = Some("groups_3_readonly"); for t in threads.iter().filter(|t| t.group) { log(&format!("groups: thread '{}' last '{}'", t.name, t.last)); for m in app.be.messages(t.id) { log(&format!("  who='{}' me={} '{}'", m.who, m.from_me, m.text)); } } }
+                51 if sf == 70 => { tap = Some((160, 210)); } // Atras
+                51 if sf == 90 => { stage = 30; sf = 0; }
+                50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
                 _ => {}
             }
