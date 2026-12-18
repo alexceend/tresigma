@@ -457,6 +457,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Ok((200, body)) => {
                 let j: ProfileJson = serde_json::from_slice(&body).unwrap_or_default();
                 let name = j.name.as_deref().and_then(|n| profile::open_name(&key, n));
+                if let Some(p) = j.avatar.as_deref().filter(|p| !profile::valid_avatar_path(p)) { self.last_ev = format!("avatar path rejected len={}", p.len()); }
                 let path = j.avatar.filter(|p| profile::valid_avatar_path(p)).unwrap_or_default();
                 self.pstat[if name.is_some() || !path.is_empty() { 0 } else { 2 }] += 1;
                 let has_path = !path.is_empty();

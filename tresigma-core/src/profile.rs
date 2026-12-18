@@ -73,7 +73,7 @@ pub fn seal_name(key: &[u8], nonce: [u8; 12], given: &str, family: &str) -> Stri
 
 /// `profiles/<random>` style avatar path from the profile JSON; it goes into a request line, so it is charset-checked.
 pub fn valid_avatar_path(p: &str) -> bool {
-    !p.is_empty() && p.len() <= 128 && !p.starts_with('/') && !p.contains("..") && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+    !p.is_empty() && p.len() <= 128 && !p.starts_with('/') && !p.contains("..") && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./=".contains(&c))
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -191,6 +191,7 @@ mod tests {
     #[test]
     fn avatar_paths_are_checked() {
         assert!(valid_avatar_path("profiles/AbC-_1"));
+        assert!(valid_avatar_path("profiles/AbC-_1=="), "base64url padding must be accepted");
         for bad in ["", "/profiles/x", "profiles/../x", "a b", "a\r\nHost: evil"] { assert!(!valid_avatar_path(bad), "{bad:?}"); }
     }
 }
