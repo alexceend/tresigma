@@ -215,6 +215,33 @@ impl FakeNet {
         }
     }
 
+    /// Profile photos of Bob (640x640 lossy WebP) and of ourselves (96x64 lossy WebP) instead of the JPEGs.
+    pub fn with_webp_avatars(&mut self) {
+        static BOB: &[u8] = include_bytes!("../../tresigma-media/assets/webp/avatar_640_lossy.webp");
+        static ME: &[u8] = include_bytes!("../../tresigma-media/tests/fixtures/lossy.webp");
+        self.cdn.insert("/profiles/sim-bob".into(), crate::profile::gcm_seal(&self.bob_key, [7; 12], BOB));
+        self.cdn.insert("/profiles/sim-me".into(), crate::profile::gcm_seal(&self.our_key, [8; 12], ME));
+    }
+
+    /// Bob sends a single sticker (512x512 lossy WebP with alpha, as Signal-Android sends it): `DataMessage.sticker` whose `data` is an
+    /// ordinary encrypted attachment on the fake CDN. `n` makes the blob/key unique per sticker.
+    pub fn push_peer_sticker(&mut self, n: u8, ts: u64, delay: Duration) {
+        use crate::proto::{attachment_pointer::AttachmentIdentifier as Id, data_message::Sticker, AttachmentPointer, Content, DataMessage};
+        static WEBP: &[u8] = include_bytes!("../../tresigma-media/assets/webp/sticker_512_lossy_alpha.webp");
+        let key: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(13).wrapping_add(n)).collect();
+        let blob = tresigma_media::encrypt(&{ let mut p = WEBP.to_vec(); p.resize(p.len().div_ceil(64) * 64, 0); p }, &key, [n; 16]);
+        let id = format!("sim-sticker-{n}");
+        let data = AttachmentPointer {
+            attachment_identifier: Some(Id::CdnKey(id.clone())), content_type: Some("image/webp".into()), key: Some(key), size: Some(WEBP.len() as u32),
+            digest: Some(tresigma_media::digest(&blob).to_vec()), cdn_number: Some(2), width: Some(512), height: Some(512), ..Default::default()
+        };
+        self.cdn.insert(format!("/attachments/{id}"), blob);
+        let sticker = Sticker { pack_id: Some(vec![9; 16]), pack_key: Some(vec![8; 32]), sticker_id: Some(n as u32), data: Some(data), emoji: Some("\u{1F600}".into()) };
+        let c = Content { data_message: Some(DataMessage { timestamp: Some(ts), sticker: Some(sticker), profile_key: Some(self.bob_key.to_vec()), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(true, &c, ts);
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
     /// Bob rings us (1:1 audio offer; the RingRTC blob is a dummy, we never read it).
     pub fn push_peer_call_offer(&mut self, call_id: u64, ts: u64, delay: Duration) {
         use crate::proto::{call_message::{offer, Offer}, CallMessage, Content};
@@ -720,6 +747,30 @@ mod tests {
         assert_eq!(gets, 1, "one profile per gap, never a burst: {:?}", e.net.log);
     }
 
+    #[test]
+    fn webp_avatars_are_decoded_and_a_sticker_arrives_decodes_and_is_labelled() {
+        use crate::{attach, engine::Dl};
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.net.with_webp_avatars();
+        run_until(&mut e, &mut rng, done_profiles);
+        assert!(e.prof.get(BOB_ACI).unwrap().thumb.is_some(), "WebP avatar decoded");
+        assert!(e.diag().contains("avatar: webp ok") || e.net.log.iter().any(|l| l.contains("/profiles/sim-bob")));
+        e.net.push_peer_sticker(1, now_ms(), Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.db.load(BOB_ACI).map_or(false, |m| m.iter().any(|m| m.att.is_some())));
+        let m = e.db.load(BOB_ACI).unwrap();
+        let st = m.iter().find(|m| m.att.is_some()).unwrap();
+        assert_eq!(st.body, "\u{1F600}"); // body = emoji; no text otherwise
+        let p = attach::parse(st.att.as_ref().unwrap()).unwrap();
+        assert_eq!(attach::kind(&p), attach::Kind::Sticker);
+        assert_eq!(crate::thumbs::policy(&p), crate::thumbs::Auto::Yes);
+        e.dl_start(&p).unwrap();
+        let mut blob = loop { match e.dl_step(0) { Ok(Dl::Done(b)) => break b, Ok(_) => {}, Err(x) => panic!("{x}") } };
+        tresigma_media::decrypt_in_place(&mut blob, p.key.as_ref().unwrap(), p.digest.as_ref().unwrap(), p.size.unwrap()).unwrap();
+        let i = tresigma_media::decode_over(&blob, tresigma_media::Target::Fit(96, 96), [1, 2, 3]).unwrap();
+        assert_eq!((i.w, i.h, &i.data[..3]), (96, 96, &[1u8, 2, 3][..])); // transparent corner = bubble colour
+        assert!(e.diag().contains("sticker"), "{}", e.diag());
+    }
     #[test]
     fn profile_404_and_undecodable_avatar_fall_back() {
         let mut rng = StdRng::from_os_rng();

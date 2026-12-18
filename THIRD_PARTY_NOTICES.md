@@ -14,6 +14,7 @@ codigo fuente completo correspondiente al binario debe ofrecerse a quien lo reci
 | symphonia 0.6.1 (symphonia, -core, -common, -metadata, -codec-aac, -bundle-mp3, -format-isomp4; crates.io, pinned `=0.6.1`) | MPL-2.0 (file-level copyleft) | verificado en los Cargo.toml de cada crate; ver seccion MPL-2.0 abajo |
 | bitflags, bytemuck, lazy_static, log, num-complex, num-traits, regex-lite, smallvec (dependencias de symphonia) | MIT / Apache-2.0 (bytemuck tambien Zlib) | verificado en Cargo.toml |
 | jpeg-decoder 0.3.2 (tresigma-media/third_party, PARCHEADO una linea en worker/mod.rs) | MIT OR Apache-2.0 | por verificar; documentar la modificacion |
+| image-webp 0.2.5 (tresigma-media/third_party, PARCHEADO: ver PATCH.md; tablas de particion VP8 acotadas por la entrada) + byteorder-lite 0.1, quick-error 2 | MIT OR Apache-2.0 (todos) | compatible con AGPL-3.0-or-later; `forbid(unsafe_code)` |
 | shine (toots/shine @ bc6e189, tresigma-mp3/third_party/shine, voice-note MP3 encoder) | LGPL-2.0-or-later ("Library GPL v2 or any later version", README.md of the project; COPYING = LGPL-2.0). Used under the "or later" option, so static linking into the AGPL-3.0-or-later app is allowed. Unmodified; the build adds `-Wno-error=incompatible-pointer-types` for GCC 14 on newlib ARM. | verificado en README del proyecto (las cabeceras de los .c no llevan aviso) |
 | libopus 1.5.2 | BSD-3-Clause | por verificar |
 | mbedtls 2.28.8 (portlib devkitPro) | Apache-2.0 o GPL-2.0-or-later | por verificar; Apache-2.0 es compatible con AGPLv3 (GPL-2.0-or-later se puede combinar bajo GPLv3/AGPLv3) |
@@ -31,4 +32,3 @@ combinarlos en una "Larger Work" bajo AGPL; los crates llevan el texto MPL estan
   la version exacta esta fijada en `tresigma/Cargo.lock` y `tresigma-audio/Cargo.lock`. Quien reciba el `.3dsx` puede pedir esas fuentes
   (no hay modificaciones nuestras en ficheros MPL).
 - Texto de la licencia: https://www.mozilla.org/MPL/2.0/
-| image-webp 0.2.5 (tresigma-media/third_party, PARCHEADO: ver PATCH.md; tablas de particion VP8 acotadas por la entrada) + byteorder-lite 0.1, quick-error 2 | MIT OR Apache-2.0 (todos) | compatible con AGPL-3.0-or-later; `forbid(unsafe_code)` |

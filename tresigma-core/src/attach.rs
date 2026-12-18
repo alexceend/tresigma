@@ -8,19 +8,32 @@ pub const CAP: usize = 4 << 20;
 const MAX_HEAD: usize = 8192;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Kind { Image, Voice, Audio, Other }
+pub enum Kind { Image, Voice, Audio, Sticker, Other }
 
 pub fn parse(b: &[u8]) -> Option<AttachmentPointer> { AttachmentPointer::decode(b).ok() }
 
+/// Local marker in the STORED copy of a sticker's `data` pointer (Signal defines flags 1, 2, 8 only): the message record format
+/// stays as is, the kind rides inside the pointer. Never sent anywhere.
+pub const STICKER_FLAG: u32 = 1 << 30;
+
+/// `(emoji, encoded pointer marked as sticker)` of a `DataMessage.sticker` that carries an image.
+pub fn sticker(d: &crate::proto::DataMessage) -> Option<(String, Vec<u8>)> {
+    let s = d.sticker.as_ref()?;
+    let mut p = s.data.clone()?;
+    p.flags = Some(p.flags.unwrap_or(0) | STICKER_FLAG);
+    Some((s.emoji.clone().unwrap_or_default().chars().take(16).collect(), p.encode_to_vec()))
+}
+
 pub fn kind(p: &AttachmentPointer) -> Kind {
     let ct = p.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    if p.flags.unwrap_or(0) & 1 != 0 && !ct.starts_with("image/") { Kind::Voice }
+    if p.flags.unwrap_or(0) & STICKER_FLAG != 0 { Kind::Sticker }
+    else if p.flags.unwrap_or(0) & 1 != 0 && !ct.starts_with("image/") { Kind::Voice }
     else if ct.starts_with("image/") { Kind::Image }
     else if ct.starts_with("audio/") { Kind::Audio }
     else { Kind::Other }
 }
 pub fn label(k: Kind) -> &'static str {
-    match k { Kind::Image => "[Foto]", Kind::Voice => "[Nota de voz]", Kind::Audio => "[Audio]", Kind::Other => "[Adjunto]" }
+    match k { Kind::Image => "[Foto]", Kind::Voice => "[Nota de voz]", Kind::Audio => "[Audio]", Kind::Sticker => "[Sticker]", Kind::Other => "[Adjunto]" }
 }
 pub fn dur_ms(p: &AttachmentPointer) -> u32 { (p.audio_duration_seconds.unwrap_or(0.0).clamp(0.0, 3600.0) * 1000.0) as u32 }
 

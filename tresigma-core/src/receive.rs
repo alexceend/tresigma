@@ -149,6 +149,7 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
 
 /// Body and the first attachment pointer (shortcut: extra attachments of a message are dropped). None = nothing to show.
 fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>>)> {
+    if let Some((emoji, att)) = crate::attach::sticker(d) { return Some((emoji, Some(att))); } // a sticker: body = its emoji
     let att = d.attachments.first().map(|a| a.encode_to_vec());
     let body = d.body.clone().unwrap_or_default();
     (!body.is_empty() || att.is_some()).then_some((body, att))
@@ -305,6 +306,16 @@ mod tests {
         let p = crate::attach::parse(&att.unwrap()).unwrap();
         assert_eq!((p.flags, p.attachment_identifier), (Some(1), Some(AttachmentIdentifier::CdnKey("k".into()))));
         assert!(interpret(&ctx(), "bob", 1, 9, crate::store::pad(Content { data_message: Some(DataMessage::default()), ..Default::default() }.encode_to_vec())).is_err());
+    }
+    #[test]
+    fn sticker_message_is_kept_with_marked_pointer_and_emoji() {
+        use crate::proto::data_message::Sticker;
+        let data = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), content_type: Some("image/webp".into()), ..Default::default() };
+        let d = DataMessage { timestamp: Some(7), sticker: Some(Sticker { emoji: Some("\u{1F600}".into()), data: Some(data), pack_id: Some(vec![1; 16]), pack_key: Some(vec![2; 32]), sticker_id: Some(3) }), ..Default::default() };
+        let c = crate::store::pad(Content { data_message: Some(d), ..Default::default() }.encode_to_vec());
+        let Parsed::Text { body, att, ts, .. } = interpret(&ctx(), "bob", 1, 9, c).unwrap() else { panic!() };
+        assert_eq!((body.as_str(), ts), ("\u{1F600}", 7));
+        assert_eq!(crate::attach::kind(&crate::attach::parse(&att.unwrap()).unwrap()), crate::attach::Kind::Sticker);
     }
     #[test]
     fn call_state_and_attachment_bits_are_independent() {
