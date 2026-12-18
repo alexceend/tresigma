@@ -72,7 +72,7 @@ impl Lk {
     fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
-struct Chat { id: u32, group: bool, trust: tresigma_core::store::TrustState, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+struct Chat { id: u32, timer: u32, group: bool, trust: tresigma_core::store::TrustState, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
 /// (width, height) of the media row inside a bubble.
 /// Two little heads: marks a group in the conversation list, drawn over the avatar's bottom-right corner.
@@ -96,6 +96,12 @@ fn media_size(a: &AttInfo) -> (i32, i32) {
 /// Height of the sender-name line above an incoming group bubble.
 fn who_h(m: &Msg) -> i32 { if m.who.is_empty() || m.from_me || m.call { 0 } else { LINE } }
 fn bubble_h(c: &Chat, i: usize) -> i32 { c.lines[i].len() as i32 * LINE + 20 + who_h(&c.msgs[i]) + c.msgs[i].att.as_ref().map_or(0, |a| media_size(a).1) }
+/// Bubble tag of a disappearing message: time left once the timer runs, else the timer's length.
+fn exp_label(m: &Msg, now_ms: u64) -> Option<String> {
+    let (s, start) = m.exp?;
+    Some(dur(if start == 0 { s as u64 } else { (start + s as u64 * 1000).saturating_sub(now_ms).div_ceil(1000) }))
+}
+fn wall_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 fn mmss(ms: u32) -> String { format!("{}:{:02}", ms / 60000, ms / 1000 % 60) }
 
 pub struct App<B: Backend> {
@@ -122,13 +128,15 @@ pub struct App<B: Backend> {
     /// Safety-number screen: the 60 digits once computed, and whether the (blocking) computation is due on the next frame.
     safety: Option<String>,
     safety_work: bool,
+    /// Last time the open chat was rebuilt for its countdowns.
+    cd_last: Instant,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now() };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -150,7 +158,7 @@ impl<B: Backend> App<B> {
         let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
         let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
         let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
-        self.chat = Some(Chat { id: t.id, group: t.group, trust: t.trust, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
+        self.chat = Some(Chat { id: t.id, timer: t.timer, group: t.group, trust: t.trust, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
@@ -307,6 +315,15 @@ impl<B: Backend> App<B> {
             self.dirty = 2;
             self.threads = self.be.list_threads();
             if self.scr == Scr::Chat { let s = self.chat.as_ref().map_or(0, |c| c.scroll); self.open_chat_by_id(); if let Some(c) = &mut self.chat { c.scroll = s; } }
+        }
+        // countdowns on the bubbles: rebuild the open chat every few seconds (this also hides a message the moment it expires)
+        if self.scr == Scr::Chat && !self.typing && self.cd_last.elapsed() > Duration::from_secs(5) && self.chat.as_ref().is_some_and(|c| c.timer > 0 || c.msgs.iter().any(|m| m.exp.is_some())) {
+            self.cd_last = Instant::now();
+            let s = self.chat.as_ref().map_or(0, |c| c.scroll);
+            self.threads = self.be.list_threads();
+            self.open_chat_by_id();
+            if let Some(c) = &mut self.chat { c.scroll = s; }
+            self.dirty = 2;
         }
         if self.scr == Scr::Chat && matches!(self.be.att_status(), AttStatus::Image(_)) { self.scr = Scr::Viewer; self.typing = false; self.dirty = 2; }
         if self.scr == Scr::Link { self.refresh_qr(); }
@@ -486,6 +503,7 @@ impl<B: Backend> App<B> {
         top.set_clip(22, 240);
         let mut bottom = 236 + c.scroll;
         let st = self.be.att_status();
+        let now = wall_ms();
         for (i, (m, lines)) in c.msgs.iter().zip(&c.lines).enumerate().rev() {
             let h = bubble_h(c, i);
             let y = bottom - h;
@@ -500,7 +518,8 @@ impl<B: Backend> App<B> {
                 top.text(x + 10, y + (h - LINE) / 2, &t, if m.text.contains("perdida") || m.text.contains("rechazada") { WARN } else { DIM });
                 continue;
             }
-            let tw = Canvas::width(&hhmm(m.ts)) + if m.from_me && m.state > 0 { 16 } else { 0 }; // + room for the ticks
+            let el = exp_label(m, now);
+            let tw = Canvas::width(&hhmm(m.ts)) + if m.from_me && m.state > 0 { 16 } else { 0 } + el.as_ref().map_or(0, |l| Canvas::width(l) + 18); // + room for the ticks and the countdown
             let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
             let wh = who_h(m);
             let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw).max(if wh > 0 { Canvas::width(&m.who).min(BUBBLE_W - 16) } else { 0 }) + 16;
@@ -515,6 +534,7 @@ impl<B: Backend> App<B> {
             let tm = hhmm(m.ts);
             let tx = x + w - 8 - Canvas::width(&tm);
             top.text(tx, y + h - 17, &tm, if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
+            if let Some(l) = &el { let c = if m.from_me { [0x45, 0x47, 0x5a] } else { DIM }; top.clock(x + 8, y + h - 16, c); top.text(x + 20, y + h - 17, l, c); }
             if m.from_me && m.state > 0 { top.ticks(tx - 4 - if m.state >= 2 { 11 } else { 7 }, y + h - 14, m.state, if m.state >= 3 { READ_TICK } else { [0x45, 0x47, 0x5a] }); }
         }
         let tot = Self::total_h(c);
@@ -532,9 +552,11 @@ impl<B: Backend> App<B> {
             AttStatus::Busy(s) => (s.clone(), ACC),
             AttStatus::Err(s) => (s.clone(), [0xf3, 0x8b, 0xa8]),
             AttStatus::Audio { pos_ms, paused, .. } => (format!("{} {}", if *paused { "Pausa" } else { "Reproduciendo" }, mmss(*pos_ms)), OKC),
+            _ if c.timer > 0 => (format!("   {} - {} msgs", dur(c.timer as u64), c.msgs.len()), DIM),
             _ => (format!("{} msgs", c.msgs.len()), DIM),
         };
         top.text_fit(392 - Canvas::width(&hdr).min(280), 3, &hdr, 280, col);
+        if c.timer > 0 && matches!(st, AttStatus::Idle | AttStatus::Image(_)) { top.clock(392 - Canvas::width(&hdr).min(280) + 4, 4, ACC); }
         if c.trust == TrustState::Changed {
             top.fill(0, 22, 400, 22, PANEL);
             top.fill(0, 43, 400, 1, WARN);

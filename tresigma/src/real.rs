@@ -342,6 +342,14 @@ impl RealBackend {
             p.content_type, p.flags, p.cdn_number, p.size, p.audio_duration_seconds, p.audio_waveform.as_ref().map_or(0, Vec::len), p.upload_timestamp, e.net.cdn_blob(&k).map_or(0, Vec::len), r.is_ok(), blob.len())
     }
 
+    /// Bob sets the conversation's timer to `secs` and writes a message under it.
+    pub fn sim_timer(&mut self, secs: u32) {
+        let Phase::Run(e) = &mut self.phase else { return };
+        let ts = tresigma_core::sim_net::now_ms();
+        e.net.push_peer_timed(None, ts, secs, 1);
+        e.net.push_peer_timed(Some("Este mensaje se borra solo"), ts + 1, secs, 1);
+    }
+
     /// Bob reinstalls Signal (new identity key) and writes to us.
     pub fn sim_key_change(&mut self) {
         let Phase::Run(e) = &mut self.phase else { return };
@@ -407,7 +415,7 @@ impl Backend for RealBackend {
     }
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci),
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
             last: {
                 let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
                 match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
@@ -424,9 +432,9 @@ impl Backend for RealBackend {
                 w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(),
             });
             let who = self.who(&m).unwrap_or_default();
-            Msg { state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts, who }
+            Msg { exp: m.exp, state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts, who }
         })
-            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2, who: String::new() }))
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { exp: None, state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2, who: String::new() }))
             .collect()
     }
     fn send_text(&mut self, id: u32, text: &str) {
@@ -501,6 +509,7 @@ impl Backend for RealBackend {
                 }
             },
             Phase::Run(e) => {
+                for (_, ts) in e.take_expired() { self.media.thumbs.remove(&ts); } // a deleted message must not leave its photo behind
                 changed |= self.media.tick(Some(&mut **e));
                 changed |= self.voice.tick(Some(&mut **e));
                 let d = e.diag();

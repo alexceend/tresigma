@@ -100,6 +100,12 @@ impl<'a> Canvas<'a> {
         }
         7 + (n - 1) * 4
     }
+    /// 9x9 clock face (disappearing messages).
+    pub fn clock(&mut self, x: i32, y: i32, c: Rgb) {
+        self.fill(x + 2, y, 5, 1, c); self.fill(x + 2, y + 8, 5, 1, c); self.fill(x, y + 2, 1, 5, c); self.fill(x + 8, y + 2, 1, 5, c);
+        for (dx, dy) in [(1, 1), (7, 1), (1, 7), (7, 7)] { self.fill(x + dx, y + dy, 1, 1, c); }
+        self.fill(x + 4, y + 2, 1, 3, c); self.fill(x + 4, y + 4, 3, 1, c);
+    }
     pub fn tri(&mut self, cx: i32, cy: i32, up: bool, c: Rgb) {
         for i in 0..5 { let w = if up { 2 * i + 1 } else { 9 - 2 * i }; self.fill(cx - w / 2, cy - 2 + i, w, 1, c); }
     }
@@ -122,6 +128,11 @@ pub fn wrap(s: &str, maxw: i32) -> Vec<String> {
         out.push(cur);
     }
     out
+}
+
+/// Compact duration for timers and countdowns: 45s, 5m, 3h, 2d, 1sem (the unit is rounded down; a started countdown rounds up so it never shows 0).
+pub fn dur(secs: u64) -> String {
+    match secs { s if s >= 7 * 86400 => format!("{}sem", s / (7 * 86400)), s if s >= 86400 => format!("{}d", s / 86400), s if s >= 3600 => format!("{}h", s / 3600), s if s >= 60 => format!("{}m", s / 60), s => format!("{s}s") }
 }
 
 pub fn hhmm(ts: u64) -> String { format!("{:02}:{:02}", ts / 3600 % 24, ts / 60 % 60) }

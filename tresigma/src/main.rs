@@ -206,7 +206,15 @@ mod simdemo {
                 62 if sf == 38 => { tap = Some((60, 210)); } // Atras (to the chat)
                 62 if sf == 50 => { snap = Some("correctness_6_chat_verified"); }
                 62 if sf == 54 => { tap = Some((60, 210)); } // Atras (to the list)
-                62 if sf == 80 => { stage = 30; sf = 0; }
+                62 if sf == 80 => { stage = 70; sf = 0; }
+                // disappearing messages: Bob sets a 15 s timer and writes; reading starts the countdown, then the message is gone
+                70 if sf == 5 => { app.be.sim_timer(15); }
+                70 if sf > 30 && app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); stage = 71; sf = 0; }
+                71 if sf == 40 => { snap = Some("correctness_7_timer_chat"); log(&format!("timer: {:?}", app.be.messages(1).last().map(|m| m.exp))); }
+                71 if sf > 60 && !app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { stage = 72; sf = 0; }
+                72 if sf == 330 => { snap = Some("correctness_8_expired"); }
+                72 if sf == 340 => { press = Some(KeyPad::B); stage = 30; sf = 0; }
+                70..=72 if sf > 60 * 90 => { log(&format!("timer stage {stage} timeout; msgs {}", app.be.messages(1).len())); break; }
                 60..=62 if sf > 60 * 60 => { log(&format!("correctness stage {stage} timeout; status {}", app.be.status())); break; }
                 50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
