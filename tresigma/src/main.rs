@@ -197,6 +197,7 @@ mod simdemo {
                 60 if sf == 22 => { app.be.sim_sticker(1); log(&format!("sticker 1 sent by Bob (screen {:?})", app.scr as u8)); }
                 60 if sf > 30 && app.scr == ui::Scr::List && app.be.list_threads().first().is_some_and(|t| t.last.starts_with("[Sticker]")) && app.be.messages(1).last().and_then(|m| m.att.as_ref()).is_some_and(|a| a.thumb.is_some()) => { log(&format!("sticker pre-fetched from the list screen: {}", app.be.sim_diag())); snap = Some("stickers_1_list"); stage = 61; sf = 0; }
                 60 if sf > 60 * 40 => { log(&format!("sticker timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
+                61 if (1..=3).contains(&sf) => { press = Some(KeyPad::DPAD_UP); } // Bob's row is the newest, the selection may still sit on the group
                 61 if sf == 5 => { press = Some(KeyPad::A); } // open the first row (a held touch would land on the draft box and raise the keyboard)
                 61 if sf == 30 => { snap = Some("stickers_2_chat"); }
                 61 if sf == 36 => { press = Some(KeyPad::Y); } // previous attachment: sticker -> our voice note -> Bob's voice note -> the photo
@@ -208,6 +209,7 @@ mod simdemo {
                 62 if app.scr == ui::Scr::Viewer && sf > 10 => { snap = Some("previews_2_viewer"); stage = 63; sf = 0; }
                 63 if sf == 10 => { press = Some(KeyPad::B); }
                 63 if sf == 20 => { tap = Some((160, 210)); } // Atras to the list
+                63 if (30..=33).contains(&sf) => { press = Some(KeyPad::DPAD_UP); }
                 63 if sf == 40 => { app.be.sim_drop_thumbs(); log(&format!("thumbs dropped; CDN gets sticker={} photo={}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"))); press = Some(KeyPad::A); }
                 63 if sf == 80 => { log(&format!("after reopen: CDN gets sticker={} photo={}; {}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"), app.be.sim_diag())); snap = Some("previews_3_from_cache"); stage = 30; sf = 0; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
