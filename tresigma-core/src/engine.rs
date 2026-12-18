@@ -56,6 +56,7 @@ struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8
 
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
+const MAX_HELD: usize = 16;
 const AV_CAP: usize = 512 * 1024;
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Read receipts are only sent for messages newer than this (older ones are marked locally): no burst after an upgrade.
@@ -135,6 +136,10 @@ pub struct Engine<S: Storage, N: Net> {
     prof_next: Instant,
     bg: Option<Bg>,
     rq: Vec<(String, u8, Vec<u64>)>,
+    /// Frames of group messages whose sender key has not arrived (not acked), replayed after the next distribution message.
+    held: Vec<Vec<u8>>,
+    gstat: [u32; 3], // group msgs stored, sender keys stored, frames held for lack of a key (diagnostics only)
+    replay_held: bool,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
 
@@ -151,9 +156,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(5), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], pstat: [0; 8],
+            prof_next: now, bg: None, rq: vec![], held: vec![], gstat: [0; 3], replay_held: false, pstat: [0; 8],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
-            roots: receive::default_trust_roots(), up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
+            roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
@@ -167,7 +172,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} probe={:?} prof={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.probe, self.pstat) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.probe, self.pstat, self.gstat) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
@@ -259,15 +264,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
     }
 
-    fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) {
-        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline };
+    fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) { self.handle_ex(rng, f, n, false) }
+
+    fn handle_ex<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>, replay: bool) {
+        let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline, replay };
         self.stat[0] += 1;
         match receive::handle_frame(&mut self.store, &mut self.db, &ctx, rng, f) {
             // Err = storage failure or garbage: no ack, the server redelivers.
             Err(e) => self.warn = format!("recepcion: {e}"),
             Ok(h) => {
                 self.last_ev = match &h.event {
-                    Event::QueueEmpty => "queue-empty".into(), Event::Text { new, .. } => format!("text new={new}"),
+                    Event::QueueEmpty => "queue-empty".into(), Event::Text { new, thread, .. } if crate::group::is_group(thread) => format!("group msg new={new}"),
+                    Event::Text { new, .. } => format!("text new={new}"),
+                    Event::SenderKey(w) => format!("senderkey: {w}"), Event::SenderKeyHeld => "senderkey: no key yet, not acked (held)".into(),
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
@@ -276,11 +285,17 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 };
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
                 if let Some((aci, key)) = &h.key { self.learn_key(aci, key); }
+                if h.event == Event::SenderKeyHeld && !replay && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
+                if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
+                if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }
+                if matches!(&h.event, Event::Text { thread, new: true, .. } if crate::group::is_group(thread)) { self.gstat[0] += 1; }
                 match h.event {
-                    Event::Text { new: true, thread, message, .. } => {
+                    Event::Text { new: true, thread, message, sender, .. } => {
                         n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; }
-                        self.name_from_contacts(&thread);
-                        if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&thread, RCPT_DELIVERY, message.ts); }
+                        // in a group the delivery receipt goes to the member who wrote it, never to the group thread
+                        let peer = if crate::group::is_group(&thread) { sender.clone() } else { thread.clone() };
+                        self.name_from_contacts(&peer);
+                        if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&peer, RCPT_DELIVERY, message.ts); }
                     }
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
                     Event::ReadSync { n: c } => if c > 0 { n.push(Notice::Changed); },
@@ -330,10 +345,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// The user is looking at `thread`: mark its unread incoming messages read and (if `receipts.read`) tell the sender.
     pub fn mark_read(&mut self, thread: &str) {
         if thread == self.acct.aci { return; }
+        // groups: mark locally only (shortcut: no per-member READ receipts yet)
+        let group = crate::group::is_group(thread);
         let Ok(all) = self.db.load(thread) else { return };
         let ts: Vec<u64> = all.iter().filter(|m| !m.outgoing && m.call.is_none() && m.rcpt < 2).map(|m| m.ts).collect();
         if ts.is_empty() || self.db.set_rcpt(thread, &ts, false, 2).is_err() { return; }
-        if self.rcpt_read && !self.quiet {
+        if self.rcpt_read && !self.quiet && !group {
             let now = now_ms();
             for t in ts.into_iter().filter(|t| now.saturating_sub(*t) < RCPT_WINDOW_MS) { self.rcpt_queue(thread, RCPT_READ, t); }
         }
@@ -595,6 +612,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.last_ka = Instant::now();
             self.next_id += 1;
             if let Err(e) = self.net.send(&receive::keepalive(self.next_id)) { self.drop_conn(e); n.push(Notice::Changed); return n; }
+        }
+        if self.replay_held {
+            self.replay_held = false;
+            for f in std::mem::take(&mut self.held) {
+                if !self.up { break; }
+                self.handle_ex(rng, &f, &mut n, true);
+            }
         }
         if !self.quiet { self.rcpt_flush(); self.bg_start(); }
         if self.bg.is_some() { self.bg_step(&mut n); }

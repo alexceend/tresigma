@@ -13,6 +13,7 @@ pub mod engine;
 #[cfg(test)]
 mod e2e;
 pub mod flow;
+pub mod group;
 #[cfg(feature = "sim-primary")]
 pub mod sim;
 #[cfg(feature = "sim-primary")]

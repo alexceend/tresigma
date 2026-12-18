@@ -8,7 +8,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use libsignal_protocol::{
-    message_decrypt_prekey, message_decrypt_signal, sealed_sender_decrypt_to_usmc, CiphertextMessageType, PreKeySignalMessage,
+    group_decrypt, message_decrypt_prekey, message_decrypt_signal, process_sender_key_distribution_message, SenderKeyDistributionMessage, sealed_sender_decrypt_to_usmc, CiphertextMessageType, PreKeySignalMessage,
     ProtocolAddress, PublicKey, ServiceId, SignalMessage, SignalProtocolError, Timestamp,
 };
 use prost::Message as _;
@@ -31,6 +31,8 @@ pub struct Ctx<'a> {
     pub now: SystemTime,
     /// `calls.auto_decline`: hang up on incoming offers (a RingRTC callee's `Hangup::Normal`) instead of leaving them ringing on the phone.
     pub auto_decline: bool,
+    /// Re-running a frame that was held (not acked) for lack of a sender key: do not count it as another server delivery.
+    pub replay: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -51,6 +53,11 @@ pub enum Event {
     ReadSync { n: usize },
     /// The phone answered our contacts request: encoded `AttachmentPointer` of the (encrypted) contacts blob.
     ContactsBlob { ptr: Vec<u8> },
+    /// Informational, acked: something about Sender Keys (a distribution message was stored, or a group message was given up on). Never content.
+    SenderKey(&'static str),
+    /// NOT acked: a group message whose sender key we do not have (yet). The engine keeps the frame and replays it after the next
+    /// distribution message; otherwise the server redelivers it on the next connection (see `group::MAX_DEFERRALS`).
+    SenderKeyHeld,
     /// Something we deliberately do not handle (receipts, typing, groups, ...), with the reason.
     Ignored(&'static str),
     /// Acked but not decryptable (duplicate, no session, bad MAC...). The app may send a retry request later.
@@ -65,6 +72,8 @@ pub struct Handled {
     pub response: Option<Vec<u8>>,
     /// (account, 32-byte profile key) seen in this message: the sender's own, or ours in a sync transcript.
     pub key: Option<(String, Vec<u8>)>,
+    /// A Sender Key distribution message was stored from this frame (held group messages may open now).
+    pub skdm: bool,
 }
 
 pub fn ack(id: u64, status: u32) -> Vec<u8> {
@@ -136,7 +145,8 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
                     let m = PreKeySignalMessage::try_from(usmc.contents()?)?;
                     block_on(message_decrypt_prekey(&m, &a, &local, &mut store.session, &mut store.identity, &mut store.pre_key, &store.signed, &mut store.kyber, rng))?.plaintext
                 }
-                _ => return Ok(Err("sealed sender: unsupported inner type (sender key/plaintext)")),
+                CiphertextMessageType::SenderKey => block_on(group_decrypt(usmc.contents()?, &mut store.sender, &a))?,
+                _ => return Ok(Err("sealed sender: unsupported inner type (plaintext)")),
             };
             (a, p)
         }
@@ -154,6 +164,16 @@ fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>
     (!body.is_empty() || att.is_some()).then_some((body, att))
 }
 
+fn group_thread(g: &crate::proto::GroupContextV2) -> Result<String, &'static str> {
+    crate::group::group_id(g.master_key.as_deref().unwrap_or_default()).map(|id| crate::group::thread_key(&id)).ok_or("group message with a bad master key")
+}
+
+/// The `Content.senderKeyDistributionMessage` of a decrypted (still padded) plaintext, if any.
+fn skdm_bytes(plain: &[u8]) -> Option<Vec<u8>> {
+    let end = plain.iter().rposition(|b| *b != 0).filter(|i| plain[*i] == 0x80)?;
+    Content::decode(&plain[..end]).ok()?.sender_key_distribution_message
+}
+
 enum Parsed {
     Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)> },
     Key { aci: String, key: Vec<u8> },
@@ -169,10 +189,10 @@ enum Parsed {
 fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<Parsed, &'static str> {
     let c = Content::decode(&*unpad(plain).map_err(|_| "bad padding")?).map_err(|_| "bad Content protobuf")?;
     if let Some(d) = c.data_message {
-        if d.group_v2.is_some() { return Err("group message"); }
+        let thread = match &d.group_v2 { Some(g) => group_thread(g)?, None => sender.to_string() };
         let pk = d.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (sender.to_string(), k));
         let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("data message without text") };
-        return Ok(Parsed::Text { thread: sender.to_string(), outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk });
+        return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk });
     }
     if let Some(cm) = c.call_message {
         // our own account's call messages (accepted/declined elsewhere) are covered by the phone's sync CallEvent
@@ -194,11 +214,13 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         // only our own account may speak sync, and never our own device
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
         let m = sent.message.unwrap_or_default();
-        if m.group_v2.is_some() { return Err("group sync transcript"); }
         // in a transcript the DataMessage.profileKey is OUR key (it is our own message)
         let pk = m.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (ctx.aci.to_string(), k));
         let Some((body, att)) = text_and_att(&m) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("sync transcript without text") };
-        let dest = svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?;
+        let dest = match &m.group_v2 {
+            Some(g) => group_thread(g)?,
+            None => svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?,
+        };
         return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts: sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att, pk });
     }
     if let Some(SyncMessage { call_event: Some(e), .. }) = &c.sync_message {
@@ -231,13 +253,22 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
 pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8],
 ) -> Result<Handled, Error> {
+    let mut skdm = false;
+    let mut h = handle_inner(store, db, ctx, rng, frame, &mut skdm)?;
+    h.skdm = skdm;
+    Ok(h)
+}
+
+fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
+    store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8], skdm: &mut bool,
+) -> Result<Handled, Error> {
     let m = WebSocketMessage::decode(frame).map_err(|_| Error::Protobuf)?;
     if let Some(r) = m.response.filter(|_| m.r#type == Some(web_socket_message::Type::Response as i32)) {
-        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None });
+        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false });
     }
     let req = m.request.ok_or(Error::BadMessage("websocket frame without request"))?;
     let id = req.id.unwrap_or(0);
-    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None });
+    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false });
     match (req.verb.as_deref(), req.path.as_deref()) {
         (Some("PUT"), Some("/api/v1/queue/empty")) => return done(Event::QueueEmpty),
         (Some("PUT"), Some("/api/v1/message")) => {}
@@ -249,12 +280,34 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
     }
     match decrypt(store, ctx, &env, rng) {
         Err(e) if is_storage_error(&e) => Err(Error::Io(e.to_string())),
+        // Signal's own clients ack everything and send a retry request; we cannot send one, so a group message we have no key for
+        // is NOT acked: the server keeps it and redelivers on the next connection, when the distribution message may have arrived.
+        // After MAX_DEFERRALS deliveries we ack and drop it (it would otherwise be redelivered forever).
+        Err(SignalProtocolError::NoSenderKeyState { .. }) => {
+            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false }); }
+            let guid: String = env.server_guid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| format!("{}-{}", env.source_service_id.as_deref().unwrap_or("x"), env.client_timestamp.unwrap_or(0)));
+            let n = crate::group::defer_bump(&store.shared(), &guid).map_err(|e| Error::Io(e.to_string()))?;
+            if n >= crate::group::MAX_DEFERRALS { done(Event::SenderKey("no key for a group message after 3 deliveries: acked and dropped")) }
+            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false }) }
+        }
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),
-        Ok(Ok((sender, dev, plain))) => match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
+        Ok(Ok((sender, dev, plain))) => {
+            if sender != ctx.aci {
+                if let (Some(b), Ok(d)) = (skdm_bytes(&plain), crate::device_id(dev)) {
+                    match SenderKeyDistributionMessage::try_from(&b[..]).and_then(|m| block_on(process_sender_key_distribution_message(&ProtocolAddress::new(sender.clone(), d), &m, &mut store.sender))) {
+                        Ok(()) => *skdm = true,
+                        Err(e) if is_storage_error(&e) => return Err(Error::Io(e.to_string())),
+                        Err(_) => return done(Event::SenderKey("bad sender key distribution message")),
+                    }
+                }
+            }
+            match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
+            Err(_) if *skdm => done(Event::SenderKey("distribution message stored")),
             Err(why) => done(Event::Ignored(why)),
             Ok(Parsed::Text { thread, outgoing, body, ts, att, pk }) => {
-                let message = Message { ts, outgoing, body, att, call: None, rcpt: 0 };
+                let from = if crate::group::is_group(&thread) && !outgoing { crate::profile::uuid_bytes(&sender) } else { None };
+                let message = Message { ts, outgoing, body, att, call: None, rcpt: 0, from };
                 let new = db.append(&thread, &message)?;
                 done(Event::Text { thread, sender, sender_device: dev, message, new }).map(|mut h| { h.key = pk; h })
             }
@@ -284,7 +337,8 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
             Ok(Parsed::CallSync { thread, id, ts, state }) => {
                 if db.upsert_call(&thread, id, ts, state, Upsert::Sync)? { done(Event::CallLog { thread, call_id: id, state }) } else { done(Event::Ignored("call event already recorded")) }
             }
-        },
+            }
+        }
     }
 }
 
@@ -292,7 +346,7 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
 mod tests {
     use super::*;
     use crate::proto::{attachment_pointer::AttachmentIdentifier, AttachmentPointer, DataMessage};
-    fn ctx() -> Ctx<'static> { Ctx { aci: "me", device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: false } }
+    fn ctx() -> Ctx<'static> { Ctx { aci: "me", device_id: 2, trust_roots: &[], now: SystemTime::now(), auto_decline: false, replay: false } }
     fn att_content(body: Option<&str>) -> Vec<u8> {
         let a = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), flags: Some(1), ..Default::default() };
         let d = DataMessage { body: body.map(Into::into), timestamp: Some(5), attachments: vec![a.clone(), a], ..Default::default() };
@@ -317,7 +371,7 @@ mod tests {
             for att in [None, Some(vec![9u8; 5])] {
                 for out in [false, true] {
                     ts += 1;
-                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c, rcpt: 0 }).unwrap());
+                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c, rcpt: 0, from: None }).unwrap());
                 }
             }
         }
@@ -338,7 +392,7 @@ mod tests {
         let mut ts = 0;
         for c in [None, Some(CallState::Missed), Some(CallState::OutgoingMissed)] { for att in [None, Some(vec![1u8])] { for out in [false, true] { for r in 0..3u8 {
             ts += 1;
-            assert!(db.append("t", &Message { ts, outgoing: out, body: "b".into(), att: att.clone(), call: c, rcpt: if c.is_some() { 0 } else { r } }).unwrap());
+            assert!(db.append("t", &Message { ts, outgoing: out, body: "b".into(), att: att.clone(), call: c, rcpt: if c.is_some() { 0 } else { r }, from: None }).unwrap());
         } } } }
         let v = db.load("t").unwrap();
         let mut i = 0;
@@ -357,6 +411,50 @@ mod tests {
         assert_eq!(db.set_rcpt("old", &[5], true, 1).unwrap(), 0);
         let m = db.load("old").unwrap();
         assert_eq!((m[0].rcpt, m[1].rcpt), (2, 0));
+    }
+    #[test]
+    fn group_data_message_and_sync_transcript_route_to_the_group_thread() {
+        use crate::proto::{sync_message::Sent, GroupContextV2, SyncMessage};
+        let mk = vec![3u8; 32];
+        let want = crate::group::thread_key(&crate::group::group_id(&mk).unwrap());
+        let gc = Some(GroupContextV2 { master_key: Some(mk.clone()), revision: Some(2) });
+        let enc = |c: Content| crate::store::pad(c.encode_to_vec());
+        // incoming from a member: group thread, not the sender's 1:1 thread
+        let c = enc(Content { data_message: Some(DataMessage { body: Some("hi".into()), timestamp: Some(5), group_v2: gc.clone(), ..Default::default() }), ..Default::default() });
+        let Parsed::Text { thread, outgoing, body, .. } = interpret(&ctx(), "bob", 1, 9, c).unwrap() else { panic!() };
+        assert_eq!((thread.as_str(), outgoing, body.as_str()), (want.as_str(), false, "hi"));
+        // the phone's sent-transcript: outgoing in the group thread, no destination needed
+        let sent = Sent { timestamp: Some(6), message: Some(DataMessage { body: Some("yo".into()), timestamp: Some(6), group_v2: gc.clone(), ..Default::default() }), ..Default::default() };
+        let c = enc(Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() });
+        let Parsed::Text { thread, outgoing, body, ts, .. } = interpret(&ctx(), "me", 1, 9, c).unwrap() else { panic!() };
+        assert_eq!((thread.as_str(), outgoing, body.as_str(), ts), (want.as_str(), true, "yo", 6));
+        // group update without text, and a master key of the wrong size, are ignored with a reason
+        let c = enc(Content { data_message: Some(DataMessage { group_v2: gc, ..Default::default() }), ..Default::default() });
+        assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("data message without text"));
+        let c = enc(Content { data_message: Some(DataMessage { body: Some("x".into()), group_v2: Some(GroupContextV2 { master_key: Some(vec![1; 5]), revision: None }), ..Default::default() }), ..Default::default() });
+        assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("group message with a bad master key"));
+    }
+    #[test]
+    fn sender_field_survives_save_load_next_to_every_other_flag() {
+        let t = crate::e2e::Tmp::new("fromdb");
+        let st = std::rc::Rc::new(std::cell::RefCell::new(t.fs()));
+        let mut db = MessageDb::new(st.clone());
+        let g = format!("g-{}", "ab".repeat(32));
+        let (x, y) = (Some([1u8; 16]), Some([2u8; 16]));
+        let mut ts = 0;
+        for att in [None, Some(vec![1u8, 2])] { for r in 0..3u8 { for from in [None, x, y] { ts += 1; assert!(db.append(&g, &Message { ts, outgoing: false, body: "b".into(), att: att.clone(), rcpt: r, from, ..Default::default() }).unwrap()); } } }
+        // same timestamp from two different members is two messages; the same member twice is a redelivery
+        assert!(db.append(&g, &Message { ts: 1000, from: x, ..Default::default() }).unwrap());
+        assert!(db.append(&g, &Message { ts: 1000, from: y, ..Default::default() }).unwrap());
+        assert!(!db.append(&g, &Message { ts: 1000, from: y, ..Default::default() }).unwrap());
+        let v = db.load(&g).unwrap();
+        assert_eq!(v.len(), 20);
+        let mut i = 0;
+        for att in [None, Some(vec![1u8, 2])] { for r in 0..3u8 { for from in [None, x, y] { assert_eq!((&v[i].att, v[i].rcpt, v[i].from), (&att, r, from), "record {i}"); i += 1; } } }
+        // a 1:1 thread's old records (no bit 7) still load with no sender
+        st.borrow_mut().write("msg/old", &[&5u64.to_be_bytes()[..], &[0x01], &2u32.to_be_bytes(), b"hi"].concat()).unwrap();
+        assert_eq!(db.load("old").unwrap()[0].from, None);
+        assert_eq!(db.threads().unwrap().len(), 2);
     }
     #[test]
     fn message_db_keeps_pointer() {

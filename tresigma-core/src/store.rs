@@ -102,7 +102,7 @@ impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
 }
 impl std::error::Error for StorageError {}
-fn ioe(e: io::Error) -> SignalProtocolError {
+pub(crate) fn ioe(e: io::Error) -> SignalProtocolError {
     SignalProtocolError::ApplicationCallbackError("storage", Box::new(StorageError(e.to_string())))
 }
 /// True when a libsignal error came from the storage medium (do not ack, retry later).
@@ -225,6 +225,7 @@ pub struct Store<S> {
     pub pre_key: PreKeyFiles<S>,
     pub signed: SignedFiles<S>,
     pub kyber: KyberFiles<S>,
+    pub sender: crate::group::SenderKeyFiles<S>,
     st: Shared<S>,
 }
 
@@ -232,7 +233,7 @@ impl<S: Storage> Store<S> {
     fn new(st: Shared<S>, pair: IdentityKeyPair, reg: u32) -> Self {
         Self {
             session: SessionFiles(st.clone()), pre_key: PreKeyFiles(st.clone()), signed: SignedFiles(st.clone()),
-            kyber: KyberFiles(st.clone()), identity: IdentityFiles { st: st.clone(), pair, reg }, st,
+            kyber: KyberFiles(st.clone()), sender: crate::group::SenderKeyFiles(st.clone()), identity: IdentityFiles { st: st.clone(), pair, reg }, st,
         }
     }
 
@@ -316,20 +317,22 @@ pub struct Message {
     /// Receipt level 0..=2, stored in flag bits 5-6. Outgoing: 0 sent, 1 delivered, 2 read by the peer.
     /// Incoming: 0 not yet read here, 2 read (the READ receipt was sent, or the phone told us it was read).
     pub rcpt: u8,
+    /// Group threads only: the sender's ACI (16 bytes); `None` in 1:1 threads and for our own messages. Flag bit 7.
+    pub from: Option<[u8; 16]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upsert { Offer, Hangup, Sync }
 
 /// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
-/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment; bits5-6 = receipt level) | len u32 BE | body | [att len u16 BE | pointer].
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment; bits5-6 = receipt level; bit7 = group sender) | len u32 BE | body | [att len u16 BE | pointer] | [sender 16 bytes].
 pub struct MessageDb<S>(Shared<S>);
 
 impl<S: Storage> MessageDb<S> {
     pub fn new(st: Shared<S>) -> Self { Self(st) }
 
     fn path(thread: &str) -> Result<String, Error> {
-        if thread.is_empty() || thread.len() > 64 || !thread.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+        if thread.is_empty() || thread.len() > 72 || !thread.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return Err(Error::BadMessage("thread id"));
         }
         Ok(format!("msg/{thread}"))
@@ -349,7 +352,13 @@ impl<S: Storage> MessageDb<S> {
                 att = Some(a.to_vec());
                 end += 2 + l;
             }
-            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att, rcpt: r[8] >> 5 & 3 });
+            let mut from = None;
+            if r[8] & 0x80 != 0 {
+                let Some(f) = r.get(end..end + 16) else { break };
+                from = f.try_into().ok();
+                end += 16;
+            }
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att, rcpt: r[8] >> 5 & 3, from });
             r = &r[end..];
         }
         Ok(out)
@@ -358,7 +367,7 @@ impl<S: Storage> MessageDb<S> {
     /// Returns false if the message was already stored (redelivery).
     pub fn append(&mut self, thread: &str, m: &Message) -> Result<bool, Error> {
         let mut all = self.load(thread)?;
-        if all.iter().any(|x| x.ts == m.ts && x.outgoing == m.outgoing) { return Ok(false); }
+        if all.iter().any(|x| x.ts == m.ts && x.outgoing == m.outgoing && x.from == m.from) { return Ok(false); }
         let mut m = m.clone();
         if m.att.as_ref().is_some_and(|a| a.len() > MAX_POINTER) { m.att = None; }
         if m.body.len() > MAX_BODY {
@@ -376,10 +385,11 @@ impl<S: Storage> MessageDb<S> {
         let mut out = vec![];
         for m in &all[skip..] {
             out.extend_from_slice(&m.ts.to_be_bytes());
-            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8 | (m.rcpt.min(2) << 5));
+            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8 | (m.rcpt.min(2) << 5) | 0x80 * m.from.is_some() as u8);
             out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
             out.extend_from_slice(m.body.as_bytes());
             if let Some(a) = &m.att { out.extend_from_slice(&(a.len() as u16).to_be_bytes()); out.extend_from_slice(a); }
+            if let Some(f) = &m.from { out.extend_from_slice(f); }
         }
         put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))
     }
