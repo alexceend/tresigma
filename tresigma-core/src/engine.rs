@@ -76,7 +76,7 @@ pub fn redact_diag(s: &str) -> String {
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
 const MAX_HELD: usize = 16;
-const AV_CAP: usize = 512 * 1024;
+const AV_CAP: usize = 1024 * 1024; // iOS uploads 1024 px q0.95 JPEGs (docs/media-protocols.md A)
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Read receipts are only sent for messages newer than this (older ones are marked locally): no burst after an upgrade.
 const RCPT_WINDOW_MS: u64 = 3 * DAY_MS;
@@ -495,6 +495,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if !self.prof_scanned {
             self.prof_scanned = true;
             for aci in self.prof.all() {
+                // failures are retried once per session (3 tries each), not forever-marked
+                let _ = self.prof.update(&aci, |c| if c.av_failed && c.thumb.is_none() { c.av_failed = false; c.tries = 0; });
                 if self.prof.get(&aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.contains(&aci) { self.prof_todo.push_back(aci.clone()); }
                 if self.prof.get(&aci).is_some_and(|c| !c.path.is_empty() && c.thumb.is_none() && !c.av_failed) { self.av_todo.push_back(aci); }
             }
