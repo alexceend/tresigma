@@ -1411,6 +1411,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "poksho"
+version = "0.7.0"
+dependencies = [
+ "curve25519-dalek",
+ "hmac",
+ "sha2",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2167,12 +2176,14 @@ dependencies = [
  "hkdf",
  "hmac",
  "libsignal-protocol",
+ "poksho",
  "prost",
  "prost-build",
  "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2",
+ "signal-crypto",
  "tresigma-media",
  "zeroize",
 ]

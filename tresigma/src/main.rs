@@ -60,6 +60,8 @@ mod simdemo {
         use ui::backend::AttStatus::*;
         match s { Idle => "idle".into(), Busy(t) | Err(t) => t.clone(), Image(i) => format!("image {}x{}", i.w, i.h), Audio { paused, pos_ms, .. } => format!("audio paused={paused} pos={}s", pos_ms / 1000) }
     }
+    /// Receipt state of our newest message in thread 1 (Bob).
+    fn last_state(app: &App<RealBackend>) -> Option<u8> { app.be.messages(1).iter().rev().find(|m| m.from_me && !m.call).map(|m| m.state) }
     fn log(s: &str) {
         let _ = std::fs::create_dir_all(format!("{DIR}/ui"));
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(format!("{DIR}/ui/log.txt")) { let _ = writeln!(f, "{s}"); }
@@ -144,7 +146,22 @@ mod simdemo {
                 22 if app.be.messages(1).len() >= 7 && app.toast.is_none() && sf > 20 => { snap = Some("7_call_history"); stage = 23; sf = 0; }
                 23 if sf == 5 => { tap = Some((160, 210)); } // Atras
                 23 if sf == 25 => { snap = Some("8_list_call"); stage = 24; sf = 0; }
-                24 if sf == 20 => { stage = 30; sf = 0; }
+                24 if sf == 20 => { stage = 40; sf = 0; }
+                // profiles + receipts: names, photos, initials fallback, ticks, the phone's contact names
+                40 if sf == 5 => { app.be.sim_profiles(2); }
+                40 if sf > 30 && threads.first().is_some_and(|t| t.name == "Bob Simulado" && t.avatar.is_some()) && app.be.me().is_some_and(|m| m.1.is_some()) && threads.len() >= 2 => { snap = Some("profiles_1_list"); stage = 41; sf = 0; }
+                41 if sf == 5 => { tap = Some((100, 20)); }
+                41 if sf == 30 => { snap = Some("profiles_2_chat_sent"); stage = 42; sf = 0; }
+                42 if sf == 5 => { app.be.sim_profiles(0); } // Bob: delivered
+                42 if sf > 10 && last_state(&app) == Some(2) => { stage = 43; sf = 0; }
+                43 if sf == 8 => { snap = Some("profiles_3_delivered"); }
+                43 if sf == 12 => { app.be.sim_profiles(1); } // Bob: read
+                43 if sf > 20 && last_state(&app) == Some(3) => { stage = 44; sf = 0; }
+                44 if sf == 8 => { snap = Some("profiles_4_read"); stage = 46; sf = 0; }
+                46 if sf == 5 => { tap = Some((160, 210)); } // Atras
+                46 if sf == 25 => { app.be.sim_profiles(3); } // the phone's contacts sync names Bob
+                46 if sf > 40 && app.be.list_threads().first().is_some_and(|t| t.name == "Roberto (movil)") => { snap = Some("profiles_5_phone_name"); stage = 30; sf = 0; }
+                40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
                 _ => {}
             }
             if let Some(k) = press { inp.down |= k; }

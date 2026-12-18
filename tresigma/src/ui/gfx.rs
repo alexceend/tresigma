@@ -2,6 +2,7 @@
 use super::font_data::{ADV, DATA, H, OFF};
 
 pub type Rgb = [u8; 3];
+pub use tresigma_media::Rgb as Rgb2;
 pub const LINE: i32 = H as i32;
 
 pub struct Canvas<'a> { pub buf: &'a mut [u8], pub w: i32, clip: (i32, i32) }
@@ -71,6 +72,34 @@ impl<'a> Canvas<'a> {
         t.push_str("...");
         self.text(x, y, &t, c);
     }
+    /// Round profile photo (`img` scaled by nearest neighbour to `d` px) or, without one, a coloured disc with the initial of `name`.
+    pub fn avatar(&mut self, x: i32, y: i32, d: i32, img: Option<&Rgb2>, name: &str) {
+        let bg = initial_color(name);
+        for gy in 0..d {
+            for gx in 0..d {
+                let (dx, dy) = (2 * gx - (d - 1), 2 * gy - (d - 1));
+                if dx * dx + dy * dy > d * d { continue; }
+                let c = match img {
+                    Some(i) if i.w > 0 && i.h > 0 => { let (sx, sy) = ((gx * i.w as i32 / d) as usize, (gy * i.h as i32 / d) as usize); let p = (sy * i.w as usize + sx) * 3; [i.data[p], i.data[p + 1], i.data[p + 2]] }
+                    _ => bg,
+                };
+                self.fill(x + gx, y + gy, 1, 1, c);
+            }
+        }
+        if img.is_none() {
+            let ch = name.chars().find(|c| c.is_alphanumeric()).map_or('?', |c| c.to_ascii_uppercase());
+            self.text_c(x + d / 2, y + (d - LINE) / 2, &ch.to_string(), ONMINE);
+        }
+    }
+    /// Message state ticks (1 = sent, 2 = delivered, 3 = read) in a 7x5 cell per tick; returns the width used.
+    pub fn ticks(&mut self, x: i32, y: i32, state: u8, c: Rgb) -> i32 {
+        let n = if state >= 2 { 2 } else { 1 };
+        for k in 0..n {
+            let ox = x + k * 4;
+            for (dx, dy) in [(0, 2), (1, 3), (2, 4), (3, 3), (4, 2), (5, 1), (6, 0)] { self.fill(ox + dx, y + dy, 1, 2, c); }
+        }
+        7 + (n - 1) * 4
+    }
     pub fn tri(&mut self, cx: i32, cy: i32, up: bool, c: Rgb) {
         for i in 0..5 { let w = if up { 2 * i + 1 } else { 9 - 2 * i }; self.fill(cx - w / 2, cy - 2 + i, w, 1, c); }
     }
@@ -97,6 +126,12 @@ pub fn wrap(s: &str, maxw: i32) -> Vec<String> {
 
 pub fn hhmm(ts: u64) -> String { format!("{:02}:{:02}", ts / 3600 % 24, ts / 60 % 60) }
 
+/// Stable accent colour per name (Catppuccin Mocha accents).
+pub fn initial_color(name: &str) -> Rgb {
+    const P: [Rgb; 7] = [[0x89, 0xb4, 0xfa], [0xa6, 0xe3, 0xa1], [0xcb, 0xa6, 0xf7], [0xfa, 0xb3, 0x87], [0xf9, 0xe2, 0xaf], [0x94, 0xe2, 0xd5], [0xf5, 0xc2, 0xe7]];
+    P[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % P.len()]
+}
+
 // Catppuccin Mocha
 pub const BG: Rgb = [0x1e, 0x1e, 0x2e]; // base
 pub const PANEL: Rgb = [0x31, 0x32, 0x44]; // surface0
@@ -109,4 +144,5 @@ pub const ONMINE: Rgb = [0x11, 0x11, 0x1b]; // crust
 pub const THEIRS: Rgb = [0x45, 0x47, 0x5a]; // surface1
 pub const OKC: Rgb = [0xa6, 0xe3, 0xa1]; // green
 pub const WARN: Rgb = [0xf3, 0x8b, 0xa8]; // red
+pub const READ_TICK: Rgb = [0x1f, 0x7a, 0x2e]; // darker green: readable on the blue bubble
 pub const ACC: Rgb = [0xcb, 0xa6, 0xf7]; // mauve
