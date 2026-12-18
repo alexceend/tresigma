@@ -308,11 +308,11 @@ fn message_db_bounds_and_dedupe() {
     let t = Tmp::new("db");
     let store = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
     let mut db = MessageDb::new(store.shared());
-    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}"), att: None, call: None }).unwrap()); }
-    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into(), att: None, call: None }).unwrap());
+    for i in 0..250u64 { assert!(db.append(BOB, &Message { ts: i, outgoing: i % 2 == 0, body: format!("m{i}"), ..Default::default() }).unwrap()); }
+    assert!(!db.append(BOB, &Message { ts: 249, outgoing: false, body: "dup".into(), ..Default::default() }).unwrap());
     let all = db.load(BOB).unwrap();
     assert_eq!((all.len(), all[0].body.as_str(), all[199].body.as_str()), (200, "m50", "m249"));
-    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into(), att: None, call: None }).is_err());
+    assert!(db.append("../evil", &Message { ts: 1, outgoing: false, body: "x".into(), ..Default::default() }).is_err());
 }
 
 #[test]

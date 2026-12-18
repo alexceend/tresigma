@@ -4,10 +4,12 @@ use tresigma_core::attach::Kind;
 use tresigma_media::Rgb;
 
 #[derive(Clone)]
-pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32 }
+/// `avatar`: profile photo thumbnail (<= 24x24), None = coloured initials.
+pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32, pub avatar: Option<Rc<Rgb>> }
 #[derive(Clone)]
 /// `call`: a call-history line ("Llamada perdida"), drawn as a centred system line instead of a bubble.
-pub struct Msg { pub from_me: bool, pub text: String, pub ts: u64, pub call: bool, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64 }
+/// `state` (own messages): 0 = not sent yet, 1 = sent, 2 = delivered, 3 = read.
+pub struct Msg { pub state: u8, pub from_me: bool, pub text: String, pub ts: u64, pub call: bool, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64 }
 /// Attachment metadata for a bubble (no blob). `thumb` is filled once the user has opened it in this session.
 #[derive(Clone)]
 pub struct AttInfo { pub kind: Kind, pub dur_ms: u32, pub bars: Vec<u8>, pub w: u32, pub h: u32, pub thumb: Option<Rc<Rgb>> }
@@ -56,6 +58,10 @@ pub trait Backend {
     fn list_threads(&self) -> Vec<Thread>;
     fn messages(&self, thread: u32) -> Vec<Msg>;
     fn send_text(&mut self, thread: u32, text: &str);
+    /// The chat of `thread` is on screen: mark its messages read (and send READ receipts if enabled).
+    fn chat_opened(&mut self, _thread: u32) {}
+    /// Our own display name and profile photo (header), if known.
+    fn me(&self) -> Option<(String, Option<Rc<Rgb>>)> { None }
     fn status(&self) -> String;
     /// Download + decrypt + decode (or play) the attachment of message `ts`, one bounded step per `tick`.
     fn att_open(&mut self, _thread: u32, _ts: u64) {}
@@ -90,9 +96,9 @@ impl Mock {
     pub fn new() -> Self {
         let t0 = 1_766_000_000u64 / 86400 * 86400 + 9 * 3600 + 5 * 60;
         let c = |id, name: &str, un, msgs: &[(bool, &str)]| {
-            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false, att: None, ms: 0 }).collect();
+            let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { state: if *me { 3 } else { 0 }, from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false, att: None, ms: 0 }).collect();
             let l = m.last().unwrap().clone();
-            (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un }, m)
+            (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un, avatar: None }, m)
         };
         let threads = vec![
             c(1, "Mamá", 2, &[(false, "¿Ya llegaste a casa?"), (true, "Sí, mamá, hace un rato. ¡Ya cené también!"), (false, "Qué bien. Mañana te llamo con calma, que tengo que contarte lo del viaje a Cádiz."), (false, "Ah, y no olvides el cumpleaños de la abuela"), (true, "Tranquila, ya lo apunté."), (false, "Un beso fuerte, cariño. Descansa y abrígate que mañana refresca.")]),
@@ -114,7 +120,7 @@ impl Backend for Mock {
         self.now += 60;
         let now = self.now;
         if let Some(t) = self.threads.iter_mut().find(|t| t.0.id == id) {
-            t.1.push(Msg { from_me: true, text: text.into(), ts: now, call: false, att: None, ms: 0 });
+            t.1.push(Msg { state: 1, from_me: true, text: text.into(), ts: now, call: false, att: None, ms: 0 });
             t.0.last = text.into(); t.0.ts = now; t.0.unread = 0;
         }
     }

@@ -43,6 +43,14 @@ pub enum Event {
     IncomingCall { from: String, call_id: u64, ts: u64, video: bool, declined: bool, reply: Option<Vec<u8>> },
     /// A call history line in `thread` changed (missed, answered elsewhere, outgoing, stale offer).
     CallLog { thread: String, call_id: u64, state: CallState },
+    /// A profile key arrived without anything to show (a data message that only carries the key).
+    ProfileKey { aci: String, key: Vec<u8> },
+    /// DELIVERY (`level` 1) / READ (2) receipt from `thread`'s peer for `n` of our messages there.
+    Receipt { thread: String, level: u8, n: usize, ts: Vec<u64> },
+    /// Our phone read messages (sync `Read`): `n` incoming records were marked read.
+    ReadSync { n: usize },
+    /// The phone answered our contacts request: encoded `AttachmentPointer` of the (encrypted) contacts blob.
+    ContactsBlob { ptr: Vec<u8> },
     /// Something we deliberately do not handle (receipts, typing, groups, ...), with the reason.
     Ignored(&'static str),
     /// Acked but not decryptable (duplicate, no session, bad MAC...). The app may send a retry request later.
@@ -55,6 +63,8 @@ pub struct Handled {
     pub event: Event,
     /// Serialized `WebSocketMessage` to send back, if any.
     pub response: Option<Vec<u8>>,
+    /// (account, 32-byte profile key) seen in this message: the sender's own, or ours in a sync transcript.
+    pub key: Option<(String, Vec<u8>)>,
 }
 
 pub fn ack(id: u64, status: u32) -> Vec<u8> {
@@ -145,7 +155,11 @@ fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>
 }
 
 enum Parsed {
-    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>> },
+    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)> },
+    Key { aci: String, key: Vec<u8> },
+    Receipt { thread: String, level: u8, ts: Vec<u64> },
+    ReadSync { items: Vec<(String, u64)> },
+    Contacts { ptr: Vec<u8> },
     Offer { thread: String, id: u64, video: bool, ts: u64 },
     Hangup { thread: String, id: u64, ts: u64, ty: call::hangup::Type },
     CallSync { thread: String, id: u64, ts: u64, state: CallState },
@@ -156,8 +170,9 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
     let c = Content::decode(&*unpad(plain).map_err(|_| "bad padding")?).map_err(|_| "bad Content protobuf")?;
     if let Some(d) = c.data_message {
         if d.group_v2.is_some() { return Err("group message"); }
-        let (body, att) = text_and_att(&d).ok_or("data message without text")?;
-        return Ok(Parsed::Text { thread: sender.to_string(), outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att });
+        let pk = d.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (sender.to_string(), k));
+        let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("data message without text") };
+        return Ok(Parsed::Text { thread: sender.to_string(), outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk });
     }
     if let Some(cm) = c.call_message {
         // our own account's call messages (accepted/declined elsewhere) are covered by the phone's sync CallEvent
@@ -180,9 +195,11 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
         let m = sent.message.unwrap_or_default();
         if m.group_v2.is_some() { return Err("group sync transcript"); }
-        let (body, att) = text_and_att(&m).ok_or("sync transcript without text")?;
+        // in a transcript the DataMessage.profileKey is OUR key (it is our own message)
+        let pk = m.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (ctx.aci.to_string(), k));
+        let Some((body, att)) = text_and_att(&m) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("sync transcript without text") };
         let dest = svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?;
-        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts: sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att });
+        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts: sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att, pk });
     }
     if let Some(SyncMessage { call_event: Some(e), .. }) = &c.sync_message {
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
@@ -191,6 +208,19 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         let id = e.conversation_id.as_deref().ok_or("call event without conversation")?;
         let thread = svc(&std::str::from_utf8(id).ok().map(String::from), &Some(id.to_vec())).and_then(|s| aci_str(&s)).ok_or("call event for a non-ACI conversation")?;
         return Ok(Parsed::CallSync { thread, id: e.call_id.ok_or("call event without call id")?, ts: e.timestamp.unwrap_or(env_ts), state });
+    }
+    if let Some(r) = &c.receipt_message {
+        if sender == ctx.aci { return Err("receipt from our own account"); }
+        let level = match crate::proto::receipt_message::Type::try_from(r.r#type.unwrap_or(0)) { Ok(crate::proto::receipt_message::Type::Delivery) => 1, Ok(crate::proto::receipt_message::Type::Read) => 2, _ => return Err("viewed receipt") };
+        return Ok(Parsed::Receipt { thread: sender.to_string(), level, ts: r.timestamp.clone() });
+    }
+    if let Some(sm) = &c.sync_message {
+        if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
+        if !sm.read.is_empty() {
+            let items = sm.read.iter().filter_map(|r| Some((svc(&r.sender_aci, &r.sender_aci_binary).and_then(|s| aci_str(&s))?, r.timestamp?))).collect();
+            return Ok(Parsed::ReadSync { items });
+        }
+        if let Some(b) = sm.contacts.as_ref().and_then(|c| c.blob.as_ref()) { return Ok(Parsed::Contacts { ptr: b.encode_to_vec() }); }
     }
     Err(if c.sync_message.is_some() { "other sync message" } else if c.receipt_message.is_some() { "receipt" } else if c.typing_message.is_some() { "typing" } else { "unsupported content" })
 }
@@ -203,11 +233,11 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
 ) -> Result<Handled, Error> {
     let m = WebSocketMessage::decode(frame).map_err(|_| Error::Protobuf)?;
     if let Some(r) = m.response.filter(|_| m.r#type == Some(web_socket_message::Type::Response as i32)) {
-        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None });
+        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None });
     }
     let req = m.request.ok_or(Error::BadMessage("websocket frame without request"))?;
     let id = req.id.unwrap_or(0);
-    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)) });
+    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None });
     match (req.verb.as_deref(), req.path.as_deref()) {
         (Some("PUT"), Some("/api/v1/queue/empty")) => return done(Event::QueueEmpty),
         (Some("PUT"), Some("/api/v1/message")) => {}
@@ -223,11 +253,19 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain))) => match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
             Err(why) => done(Event::Ignored(why)),
-            Ok(Parsed::Text { thread, outgoing, body, ts, att }) => {
-                let message = Message { ts, outgoing, body, att, call: None };
+            Ok(Parsed::Text { thread, outgoing, body, ts, att, pk }) => {
+                let message = Message { ts, outgoing, body, att, call: None, rcpt: 0 };
                 let new = db.append(&thread, &message)?;
-                done(Event::Text { thread, sender, sender_device: dev, message, new })
+                done(Event::Text { thread, sender, sender_device: dev, message, new }).map(|mut h| { h.key = pk; h })
             }
+            Ok(Parsed::Key { aci, key }) => done(Event::ProfileKey { aci: aci.clone(), key: key.clone() }).map(|mut h| { h.key = Some((aci, key)); h }),
+            Ok(Parsed::Receipt { thread, level, ts }) => { let n = db.set_rcpt(&thread, &ts, true, level)?; done(Event::Receipt { thread, level, n, ts }) }
+            Ok(Parsed::ReadSync { items }) => {
+                let mut n = 0;
+                for (aci, ts) in items { n += db.set_rcpt(&aci, &[ts], false, 2)?; }
+                done(Event::ReadSync { n })
+            }
+            Ok(Parsed::Contacts { ptr }) => done(Event::ContactsBlob { ptr }),
             Ok(Parsed::Offer { thread, id, video, ts }) => {
                 let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 if now.saturating_sub(ts) > call::OFFER_TTL_MS {
@@ -262,7 +300,7 @@ mod tests {
     }
     #[test]
     fn attachment_only_message_is_kept_with_first_pointer() {
-        let Parsed::Text { thread, outgoing: out, body, ts, att } = interpret(&ctx(), "bob", 1, 9, att_content(None)).unwrap() else { panic!() };
+        let Parsed::Text { thread, outgoing: out, body, ts, att, .. } = interpret(&ctx(), "bob", 1, 9, att_content(None)).unwrap() else { panic!() };
         assert_eq!((thread.as_str(), out, body.as_str(), ts), ("bob", false, "", 5));
         let p = crate::attach::parse(&att.unwrap()).unwrap();
         assert_eq!((p.flags, p.attachment_identifier), (Some(1), Some(AttachmentIdentifier::CdnKey("k".into()))));
@@ -279,7 +317,7 @@ mod tests {
             for att in [None, Some(vec![9u8; 5])] {
                 for out in [false, true] {
                     ts += 1;
-                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c }).unwrap());
+                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c, rcpt: 0 }).unwrap());
                 }
             }
         }
@@ -292,11 +330,40 @@ mod tests {
         } } }
     }
     #[test]
+    fn receipt_bits_are_independent_and_old_records_still_load() {
+        use crate::call::CallState;
+        let t = crate::e2e::Tmp::new("rcptbits");
+        let st = std::rc::Rc::new(std::cell::RefCell::new(t.fs()));
+        let mut db = MessageDb::new(st.clone());
+        let mut ts = 0;
+        for c in [None, Some(CallState::Missed), Some(CallState::OutgoingMissed)] { for att in [None, Some(vec![1u8])] { for out in [false, true] { for r in 0..3u8 {
+            ts += 1;
+            assert!(db.append("t", &Message { ts, outgoing: out, body: "b".into(), att: att.clone(), call: c, rcpt: if c.is_some() { 0 } else { r } }).unwrap());
+        } } } }
+        let v = db.load("t").unwrap();
+        let mut i = 0;
+        for c in [None, Some(CallState::Missed), Some(CallState::OutgoingMissed)] { for att in [None, Some(vec![1u8])] { for out in [false, true] { for r in 0..3u8 {
+            assert_eq!((v[i].call, &v[i].att, v[i].outgoing, v[i].rcpt), (c, &att, out, if c.is_some() { 0 } else { r }), "record {i}");
+            i += 1;
+        } } } }
+        // a record written before bits 5-6 existed (flags 0x01 = outgoing text) loads as "sent"
+        let old: Vec<u8> = [&5u64.to_be_bytes()[..], &[0x01], &2u32.to_be_bytes(), b"hi"].concat();
+        st.borrow_mut().write("msg/old", &old).unwrap();
+        let m = db.load("old").unwrap();
+        assert_eq!((m[0].outgoing, m[0].rcpt, m[0].body.as_str()), (true, 0, "hi"));
+        // raising only: set_rcpt never lowers, and only touches the matching side/timestamps
+        db.append("old", &Message { ts: 5, outgoing: false, body: "same ts, incoming".into(), ..Default::default() }).unwrap();
+        assert_eq!(db.set_rcpt("old", &[5], true, 2).unwrap(), 1);
+        assert_eq!(db.set_rcpt("old", &[5], true, 1).unwrap(), 0);
+        let m = db.load("old").unwrap();
+        assert_eq!((m[0].rcpt, m[1].rcpt), (2, 0));
+    }
+    #[test]
     fn message_db_keeps_pointer() {
         let t = crate::e2e::Tmp::new("attdb");
         let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
-        assert!(db.append("t", &Message { ts: 1, outgoing: false, body: "".into(), att: Some(vec![1, 2, 3]), call: None }).unwrap());
-        db.append("t", &Message { ts: 2, outgoing: true, body: "x".into(), att: None, call: None }).unwrap();
+        assert!(db.append("t", &Message { ts: 1, outgoing: false, body: "".into(), att: Some(vec![1, 2, 3]), ..Default::default() }).unwrap());
+        db.append("t", &Message { ts: 2, outgoing: true, body: "x".into(), ..Default::default() }).unwrap();
         let v = db.load("t").unwrap();
         assert_eq!((v[0].att.clone(), v[1].att.clone(), v[1].body.as_str()), (Some(vec![1, 2, 3]), None, "x"));
     }

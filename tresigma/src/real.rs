@@ -201,9 +201,11 @@ fn backoff(fails: u32) -> Duration {
     if fails < 3 { Duration::ZERO } else { Duration::from_secs((5u64 << (fails - 3).min(8)).min(900)) }
 }
 
+/// Last-resort label: the phone's / profile name is looked up first (`RealBackend::name`).
 fn short_name(own: &str, aci: &str) -> String {
-    if aci == own { "Notas (yo)".into() } else { aci.chars().take(8).collect() } // shortcut: no contact sync, so the short ACI is the name
+    if aci == own { "Notas (yo)".into() } else { aci.chars().take(8).collect() }
 }
+fn rgb(t: &tresigma_core::profile::Thumb) -> Rc<tresigma_media::Rgb> { Rc::new(tresigma_media::Rgb { w: t.w as u16, h: t.h as u16, data: t.rgb.clone() }) }
 
 fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 
@@ -278,7 +280,13 @@ impl RealBackend {
         (v.iter().position(|x| x == aci).unwrap_or_else(|| { v.push(aci.into()); v.len() - 1 }) + 1) as u32
     }
     fn aci(&self, id: u32) -> Option<String> { self.ids.borrow().get((id as usize).wrapping_sub(1)).cloned() }
-    fn name(&self, aci: &str) -> String { short_name(&self.own, aci) }
+    fn contact(&self, aci: &str) -> Option<Rc<tresigma_core::profile::Contact>> {
+        if let Phase::Run(e) = &self.phase { e.prof.get(aci) } else { None }
+    }
+    fn name(&self, aci: &str) -> String {
+        if aci == self.own { return "Notas (yo)".into(); }
+        self.contact(aci).and_then(|c| c.display().map(String::from)).unwrap_or_else(|| short_name(&self.own, aci))
+    }
     fn unread(&self, aci: &str, last_ts: u64) -> u32 {
         let r = self.read.borrow().get(aci).copied().unwrap_or(0);
         if last_ts <= r { return 0; }
@@ -322,6 +330,21 @@ impl RealBackend {
         format!("Bob got {:?} flags {:?} cdn {:?} size {:?} dur {:?}s waveform {} uploadTs {:?}; blob {} B digest_ok {digest_ok} decrypt {:?}; plaintext {} B -> {path}",
             p.content_type, p.flags, p.cdn_number, p.size, p.audio_duration_seconds, p.audio_waveform.as_ref().map_or(0, Vec::len), p.upload_timestamp, e.net.cdn_blob(&k).map_or(0, Vec::len), r.is_ok(), blob.len())
     }
+
+    /// Scripted profile/receipt events: 0 = Bob delivered our last message, 1 = Bob read it, 2 = our phone wrote to an unknown contact
+    /// (no profile: initials), 3 = the phone's contacts sync names Bob.
+    pub fn sim_profiles(&mut self, what: u8) {
+        use tresigma_core::sim_net::{now_ms as sim_now, BOB_ACI};
+        let Phase::Run(e) = &mut self.phase else { return };
+        let last = e.db.load(BOB_ACI).unwrap_or_default().iter().rev().find(|m| m.outgoing && m.call.is_none()).map(|m| m.ts);
+        match (what, last) {
+            (0, Some(t)) => e.net.push_bob_receipt(false, vec![t], Duration::ZERO),
+            (1, Some(t)) => e.net.push_bob_receipt(true, vec![t], Duration::ZERO),
+            (2, _) => e.net.push_phone_sent("cccccccc-3333-4333-8333-666666666666", "Nos vemos el sabado", sim_now() - 3 * 86_400_000, Duration::ZERO),
+            (3, _) => e.net.push_phone_contacts(&[(BOB_ACI, "Roberto (movil)"), ("cccccccc-3333-4333-8333-666666666666", "Carla")], Duration::ZERO),
+            _ => {}
+        }
+    }
 }
 
 impl Backend for RealBackend {
@@ -361,7 +384,7 @@ impl Backend for RealBackend {
     }
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), last: if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), last: if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
         }).collect()
     }
     fn messages(&self, id: u32) -> Vec<Msg> {
@@ -373,9 +396,9 @@ impl Backend for RealBackend {
                 kind: attach::kind(&p), dur_ms: attach::dur_ms(&p), bars: attach::bars(p.audio_waveform.as_deref().unwrap_or(&[]), 40),
                 w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(),
             });
-            Msg { from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts }
+            Msg { state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts }
         })
-            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2 }))
+            .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2 }))
             .collect()
     }
     fn send_text(&mut self, id: u32, text: &str) {
@@ -383,6 +406,14 @@ impl Backend for RealBackend {
         self.last_ts = now_ms().max(self.last_ts + 1);
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
+    }
+    fn chat_opened(&mut self, id: u32) {
+        let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        e.mark_read(&aci);
+    }
+    fn me(&self) -> Option<(String, Option<Rc<tresigma_media::Rgb>>)> {
+        let c = self.contact(&self.own)?;
+        Some((c.display().unwrap_or("Yo").to_string(), c.thumb.as_ref().map(rgb)))
     }
     fn att_open(&mut self, id: u32, ts: u64) {
         if self.voice.busy() { return; } // the CDN socket is in use by the upload
@@ -442,7 +473,7 @@ impl Backend for RealBackend {
                         Notice::Changed => changed = true,
                         Notice::Sent(ts) => { self.pending.retain(|p| p.2 != ts); self.err = None; }
                         Notice::IncomingCall { from, video, declined, .. } => {
-                            let who = short_name(&self.own, &from);
+                            let who = self.name(&from);
                             self.toasts.push(format!("{} de {who}{}", if video { "Videollamada entrante" } else { "Llamada entrante" }, if declined { " - rechazada automaticamente" } else { " - suena en tu movil" }));
                             changed = true;
                         }

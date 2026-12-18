@@ -88,12 +88,12 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
-fn put<S: Storage>(s: &Shared<S>, p: &str, d: &[u8]) -> io::Result<()> {
+pub(crate) fn put<S: Storage>(s: &Shared<S>, p: &str, d: &[u8]) -> io::Result<()> {
     let (mut s, t) = (s.borrow_mut(), format!("{p}.tmp"));
     s.write(&t, d)?;
     s.rename(&t, p)
 }
-fn get<S: Storage>(s: &Shared<S>, p: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn get<S: Storage>(s: &Shared<S>, p: &str) -> io::Result<Option<Vec<u8>>> {
     s.borrow().read(p)
 }
 #[derive(Debug)]
@@ -302,7 +302,7 @@ impl<S: Storage> Store<S> {
 
 // ---- message DB -------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Message {
     /// Sender-side timestamp in ms; with `outgoing` it identifies the message (dedupe key).
     pub ts: u64,
@@ -313,13 +313,16 @@ pub struct Message {
     pub call: Option<crate::call::CallState>,
     /// Encoded `AttachmentPointer` (metadata only; the blob is never stored).
     pub att: Option<Vec<u8>>,
+    /// Receipt level 0..=2, stored in flag bits 5-6. Outgoing: 0 sent, 1 delivered, 2 read by the peer.
+    /// Incoming: 0 not yet read here, 2 read (the READ receipt was sent, or the phone told us it was read).
+    pub rcpt: u8,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upsert { Offer, Hangup, Sync }
 
 /// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
-/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment) | len u32 BE | body | [att len u16 BE | pointer].
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment; bits5-6 = receipt level) | len u32 BE | body | [att len u16 BE | pointer].
 pub struct MessageDb<S>(Shared<S>);
 
 impl<S: Storage> MessageDb<S> {
@@ -346,7 +349,7 @@ impl<S: Storage> MessageDb<S> {
                 att = Some(a.to_vec());
                 end += 2 + l;
             }
-            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att });
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att, rcpt: r[8] >> 5 & 3 });
             r = &r[end..];
         }
         Ok(out)
@@ -373,7 +376,7 @@ impl<S: Storage> MessageDb<S> {
         let mut out = vec![];
         for m in &all[skip..] {
             out.extend_from_slice(&m.ts.to_be_bytes());
-            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8);
+            out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8 | (m.rcpt.min(2) << 5));
             out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
             out.extend_from_slice(m.body.as_bytes());
             if let Some(a) = &m.att { out.extend_from_slice(&(a.len() as u16).to_be_bytes()); out.extend_from_slice(a); }
@@ -392,10 +395,20 @@ impl<S: Storage> MessageDb<S> {
             (Some(m), Upsert::Hangup) if m.call == Some(Ringing) => m.call = Some(state),
             (Some(_), _) => return Ok(false),
             (None, Upsert::Hangup) => return Ok(false), // hangup for a call we never saw an offer for
-            (None, _) => all.push(Message { ts, outgoing: state.outgoing(), body: key, call: Some(state), att: None }),
+            (None, _) => all.push(Message { ts, outgoing: state.outgoing(), body: key, call: Some(state), ..Default::default() }),
         }
         self.save(thread, &all)?;
         Ok(true)
+    }
+
+    /// Raise the receipt level of the messages `ts` in `thread` (never lowers it). `outgoing` selects which side of the thread
+    /// the timestamps belong to. Returns how many records changed.
+    pub fn set_rcpt(&mut self, thread: &str, ts: &[u64], outgoing: bool, level: u8) -> Result<usize, Error> {
+        let mut all = self.load(thread)?;
+        let mut n = 0;
+        for m in all.iter_mut().filter(|m| m.call.is_none() && m.outgoing == outgoing && ts.contains(&m.ts) && m.rcpt < level.min(2)) { m.rcpt = level.min(2); n += 1; }
+        if n > 0 { self.save(thread, &all)?; }
+        Ok(n)
     }
 
     /// Conversations, most recently active first: (thread id, last message).

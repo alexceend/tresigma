@@ -68,7 +68,7 @@ impl Lk {
     fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
-struct Chat { id: u32, name: String, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+struct Chat { id: u32, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
 /// (width, height) of the media row inside a bubble.
 fn media_size(a: &AttInfo) -> (i32, i32) {
@@ -121,11 +121,12 @@ impl<B: Backend> App<B> {
 
     fn open_chat(&mut self) {
         let Some(t) = self.threads.get(self.sel) else { return };
+        self.be.chat_opened(t.id);
         let msgs = self.be.messages(t.id);
         let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
         let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
         let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
-        self.chat = Some(Chat { id: t.id, name: t.name.clone(), msgs, lines, scroll: 0, sel });
+        self.chat = Some(Chat { id: t.id, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
@@ -382,6 +383,7 @@ impl<B: Backend> App<B> {
         top.clear(BG);
         top.fill(0, 0, 400, 22, PANEL);
         top.blit(4, 2, 18, 18, LOGO); top.text(26, 3, "tresigma", ACC);
+        if let Some((name, img)) = self.be.me() { top.avatar(26 + Canvas::width("tresigma") + 8, 2, 18, img.as_deref(), &name); }
         let st = self.be.status();
         let w = Canvas::width(&st).min(250);
         top.text_fit(392 - w, 3, &st, 250, DIM);
@@ -389,7 +391,8 @@ impl<B: Backend> App<B> {
         for (k, t) in self.threads.iter().enumerate().skip(first).take(TOP_ROWS) {
             let y = 24 + (k - first) as i32 * TOP_ROW;
             if k == self.sel { top.rrect(2, y, 396, TOP_ROW - 2, SEL); }
-            top.text_fit(10, y + 4, &t.name, 130, FG);
+            top.avatar(6, y + 1, 22, t.avatar.as_deref(), &t.name);
+            top.text_fit(34, y + 4, &t.name, 106, FG);
             top.text_fit(146, y + 4, &t.last, 190, if k == self.sel { FG } else { DIM });
             top.text(344, y + 4, &hhmm(t.ts), if k == self.sel { FG } else { DIM });
             if t.unread > 0 { top.rrect(380, y + 5, 16, 16, OKC); top.text_c(388, y + 5, &t.unread.to_string(), BG); }
@@ -406,8 +409,9 @@ impl<B: Backend> App<B> {
             let y = (k - first) as i32 * LIST_ROW;
             let pressed = inr((0, y, 288, LIST_ROW), self.touch);
             bot.rrect(2, y + 2, 284, LIST_ROW - 4, if pressed { SEL } else if k == self.sel { ROWSEL } else { PANEL });
-            bot.text_fit(10, y + 6, &t.name, 200, FG);
-            bot.text_fit(10, y + 24, &t.last, 230, DIM);
+            bot.avatar(8, y + 11, 24, t.avatar.as_deref(), &t.name);
+            bot.text_fit(40, y + 6, &t.name, 170, FG);
+            bot.text_fit(40, y + 24, &t.last, 196, DIM);
             bot.text(236, y + 6, &hhmm(t.ts), DIM);
             if t.unread > 0 { bot.rrect(260, y + 22, 20, 18, OKC); bot.text_c(270, y + 23, &t.unread.to_string(), BG); }
         }
@@ -437,17 +441,20 @@ impl<B: Backend> App<B> {
                 top.text(x + 10, y + (h - LINE) / 2, &t, if m.text.contains("perdida") || m.text.contains("rechazada") { WARN } else { DIM });
                 continue;
             }
-            let tw = Canvas::width(&hhmm(m.ts));
+            let tw = Canvas::width(&hhmm(m.ts)) + if m.from_me && m.state > 0 { 16 } else { 0 }; // + room for the ticks
             let mw = m.att.as_ref().map_or(0, |a| media_size(a).0);
             let w = lines.iter().map(|l| Canvas::width(l)).max().unwrap_or(0).max(tw).max(mw) + 16;
             let x = if m.from_me { 400 - 14 - w } else { 8 };
-            if c.sel == Some(i) { top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); }
+            if c.sel == Some(i) { top.rrect(x - 4, y - 4, w + 8, h + 8, FG); top.rrect(x - 2, y - 2, w + 4, h + 4, ACC); } // 4 px two-tone ring: unmistakable on any bubble
             top.rrect(x, y, w, h, if m.from_me { MINE } else { THEIRS });
             let tc = if m.from_me { ONMINE } else { FG };
             let mh = m.att.as_ref().map_or(0, |a| media_size(a).1);
             if let Some(a) = &m.att { Self::draw_media(top, x + 8, y + 3, a, m.ms, &st, m.from_me); }
             for (i, l) in lines.iter().enumerate() { top.text(x + 8, y + 3 + mh + i as i32 * LINE, l, tc); }
-            top.text(x + w - 8 - tw, y + h - 17, &hhmm(m.ts), if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
+            let tm = hhmm(m.ts);
+            let tx = x + w - 8 - Canvas::width(&tm);
+            top.text(tx, y + h - 17, &tm, if m.from_me { [0x45, 0x47, 0x5a] } else { DIM });
+            if m.from_me && m.state > 0 { top.ticks(tx - 4 - if m.state >= 2 { 11 } else { 7 }, y + h - 14, m.state, if m.state >= 3 { READ_TICK } else { [0x45, 0x47, 0x5a] }); }
         }
         let tot = Self::total_h(c);
         if tot > 214 { // scrollbar
@@ -457,7 +464,8 @@ impl<B: Backend> App<B> {
         }
         top.set_clip(0, 240);
         top.fill(0, 0, 400, 22, PANEL);
-        top.text(8, 3, &c.name, FG);
+        top.avatar(6, 2, 18, c.avatar.as_deref(), &c.name);
+        top.text(30, 3, &c.name, FG);
         let (hdr, col) = match &st {
             AttStatus::Busy(s) => (s.clone(), ACC),
             AttStatus::Err(s) => (s.clone(), [0xf3, 0x8b, 0xa8]),

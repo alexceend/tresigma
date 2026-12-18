@@ -23,7 +23,11 @@ pub struct Account {
     pub aci_identity: String,
     pub aci_signed_pre_key: String,
     pub aci_kyber_last_resort: String,
-    // Not persisted on purpose: the AEP, the profile key and all PNI private material (identity, signed pre-key,
+    /// Our own 32-byte profile key (base64), from the ProvisionMessage at link time: needed to show our own name/photo.
+    /// Absent for devices linked before this field existed (a re-link restores it; the phone's sent transcripts also carry it).
+    #[serde(default)]
+    pub profile_key: Option<String>,
+    // Not persisted on purpose: the AEP and all PNI private material (identity, signed pre-key,
     // Kyber last-resort) are never read by the app. Older account.json files that still carry those fields load
     // fine (serde ignores unknown fields), but nothing rewrites an existing file (save_account refuses to overwrite),
     // so only newly linked devices stop storing them. Receiving PNI-addressed messages would need a relink: only the ACI store exists today.
@@ -159,6 +163,7 @@ pub fn complete_link<R: rand::Rng + rand::CryptoRng>(
         aci_identity: b(&aci_id.serialize()),
         aci_signed_pre_key: b(&keys.aci_signed.serialize()?),
         aci_kyber_last_resort: b(&keys.aci_kyber.serialize()?),
+        profile_key: m.profile_key.as_ref().filter(|k| k.len() == 32).map(|k| b(k)),
     })
 }
 
@@ -174,7 +179,9 @@ mod tests {
         let a = Account::from_json(old).unwrap();
         assert_eq!((a.aci.as_str(), a.device_id, a.registration_id), ("a", 2, 5));
         let out = String::from_utf8(a.to_json().to_vec()).unwrap(); // a re-serialised Account (a new link) has none of them
-        for gone in ["account_entropy_pool", "profile_key", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
+        assert_eq!(a.profile_key.as_deref(), Some("cGs=")); // the profile key is kept again (our own name/photo)
+        assert!(Account::from_json(br#"{"number":null,"aci":"a","pni":"p","device_id":2,"password":"pw","registration_id":5,"aci_identity":"i","aci_signed_pre_key":"s","aci_kyber_last_resort":"k"}"#).unwrap().profile_key.is_none());
+        for gone in ["account_entropy_pool", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
             assert!(!out.contains(gone), "{gone} still persisted");
         }
     }
