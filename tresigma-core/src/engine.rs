@@ -279,6 +279,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 match h.event {
                     Event::Text { new: true, thread, message, .. } => {
                         n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; }
+                        self.name_from_contacts(&thread);
                         if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&thread, RCPT_DELIVERY, message.ts); }
                     }
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
@@ -342,7 +343,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn request_contacts(&mut self) {
         let last = crate::store::get(&self.store.shared(), "sync_req").ok().flatten().and_then(|b| <[u8; 8]>::try_from(b).ok()).map_or(0, u64::from_be_bytes);
         let now = now_ms();
-        if now.saturating_sub(last) < DAY_MS { return; }
+        // once a day, but also whenever we have never kept the contact names (`cn`): older installs only stored them for existing threads
+        let have_cn = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some();
+        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 3_600_000 } { return; } // hourly until the phone has answered once
         let req = proto::sync_message::Request { r#type: Some(proto::sync_message::request::Type::Contacts as i32) };
         let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
@@ -415,11 +418,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
     }
 
+    /// Give `aci` the phone's contact name from the last contacts sync (file `cn`, one `aci<TAB>name` per line) if it has none yet.
+    pub(crate) fn name_from_contacts(&mut self, aci: &str) {
+        if self.prof.get(aci).is_some_and(|c| !c.phone.is_empty()) { return; }
+        let Some(b) = crate::store::get(&self.store.shared(), "cn").ok().flatten() else { return };
+        let Some(name) = String::from_utf8_lossy(&b).lines().find_map(|l| l.split_once('\t').filter(|(a, _)| *a == aci).map(|(_, n)| n.to_string())) else { return };
+        if self.prof.update(aci, |c| c.phone = name).unwrap_or(false) { self.pstat[7] += 1; }
+    }
+
     /// Parse the contacts-sync stream (varint length | ContactDetails | avatar bytes)* and keep the phone's name for every
     /// contact we have a conversation with. Returns how many names changed.
     fn apply_contacts(&mut self, b: &[u8]) -> usize {
         let threads: Vec<String> = self.store.shared().borrow().list("msg").unwrap_or_default();
-        let (mut r, mut changed, mut seen) = (b, 0, 0);
+        let (mut r, mut changed, mut seen, mut all, mut named) = (b, 0, 0, String::new(), 0);
         while !r.is_empty() && seen < 5000 {
             seen += 1;
             let Ok(len) = prost::decode_length_delimiter(r) else { break };
@@ -430,9 +441,14 @@ impl<S: Storage, N: Net> Engine<S, N> {
             r = r.get(d.avatar.as_ref().and_then(|a| a.length).unwrap_or(0) as usize..).unwrap_or(&[]);
             let aci = d.aci.clone().map(|a| a.to_lowercase()).or_else(|| d.aci_binary.as_deref().and_then(uuid_string));
             let (Some(aci), Some(name)) = (aci, d.name.filter(|n| !n.is_empty())) else { continue };
+            named += 1;
+            let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+            if all.len() < 400_000 { all += &format!("{aci}\t{name}\n"); } // every contact, so a NEW conversation gets its name at its first message
             if !threads.contains(&aci) { continue; }
-            if self.prof.update(&aci, |c| c.phone = name.chars().take(60).collect()).unwrap_or(false) { changed += 1; self.pstat[7] += 1; }
+            if self.prof.update(&aci, |c| c.phone = name).unwrap_or(false) { changed += 1; self.pstat[7] += 1; }
         }
+        self.last_ev = format!("contacts total={seen} named={named} applied={changed}");
+        if !all.is_empty() { let _ = crate::store::put(&self.store.shared(), "cn", all.as_bytes()); }
         changed
     }
 

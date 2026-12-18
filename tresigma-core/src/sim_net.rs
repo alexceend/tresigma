@@ -841,6 +841,9 @@ mod tests {
         let b = e.prof.get(BOB_ACI).unwrap();
         assert_eq!(b.display(), Some("Roberto (móvil)"));
         assert!(e.prof.get("dddddddd-0000-4000-8000-000000000000").is_none());
+        // ...but it is remembered: when that contact later writes for the first time it gets the phone's name at once
+        e.name_from_contacts("dddddddd-0000-4000-8000-000000000000");
+        assert_eq!(e.prof.get("dddddddd-0000-4000-8000-000000000000").unwrap().phone, "Nadie");
     }
 
     #[derive(Default)]
