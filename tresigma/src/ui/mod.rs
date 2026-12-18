@@ -5,6 +5,7 @@ pub mod backend;
 mod font_data;
 pub mod gfx;
 mod kbd;
+pub mod about;
 mod voice;
 
 use tresigma_core::store::TrustState;
@@ -25,7 +26,7 @@ pub struct Input { pub down: KeyPad, pub held: KeyPad, pub touch: Option<(i32, i
 impl Input { fn any(&self) -> bool { !self.down.is_empty() || !self.held.is_empty() || self.touch.is_some() } }
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Scr { Link, List, Chat, Viewer, Rec, Safety }
+pub enum Scr { Link, List, Chat, Viewer, Rec, Safety, About }
 
 type R4 = (i32, i32, i32, i32);
 fn inr(r: R4, t: Option<(i32, i32)>) -> bool { t.is_some_and(|(x, y)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) }
@@ -41,6 +42,10 @@ const R_SEND: R4 = (4, 84, 100, 40);
 const R_WRITE: R4 = (108, 84, 100, 40);
 const R_SEC: R4 = (212, 84, 104, 40);
 const R_SAFE_OK: R4 = (4, 20, 312, 60);
+const R_SAFE_BLOCK: R4 = (4, 136, 312, 44);
+const R_ABOUT_UP: R4 = (4, 20, 152, 70);
+const R_ABOUT_DN: R4 = (164, 20, 152, 70);
+const R_ABOUT_BACK: R4 = (4, 190, 312, 40);
 const R_SAFE_BACK: R4 = (4, 190, 312, 40);
 const R_ATT: R4 = (4, 134, 152, 40);
 const R_NXT: R4 = (164, 134, 152, 40);
@@ -72,7 +77,7 @@ impl Lk {
     fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
-struct Chat { id: u32, timer: u32, group: bool, trust: tresigma_core::store::TrustState, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+struct Chat { id: u32, timer: u32, group: bool, blocked: bool, trust: tresigma_core::store::TrustState, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
 /// (width, height) of the media row inside a bubble.
 /// Two little heads: marks a group in the conversation list, drawn over the avatar's bottom-right corner.
@@ -134,13 +139,15 @@ pub struct App<B: Backend> {
     safety_work: bool,
     /// Last time the open chat was rebuilt for its countdowns.
     cd_last: Instant,
+    /// About screen: first visible line.
+    about_top: usize,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now() };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now(), about_top: 0 };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -162,13 +169,14 @@ impl<B: Backend> App<B> {
         let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
         let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
         let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
-        self.chat = Some(Chat { id: t.id, timer: t.timer, group: t.group, trust: t.trust, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
+        self.chat = Some(Chat { id: t.id, timer: t.timer, group: t.group, blocked: t.blocked, trust: t.trust, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
         let Some(c) = &self.chat else { return };
         let text = self.draft.trim().to_string();
         if text.is_empty() || c.group { return; } // groups are read-only
+        if c.blocked { self.typing = false; self.toast = Some(("Contacto bloqueado: desbloquealo en Seguridad para escribirle".into(), TOAST_FRAMES)); return; }
         if c.trust == TrustState::Changed { self.typing = false; self.toast = Some(("Clave de seguridad cambiada: aprueba o verifica antes de enviar".into(), TOAST_FRAMES)); return; }
         self.be.send_text(c.id, &text);
         self.draft.clear();
@@ -196,7 +204,42 @@ impl<B: Backend> App<B> {
             self.scr = Scr::Safety;
             self.dirty = 2;
         }
+        if inp.down.contains(KeyPad::X) || (inp.tdown && inr(R_SAFE_BLOCK, inp.touch)) {
+            let b = self.chat.as_ref().is_some_and(|c| c.blocked);
+            self.be.set_blocked(id, !b);
+            self.threads = self.be.list_threads();
+            self.open_chat_by_id();
+            self.scr = Scr::Safety;
+            self.dirty = 2;
+        }
         if inp.down.contains(KeyPad::B) || (inp.tdown && inr(R_SAFE_BACK, inp.touch)) { self.safety = None; self.scr = Scr::Chat; self.dirty = 2; }
+    }
+    const ABOUT_LINES: usize = 11;
+    fn update_about(&mut self, inp: &Input) {
+        let n = about::body(384).len();
+        let max = n.saturating_sub(Self::ABOUT_LINES);
+        let (d, t) = (&inp.down, inp.touch);
+        if d.contains(KeyPad::DPAD_DOWN) || (inp.tdown && inr(R_ABOUT_DN, t)) { self.about_top = (self.about_top + 3).min(max); }
+        if d.contains(KeyPad::DPAD_UP) || (inp.tdown && inr(R_ABOUT_UP, t)) { self.about_top = self.about_top.saturating_sub(3); }
+        if d.contains(KeyPad::R) { self.about_top = (self.about_top + Self::ABOUT_LINES).min(max); }
+        if d.contains(KeyPad::L) { self.about_top = self.about_top.saturating_sub(Self::ABOUT_LINES); }
+        if d.contains(KeyPad::B) || (inp.tdown && inr(R_ABOUT_BACK, t)) { self.scr = Scr::List; }
+        self.dirty = 2;
+    }
+    fn draw_about(&self, top: &mut Canvas, bot: &mut Canvas) {
+        top.clear(BG);
+        top.fill(0, 0, 400, 22, PANEL);
+        top.blit(4, 2, 18, 18, LOGO); top.text(26, 3, &about::title(), ACC);
+        let lines = about::body(384);
+        for (i, l) in lines.iter().skip(self.about_top).take(Self::ABOUT_LINES).enumerate() { top.text(8, 28 + i as i32 * LINE, l, if self.about_top + i < 3 { WARN } else { FG }); }
+        let (a, b) = (self.about_top + 1, (self.about_top + Self::ABOUT_LINES).min(lines.len()));
+        top.text(300, 3, &format!("{a}-{b}/{}", lines.len()), DIM);
+        bot.clear(BG);
+        for (rc, l) in [(R_ABOUT_UP, "Subir"), (R_ABOUT_DN, "Bajar"), (R_ABOUT_BACK, "Atras (B)")] {
+            bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
+            bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, l, FG);
+        }
+        for (i, l) in wrap("D-pad / L / R: desplazar. Licencia AGPL-3.0-or-later; la fuente esta en la URL de arriba.", 300).iter().enumerate() { bot.text(10, 108 + i as i32 * LINE, l, DIM); }
     }
     fn open_chat_by_id(&mut self) {
         let Some(id) = self.chat.as_ref().map(|c| c.id) else { return };
@@ -353,9 +396,11 @@ impl<B: Backend> App<B> {
                     }
                 }
                 if d.contains(KeyPad::A) { self.open_chat(); }
+                if d.contains(KeyPad::SELECT) { self.about_top = 0; self.scr = Scr::About; self.dirty = 2; }
             }
             Scr::Rec => self.update_rec(inp),
             Scr::Safety => self.update_safety(inp),
+            Scr::About => self.update_about(inp),
             Scr::Chat if self.typing => {
                 match self.kbd.handle(inp, &mut self.draft) { KbdEv::Send => self.send(), KbdEv::Close => self.typing = false, KbdEv::None => {} }
             }
@@ -370,7 +415,7 @@ impl<B: Backend> App<B> {
                 let ro = self.chat.as_ref().is_some_and(|c| c.group); // group chats are read-only
                 if !ro && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
                 let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
-                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { if changed { self.enter_safety(); } else { self.typing = true; } }
+                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { if changed || self.chat.as_ref().is_some_and(|c| c.blocked) { self.enter_safety(); } else { self.typing = true; } }
                 if !ro && inp.tdown && inr(R_SEND, t) {
                     if changed { // "Aprobar": accept the new key and go on
                         if let Some(id) = self.chat.as_ref().map(|c| c.id) { self.be.approve_key(id); self.threads = self.be.list_threads(); self.open_chat_by_id(); }
@@ -422,6 +467,7 @@ impl<B: Backend> App<B> {
             Scr::Viewer => self.draw_viewer(top, bot),
             Scr::Rec => self.draw_rec(top, bot),
             Scr::Safety => self.draw_safety(top, bot),
+            Scr::About => self.draw_about(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
         if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }
@@ -473,12 +519,13 @@ impl<B: Backend> App<B> {
             if t.group { group_badge(top, 20, y + 14); } else if t.trust == TrustState::Changed { key_badge(top, 20, y + 14); }
             top.text_fit(34, y + 4, &t.name, 106, FG);
             top.text_fit(146, y + 4, &t.last, 190, if k == self.sel { FG } else { DIM });
-            top.text(344, y + 4, &hhmm(t.ts), if k == self.sel { FG } else { DIM });
+            if t.blocked { top.text(344, y + 4, "bloq.", WARN); } else { top.text(344, y + 4, &hhmm(t.ts), if k == self.sel { FG } else { DIM }); }
             if t.unread > 0 { top.rrect(380, y + 5, 16, 16, OKC); top.text_c(388, y + 5, &t.unread.to_string(), BG); }
         }
         top.fill(0, 184, 400, 1, DIM);
         if let Some(t) = self.threads.get(self.sel) {
             top.text(8, 188, &t.name, ACC);
+            top.text(392 - Canvas::width("SELECT: acerca de"), 188, "SELECT: acerca de", DIM);
             for (i, l) in wrap(&t.last, 384).iter().take(2).enumerate() { top.text(8, 205 + i as i32 * LINE, l, FG); }
         }
 
@@ -590,11 +637,13 @@ impl<B: Backend> App<B> {
         for (i, l) in wrap(help, 384).iter().enumerate() { top.text(8, 154 + i as i32 * LINE, l, DIM); }
         bot.clear(BG);
         let (lab, col) = match c.trust { TrustState::Changed => ("Aprobar clave nueva (A)", WARN), TrustState::Unverified => ("Marcar como verificado (A)", OKC), TrustState::Verified => ("Quitar verificacion (A)", FG) };
-        for (rc, l, cl) in [(R_SAFE_OK, lab, col), (R_SAFE_BACK, "Atras (B)", FG)] {
+        let (blab, bcol) = if c.blocked { ("Desbloquear contacto (X)", OKC) } else { ("Bloquear contacto (X)", WARN) };
+        for (rc, l, cl) in [(R_SAFE_OK, lab, col), (R_SAFE_BLOCK, blab, bcol), (R_SAFE_BACK, "Atras (B)", FG)] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, l, cl);
         }
-        if c.trust == TrustState::Changed { for (i, l) in wrap("Hasta que apruebes la clave nueva no se envia nada a este contacto.", 300).iter().enumerate() { bot.text(10, 96 + i as i32 * LINE, l, DIM); } }
+        if c.blocked { for (i, l) in wrap("Bloqueado: se descartan sus mensajes (sin avisos ni recibos) y no se le envia nada. El bloqueo es solo de este dispositivo.", 300).iter().enumerate() { bot.text(10, 84 + i as i32 * LINE, l, WARN); } }
+        else if c.trust == TrustState::Changed { for (i, l) in wrap("Hasta que apruebes la clave nueva no se envia nada a este contacto.", 300).iter().enumerate() { bot.text(10, 96 + i as i32 * LINE, l, DIM); } }
     }
 
     /// Media row of a bubble at (x, y): thumbnail/placeholder for images, play button + waveform + duration for voice notes.
@@ -652,11 +701,15 @@ impl<B: Backend> App<B> {
         let lines = wrap(&self.draft, 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { bot.text(12, 10 + i as i32 * LINE, l, FG); }
         let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
-        if changed {
+        let blocked = self.chat.as_ref().is_some_and(|c| c.blocked);
+        if blocked {
+            bot.rrect(r.0, r.1, r.2, r.3, PANEL);
+            for (i, l) in wrap("Contacto bloqueado: no recibes ni envias mensajes. Desbloquealo en Seguridad.", 296).iter().enumerate() { bot.text(12, 10 + i as i32 * LINE, l, WARN); }
+        } else if changed {
             bot.rrect(r.0, r.1, r.2, r.3, PANEL);
             for (i, l) in wrap("La clave de seguridad de este contacto cambio. Aprueba o verifica el numero antes de enviar.", 296).iter().enumerate() { bot.text(12, 10 + i as i32 * LINE, l, WARN); }
         }
-        let ok = !ro && !changed && !self.draft.trim().is_empty();
+        let ok = !ro && !changed && !blocked && !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
         for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, if ro { DIM } else { FG }), (R_SEC, "Seguridad", if ro { DIM } else { FG }), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if ro { DIM } else { FG })] {

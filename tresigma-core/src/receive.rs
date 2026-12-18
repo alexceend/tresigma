@@ -332,6 +332,8 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain, number))) => {
+            // after decrypt (the ratchet must advance) but before anything is stored, acked as usual; no receipts, no profile key, no number
+            if sender != ctx.aci && store.is_blocked(&sender) { return done(Event::Ignored("blocked")); }
             if let Some(n) = number.filter(|_| sender != ctx.aci) { *num = Some((sender.clone(), n)); }
             if sender != ctx.aci {
                 if let (Some(b), Ok(d)) = (skdm_bytes(&plain), crate::device_id(dev)) {

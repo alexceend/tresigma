@@ -6,7 +6,7 @@ use tresigma_media::Rgb;
 #[derive(Clone)]
 /// `avatar`: profile photo thumbnail (<= 24x24), None = coloured initials.
 /// `group`: a Signal group (receive-only for now: the chat is read-only).
-pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32, pub avatar: Option<Rc<Rgb>>, pub group: bool, /** safety-number state of a 1:1 contact */ pub trust: tresigma_core::store::TrustState, /** disappearing-messages timer of the conversation in seconds, 0 = off */ pub timer: u32 }
+pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64, pub unread: u32, pub avatar: Option<Rc<Rgb>>, pub group: bool, /** safety-number state of a 1:1 contact */ pub trust: tresigma_core::store::TrustState, /** disappearing-messages timer of the conversation in seconds, 0 = off */ pub timer: u32, /** blocked by the user or the phone: incoming messages are dropped */ pub blocked: bool }
 #[derive(Clone)]
 /// `call`: a call-history line ("Llamada perdida"), drawn as a centred system line instead of a bubble.
 /// `state` (own messages): 0 = not sent yet, 1 = sent, 2 = delivered, 3 = read.
@@ -64,6 +64,8 @@ pub trait Backend {
     fn safety_number(&self, _thread: u32) -> Option<String> { None }
     /// Accept the contact's new identity key (sending is blocked until then).
     fn approve_key(&mut self, _thread: u32) {}
+    /// Block (`true`) / unblock the 1:1 `thread` on this device: its incoming messages are dropped after decrypt, nothing is sent to it.
+    fn set_blocked(&mut self, _thread: u32, _b: bool) {}
     /// The user compared the safety numbers (`true`) or withdraws that (`false`).
     fn set_verified(&mut self, _thread: u32, _v: bool) {}
     /// The chat of `thread` is on screen: mark its messages read (and send READ receipts if enabled).
@@ -106,7 +108,7 @@ impl Mock {
         let c = |id, name: &str, un, msgs: &[(bool, &str)]| {
             let m: Vec<Msg> = msgs.iter().enumerate().map(|(i, (me, t))| Msg { exp: None, state: if *me { 3 } else { 0 }, from_me: *me, text: t.to_string(), ts: t0 + i as u64 * 97 + id as u64 * 600, call: false, att: None, ms: 0, who: String::new() }).collect();
             let l = m.last().unwrap().clone();
-            (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un, avatar: None, group: name.starts_with("Grupo"), trust: tresigma_core::store::TrustState::Unverified, timer: 0 }, m)
+            (Thread { id, name: name.into(), last: l.text, ts: l.ts, unread: un, avatar: None, group: name.starts_with("Grupo"), trust: tresigma_core::store::TrustState::Unverified, timer: 0, blocked: false }, m)
         };
         let threads = vec![
             c(1, "Mamá", 2, &[(false, "¿Ya llegaste a casa?"), (true, "Sí, mamá, hace un rato. ¡Ya cené también!"), (false, "Qué bien. Mañana te llamo con calma, que tengo que contarte lo del viaje a Cádiz."), (false, "Ah, y no olvides el cumpleaños de la abuela"), (true, "Tranquila, ya lo apunté."), (false, "Un beso fuerte, cariño. Descansa y abrígate que mañana refresca.")]),

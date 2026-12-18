@@ -13,15 +13,15 @@ codigo fuente completo correspondiente al binario debe ofrecerse a quien lo reci
 | libsignal (vendor/) | AGPL-3.0-only | verificado |
 | symphonia 0.6.1 (symphonia, -core, -common, -metadata, -codec-aac, -bundle-mp3, -format-isomp4; crates.io, pinned `=0.6.1`) | MPL-2.0 (file-level copyleft) | verificado en los Cargo.toml de cada crate; ver seccion MPL-2.0 abajo |
 | bitflags, bytemuck, lazy_static, log, num-complex, num-traits, regex-lite, smallvec (dependencias de symphonia) | MIT / Apache-2.0 (bytemuck tambien Zlib) | verificado en Cargo.toml |
-| jpeg-decoder 0.3.2 (tresigma-media/third_party, PARCHEADO una linea en worker/mod.rs) | MIT OR Apache-2.0 | por verificar; documentar la modificacion |
+| jpeg-decoder 0.3.2 (tresigma-media/third_party, PARCHEADO una linea en worker/mod.rs) | MIT OR Apache-2.0 | verificado: `license` de su Cargo.toml + `LICENSE-MIT`/`LICENSE-APACHE` en el directorio. Modificado (una linea): se redistribuye con ese aviso |
 | image-webp 0.2.5 (tresigma-media/third_party, PARCHEADO: ver PATCH.md; tablas de particion VP8 acotadas por la entrada) + byteorder-lite 0.1, quick-error 2 | MIT OR Apache-2.0 (todos) | compatible con AGPL-3.0-or-later; `forbid(unsafe_code)` |
 | shine (toots/shine @ bc6e189, tresigma-mp3/third_party/shine, voice-note MP3 encoder) | LGPL-2.0-or-later ("Library GPL v2 or any later version", README.md of the project; COPYING = LGPL-2.0). Used under the "or later" option, so static linking into the AGPL-3.0-or-later app is allowed. Unmodified; the build adds `-Wno-error=incompatible-pointer-types` for GCC 14 on newlib ARM. | verificado en README del proyecto (las cabeceras de los .c no llevan aviso) |
-| libopus 1.5.2 | BSD-3-Clause | por verificar |
-| mbedtls 2.28.8 (portlib devkitPro) | Apache-2.0 o GPL-2.0-or-later | por verificar; Apache-2.0 es compatible con AGPLv3 (GPL-2.0-or-later se puede combinar bajo GPLv3/AGPLv3) |
-| ctru-rs / libctru (git) | por verificar | por verificar |
-| qrcode, prost, RustCrypto, etc. | MIT/Apache-2.0 (tipico) | por verificar con `cargo license`/`cargo deny` |
+| libopus 1.5.2 | BSD-3-Clause | verificado contra el `COPYING` de opus (texto BSD de 3 clausulas). **No esta enlazado en el binario `tresigma`** (solo en los demos `tresigma-audio`/`tresigma-calls`); si se enlaza en el futuro hay que reproducir su aviso |
+| mbedtls 2.28.8 (portlib devkitPro) | Apache-2.0 OR GPL-2.0-or-later (a eleccion) | verificado en `/opt/devkitpro/portlibs/3ds/licenses/3ds-mbedtls/LICENSE`. Se usa bajo Apache-2.0 (compatible con AGPLv3) |
+| ctru-rs, ctru-sys (git, 6c51d775) | Zlib | verificado en `cargo metadata`. libctru (C, devkitPro): zlib segun su proyecto; el fichero de licencia no esta en la instalacion local, no verificado aqui |
+| Resto de crates de `tresigma` (~230, `cargo metadata --filter-platform armv6k-nintendo-3ds`) | MIT / Apache-2.0 (la gran mayoria), mas: BSD-3-Clause (curve25519-dalek, x25519-dalek, subtle; bindgen/doxygen-rs solo en compilacion), ISC (libloading, compilacion), Zlib (foldhash, zlib-rs), Unicode-3.0 (unicode-ident), 0BSD OR MIT OR Apache-2.0 (adler2), **MPL-2.0 tambien en hpke-rs y hpke-rs-crypto** (dependencias de libsignal, ademas de symphonia), AGPL-3.0-only (crates de libsignal: core, debug, protocol, poksho, signal-crypto, spqr) | verificado: campo `license` de cada paquete resuelto; ninguno sin licencia |
 
-Las filas "por verificar" no se han comprobado contra los ficheros de licencia reales.
+Todas las filas se han contrastado (2026-12-18) con los `Cargo.toml`/ficheros de licencia reales, salvo lo indicado como "no verificado". La app muestra un resumen en la pantalla Acerca de (`tresigma/src/ui/about.rs`, `SOURCE_URL`).
 
 ## symphonia (MPL-2.0)
 Los decodificadores de AAC-LC, MP3 y el demuxer MP4 (antes faad2, minimp3 y `m4a.rs`) son symphonia 0.6.1, usado sin modificar desde crates.io
