@@ -185,7 +185,7 @@ mod simdemo {
                 50 if sf == 2 || sf == 6 || sf == 10 => { press = Some(KeyPad::B); } // close the keyboard / leave Bob's chat (B is a no-op in the list)
                 50 if sf == 14 => { app.be.sim_group(true); } // Carla's message arrives BEFORE her key: held, then opens
                 50 if sf > 40 && threads.iter().any(|t| t.group && app.be.messages(t.id).len() >= 3 && app.be.messages(t.id).iter().any(|m| m.who == "Carla Prueba")) => { snap = Some("groups_1_list"); stage = 51; sf = 0; }
-                51 if sf == 5 => { tap = Some((100, 20)); } // the group is the newest conversation: first row
+                51 if sf == 5 => { let i = threads.iter().position(|t| t.group).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); } // its row on the bottom screen
                 51 if sf == 30 => { snap = Some("groups_2_chat"); tap = Some((240, 104)); } // Escribir: ignored in a group
                 51 if sf == 40 => { tap = Some((60, 104)); } // Enviar: ignored too
                 51 if sf == 60 => { snap = Some("groups_3_readonly"); for t in threads.iter().filter(|t| t.group) { log(&format!("groups: thread '{}' last '{}'", t.name, t.last)); for m in app.be.messages(t.id) { log(&format!("  who='{}' me={} '{}'", m.who, m.from_me, m.text)); } } }
