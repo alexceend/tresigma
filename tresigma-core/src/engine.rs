@@ -162,7 +162,7 @@ pub struct Engine<S: Storage, N: Net> {
     /// Expiry sweep: round-robin cursor over the threads, when the next one is due, and what was deleted since the app last asked.
     sweep_at: usize,
     next_sweep: Instant,
-    expired: Vec<(String, u64)>,
+    expired: Vec<(String, u64, Option<Vec<u8>>)>,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
 
@@ -411,14 +411,15 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Ok(gone) => {
                 if !gone.is_empty() { self.last_ev = format!("expire sweep n={}", gone.len()); }
                 let n = gone.len();
-                self.expired.extend(gone.into_iter().map(|m| (thread.to_string(), m.ts)));
+                self.expired.extend(gone.into_iter().map(|m| (thread.to_string(), m.ts, m.att)));
                 n
             }
             Err(e) => { self.warn = format!("caducidad: {e}"); 0 }
         }
     }
-    /// (thread, message ts) of messages deleted since the last call: drop whatever is cached for them (thumbnails, decoded media).
-    pub fn take_expired(&mut self) -> Vec<(String, u64)> { std::mem::take(&mut self.expired) }
+    /// (thread, message ts, encoded attachment pointer) of messages deleted since the last call: drop whatever is cached for them
+    /// (decoded thumbnails; an on-disk thumbnail cache keyed by the attachment digest must be purged from the pointer here).
+    pub fn take_expired(&mut self) -> Vec<(String, u64, Option<Vec<u8>>)> { std::mem::take(&mut self.expired) }
 
     /// The user is looking at `thread`: mark its unread incoming messages read and (if `receipts.read`) tell the sender.
     pub fn mark_read(&mut self, thread: &str) {

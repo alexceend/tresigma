@@ -283,3 +283,20 @@ Reglas semanticas (Signal): el temporizador de un mensaje ENTRANTE empieza al le
 - Cualquier funcion nueva que parsee contenido remoto (quote, preview, sticker, bodyRanges) debe llevar tope de tamano y prueba hostil; seguir el patron de `MAX_BODY`, `MAX_POINTER`. [verificado: store.rs:21-23]
 - Mientras el envio no sea sealed, el producto filtra metadatos de remitente al servicio; ademas ya hay un riesgo de hora del sistema en la validacion del certificado de remitente (reloj RTC de la 3DS). [verificado: docs/security-audit.md S3c; receive.rs `now`]
 - No se ha medido en hardware ninguna de las estimaciones de esta lista; la unica referencia fiable es `docs/hw-results/README.md`.
+
+---
+
+## 6. Bloque A implementado (rama `feat/correctness-a`) y correcciones a este documento
+
+Numeracion de la tarea: A1 cambio de clave, A2 mensajes efimeros, A3 ajustes de recibos (en la hoja de ruta de 5.1 las letras A2/A3 estan intercambiadas).
+
+Correcciones a lo escrito arriba:
+- 5.2 (y A3 de 5.1) afirmaba que el bit 7 de `flags` estaba libre. No lo esta: en master es "remitente de grupo" (16 B). Los 8 bits estan ocupados; el trailer de caducidad (`timer u32 | start u64`) se anuncia con el bit 31 del campo `len` (los cuerpos se recortan a 8 KiB, ningun registro antiguo lo tiene). [verificado: store.rs `MessageDb`, test `expiry_trailer_roundtrips_beside_every_flag_and_old_records_load_unchanged`]
+- 4.3 proponia estado `Changed` que bloquea el envio; se mantiene, pero la clave nueva se guarda como *pendiente* y la aprobada sigue siendo la vieja hasta pulsar Aprobar (por eso tambien funciona cuando el cambio se ve primero en un bundle de prekeys). Estado por ACI en `trust/<aci>`; `rid/*` intacto. Aprobar borra la marca "verificado".
+- Los 60 digitos: `Fingerprint::new(2, 5200, ACI 16 bytes crudos, ...)` [verificado: Signal-Android `VerifyDisplayScreenViewModel.kt`: `NumericFingerprintGenerator(5200)`, `version = 2`, `requireAci().toByteArray()`]. La version solo afecta al codigo QR, no a los digitos [verificado: vendor/libsignal fingerprint.rs]. Nota: ~10 400 rondas SHA-512; la estimacion "decenas de ms" de la tabla 2 NO esta medida en la 3DS (en Azahar tarda del orden de 0,2 s de reloj).
+- La regla de version del temporizador se tomo de Signal-Desktop `updateExpirationTimer` (version 0 o menor que la local se ignora; igual o mayor gana) [verificado: ts/models/conversations.preload.ts]. Los numeros de campo (`expireTimerVersion=23`, `Sent.expirationStartTimestamp=4`, `Configuration` 1/2/3/6, `SyncMessage.configuration=9`, `blocked=6`) se comprobaron contra `protos/SignalService.proto` de Signal-Desktop.
+- `settings` NO esta cifrado a proposito (`crypt::PLAIN`): `receipts.*` si se leen en el dispositivo real. Los ajustes sincronizados del telefono van a `cfg` (cifrado).
+
+Regla de recibos (A3): precedencia de `receipts.read` = linea `settings` del usuario > ultimo `Configuration` del telefono (`cfg`) > `ProvisionMessage.readReceipts` (guardado en `account.json`, `None` = activado) > activado. Ni recibos de entrega ni de lectura a un remitente bloqueado (`blocked`, de `SyncMessage.Blocked`), ni a uno cuya clave cambio sin aprobar, ni a uno "no aceptado": ni esta en la lista de contactos del telefono (`cn`) ni hemos escrito nunca en ese hilo. Signal-Android aplica esa puerta (`isMessageRequestAccepted` + no bloqueado) a los recibos de LECTURA (`SendReadReceiptJob`); a los de entrega no (`SendDeliveryReceiptJob` no la tiene): aqui se aplica a ambos para que un desconocido no sepa que el numero esta en linea. Riesgo: hasta que el telefono conteste a la peticion de contactos solo cuentan los hilos en los que ya hemos escrito. `receipts.delivery=false` apaga los de entrega.
+
+No hecho: poner el temporizador desde la 3DS, linea de sistema "temporizador cambiado" / "numero de seguridad cambiado" en el hilo (el aviso es un banner derivado del estado), `SyncMessage.verified` hacia el telefono, el estado de verificacion de miembros de grupos, borrado seguro de clusters FAT (mejor esfuerzo, ver encrypted-storage.md).

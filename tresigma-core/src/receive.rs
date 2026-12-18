@@ -527,7 +527,7 @@ mod tests {
         let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
         let now = 2_000_000_000_000u64; // the sweep clock
         let past = 1_000u64; // started in 1970: already expired by the real clock too, so load() hides it
-        db.append("a", &Message { ts: 1, body: "gone".into(), exp: Some((5, past)), ..Default::default() }).unwrap();
+        db.append("a", &Message { ts: 1, body: "gone".into(), att: Some(vec![4, 2]), exp: Some((5, past)), ..Default::default() }).unwrap();
         db.append("a", &Message { ts: 2, body: "unread".into(), exp: Some((5, 0)), ..Default::default() }).unwrap();
         db.append("a", &Message { ts: 3, body: "plain".into(), ..Default::default() }).unwrap();
         db.append("b", &Message { ts: 4, body: "only".into(), exp: Some((5, past)), ..Default::default() }).unwrap();
@@ -536,7 +536,8 @@ mod tests {
         assert_eq!(db.threads().unwrap().iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["a"]);
         // redelivery of an already-expired message is still a duplicate until the sweep removes it
         assert!(!db.append("a", &Message { ts: 1, body: "gone".into(), ..Default::default() }).unwrap());
-        assert_eq!(db.sweep("a", now).unwrap().iter().map(|m| m.ts).collect::<Vec<_>>(), [1]);
+        let gone = db.sweep("a", now).unwrap();
+        assert_eq!((gone.iter().map(|m| m.ts).collect::<Vec<_>>(), gone[0].att.clone()), (vec![1], Some(vec![4, 2])), "the pointer comes back so cached thumbnails can be purged");
         assert_eq!(db.sweep("a", now).unwrap().len(), 0);
         assert_eq!(db.load_all("a").unwrap().len(), 2);
         // start_expiry only touches incoming, not-yet-started records, optionally by timestamp

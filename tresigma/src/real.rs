@@ -513,7 +513,7 @@ impl Backend for RealBackend {
                 }
             },
             Phase::Run(e) => {
-                for (_, ts) in e.take_expired() { self.media.thumbs.remove(&ts); } // a deleted message must not leave its photo behind
+                for (_, ts, _) in e.take_expired() { self.media.thumbs.remove(&ts); } // a deleted message must not leave its photo behind
                 changed |= self.media.tick(Some(&mut **e));
                 changed |= self.voice.tick(Some(&mut **e));
                 let d = e.diag();

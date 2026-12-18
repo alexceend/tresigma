@@ -1093,7 +1093,7 @@ mod tests {
         assert_eq!(bodies(&e, BOB_ACI).len(), 2);
         assert_eq!(e.sweep_expired(start + 60_000, 8), 1);
         assert!(e.diag().contains("expire sweep n=1") && !e.diag().contains("se borra"));
-        assert_eq!(e.take_expired(), vec![(BOB_ACI.to_string(), t + 5)]);
+        assert_eq!(e.take_expired(), vec![(BOB_ACI.to_string(), t + 5, None)]);
         assert_eq!(e.db.load_all(BOB_ACI).unwrap().len(), 1);
         // our message goes out with the thread's timer and version, is kept with its own countdown, and the phone's copy has the start
         let ts = now_ms();
