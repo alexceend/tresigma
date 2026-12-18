@@ -399,6 +399,11 @@ impl RealBackend {
         e.net.push_peer_timed(Some("Este mensaje se borra solo"), ts + 1, secs, 1);
     }
 
+    /// Bob writes `text` (plain 1:1 message).
+    pub fn sim_text(&mut self, text: &str) {
+        if let Phase::Run(e) = &mut self.phase { e.net.push_peer_text(text, tresigma_core::sim_net::now_ms()); }
+    }
+
     /// Bob reinstalls Signal (new identity key) and writes to us.
     pub fn sim_key_change(&mut self) {
         let Phase::Run(e) = &mut self.phase else { return };
@@ -464,7 +469,7 @@ impl Backend for RealBackend {
     }
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), blocked: if let Phase::Run(e) = &self.phase { e.store.is_blocked(&aci) } else { false }, timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
             last: {
                 let sticker = last.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker);
                 let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") }
@@ -492,7 +497,7 @@ impl Backend for RealBackend {
     }
     fn send_text(&mut self, id: u32, text: &str) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
-        if group::is_group(&aci) { return; } // groups are read-only (sending needs sender-key fan-out, see docs/groups.md)
+        if group::is_group(&aci) || e.store.is_blocked(&aci) { return; } // groups are read-only; nothing goes to a blocked contact (sending needs sender-key fan-out, see docs/groups.md)
         self.last_ts = now_ms().max(self.last_ts + 1);
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
@@ -505,6 +510,11 @@ impl Backend for RealBackend {
     fn approve_key(&mut self, id: u32) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
         if let Err(err) = e.store.identity.approve(&aci) { self.err = Some(format!("No se pudo guardar: {err}")); }
+    }
+    fn set_blocked(&mut self, id: u32, b: bool) {
+        let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        if group::is_group(&aci) { return; }
+        if let Err(err) = e.store.set_local_block(&aci, b) { self.err = Some(format!("No se pudo guardar: {err}")); }
     }
     fn set_verified(&mut self, id: u32, v: bool) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };

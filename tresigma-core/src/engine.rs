@@ -331,7 +331,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
                     Event::Timer { .. } => "timer update".into(), Event::Config { .. } => "config sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
-                    Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
+                    Event::Ignored("blocked") => "blocked".into(), Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
                     Event::Response { id, status, .. } => format!("response id={id} status={status}"),
                 };
                 if h.key_changed { self.last_ev = format!("identity changed; {}", self.last_ev); n.push(Notice::Changed); }

@@ -384,12 +384,22 @@ impl<S: Storage> Store<S> {
         put(&self.st, "cfg", out.as_bytes()).map_err(|e| Error::Io(e.to_string()))
     }
 
-    /// Accounts the phone told us are blocked (`blocked` file, one ACI per line; the sync always carries the full list).
+    /// Is `aci` blocked? The phone's list (`blocked`, replaced by every sync) plus our own overrides (`blk_local`, lines `+aci` / `-aci`, the last
+    /// one wins): a linked device cannot write the phone's block list (that lives in the Storage Service), so a block set here is local only.
     pub fn is_blocked(&self, aci: &str) -> bool {
-        get(&self.st, "blocked").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l == aci))
+        let phone = get(&self.st, "blocked").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l == aci));
+        let local = get(&self.st, "blk_local").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().rev().find_map(|l| l.strip_prefix(['+', '-'])?.eq(aci).then(|| l.starts_with('+'))));
+        local.unwrap_or(phone)
     }
     pub fn set_blocked(&self, acis: &[String]) -> Result<(), Error> {
         put(&self.st, "blocked", acis.iter().map(|a| format!("{a}\n")).collect::<String>().as_bytes()).map_err(|e| Error::Io(e.to_string()))
+    }
+    /// The user blocks / unblocks `aci` on this device (encrypted like every other file of the store).
+    pub fn set_local_block(&self, aci: &str, block: bool) -> Result<(), Error> {
+        let old = get(&self.st, "blk_local").map_err(|e| Error::Io(e.to_string()))?.unwrap_or_default();
+        let mut out: String = String::from_utf8_lossy(&old).lines().filter(|l| l.get(1..) != Some(aci)).map(|l| format!("{l}\n")).collect();
+        out += &format!("{}{aci}\n", if block { '+' } else { '-' });
+        put(&self.st, "blk_local", out.as_bytes()).map_err(|e| Error::Io(e.to_string()))
     }
 
     pub fn shared(&self) -> Shared<S> { self.st.clone() }

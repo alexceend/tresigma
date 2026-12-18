@@ -1,6 +1,6 @@
 # tresigma
 
-Signal client for the Nintendo 3DS (Rust, `armv6k-nintendo-3ds`). License: AGPL-3.0-or-later (see `LICENSE`, `THIRD_PARTY_NOTICES.md`).
+tresigma is an **unofficial, third-party** linked-device client for the Nintendo 3DS (Rust, `armv6k-nintendo-3ds`) that is compatible with the Signal protocol. It is **not affiliated with, endorsed by or sponsored by Signal Messenger LLC or the Signal Foundation**; "Signal" is a trademark of its owners and is used here only to describe protocol compatibility. The icon and logo are original (`scripts/gen-icon.py`). License: AGPL-3.0-or-later (see `LICENSE`, `THIRD_PARTY_NOTICES.md`).
 Security audit and hardening roadmap: `docs/security-audit.md`.
 
 ## Build

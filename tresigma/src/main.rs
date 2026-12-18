@@ -213,7 +213,33 @@ mod simdemo {
                 94 if sf == 12 => { snap = Some("correctness_7_timer_chat"); log(&format!("timer: {:?}", app.be.messages(1).last().map(|m| m.exp))); }
                 94 if sf > 60 && !app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { stage = 95; sf = 0; }
                 95 if sf == 30 => { snap = Some("correctness_8_expired"); }
-                95 if sf == 36 => { press = Some(KeyPad::B); stage = 60; sf = 0; }
+                95 if sf == 36 => { press = Some(KeyPad::B); stage = 200; sf = 0; }
+                // blocking: Seguridad > Bloquear; Bob's next message is dropped after decrypt (not stored); unblock and it flows again
+                200 if sf == 10 => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); n_msgs = app.be.messages(1).len(); }
+                200 if sf == 34 => { tap = Some((260, 104)); } // Seguridad
+                200 if sf > 40 && app.safety_ready() => { press = Some(KeyPad::X); stage = 201; sf = 0; }
+                201 if sf == 10 => { snap = Some("block_1_safety_blocked"); }
+                201 if sf == 14 => { tap = Some((60, 210)); } // Atras (to the chat)
+                201 if sf == 30 => { snap = Some("block_2_chat_banner"); app.be.sim_text("Mensaje de Bob mientras esta bloqueado"); }
+                201 if sf == 90 => { log(&format!("blocked: msgs {} -> {} ; {}", n_msgs, app.be.messages(1).len(), app.be.sim_diag())); tap = Some((60, 210)); } // Atras (to the list)
+                201 if sf == 110 => { snap = Some("block_3_list"); }
+                201 if sf == 114 => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); }
+                201 if sf == 140 => { tap = Some((260, 104)); }
+                201 if sf > 150 && app.safety_ready() => { press = Some(KeyPad::X); stage = 202; sf = 0; } // Desbloquear
+                202 if sf == 10 => { snap = Some("block_4_safety_unblocked"); app.be.sim_text("Ya puedes leerme"); }
+                202 if sf > 20 && app.be.messages(1).iter().any(|m| m.text == "Ya puedes leerme") => { log(&format!("unblocked: message arrived; msgs {}", app.be.messages(1).len())); press = Some(KeyPad::B); stage = 203; sf = 0; }
+                203 if sf == 6 => { press = Some(KeyPad::B); }
+                203 if sf == 14 => { stage = 204; sf = 0; }
+                // About screen: SELECT on the list, page down twice, back
+                204 if sf == 4 => { press = Some(KeyPad::SELECT); }
+                204 if sf == 12 => { snap = Some("about_1"); }
+                204 if sf == 16 => { press = Some(KeyPad::R); }
+                204 if sf == 24 => { snap = Some("about_2"); }
+                204 if sf == 28 => { press = Some(KeyPad::R); }
+                204 if sf == 36 => { snap = Some("about_3"); }
+                204 if sf == 40 => { press = Some(KeyPad::B); }
+                204 if sf == 46 => { snap = Some("about_4_back_to_list"); stage = 60; sf = 0; }
+                200..=204 if sf > 60 * 60 => { log(&format!("block stage {stage} timeout; status {}", app.be.status())); break; }
                 93..=95 if sf > 60 * 90 => { log(&format!("timer stage {stage} timeout; msgs {}", app.be.messages(1).len())); break; }
                 90..=92 if sf > 60 * 60 => { log(&format!("correctness stage {stage} timeout; status {}", app.be.status())); break; }
                 50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }

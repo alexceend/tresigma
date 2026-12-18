@@ -1097,7 +1097,8 @@ mod tests {
         let n = e.net.bob_rcpts.len();
         let t = now_ms();
         e.net.push_peer_text("tercero", t);
-        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 3);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert_eq!(bodies(&e, BOB_ACI).len(), 2, "blocked: dropped after decrypt, not stored");
         e.mark_read(BOB_ACI);
         for _ in 0..30 { e.tick(&mut rng, 0); }
         assert_eq!(e.net.bob_rcpts.len(), n, "blocked: no receipts");
@@ -1107,13 +1108,45 @@ mod tests {
         run_until(&mut e, &mut rng, |e| !e.store.is_blocked(BOB_ACI));
         e.rcpt_delivery = false;
         e.net.push_peer_text("cuarto", t + 1);
-        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 4);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 3);
         for _ in 0..30 { e.tick(&mut rng, 0); }
         assert_eq!(e.net.bob_rcpts.len(), n, "receipts.delivery=false");
         // a message WE sent also makes the conversation accepted
         let mut e = full_engine(&mut rng);
         e.enqueue(BOB_ACI, "hola", now_ms());
         run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+    }
+
+    #[test]
+    fn local_block_drops_after_decrypt_without_trace_and_survives_restart_and_phone_sync() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        e.store.set_local_block(BOB_ACI, true).unwrap(); // before Bob's first (prekey) message is processed
+        let mut labels = vec![];
+        run_until(&mut e, &mut rng, |e| { labels.push(e.diag()); e.net.acks.len() >= 2 });
+        for _ in 0..40 { e.tick(&mut rng, 0); labels.push(e.diag()); }
+        assert!(bodies(&e, BOB_ACI).is_empty(), "nothing stored");
+        assert!(labels.last().unwrap().contains("text=0") && labels.last().unwrap().contains("other=1"), "counted as other, never as text: {labels:?}"); // the event is labelled "blocked" in `last` (shared with queue-empty in the same tick)
+        assert!(e.net.bob_rcpts.is_empty(), "no receipts");
+        assert!(e.net.log.iter().all(|l| !l.contains(&format!("/v1/profile/{BOB_ACI}"))), "no profile fetch: {:?}", e.net.log);
+        // the unread/ack path is the normal one: the frame was acked, so the server will not redeliver it
+        assert!(e.net.acks.len() >= 2);
+        // persisted in the (encrypted) store: a fresh engine on the same storage still blocks; a phone sync with an empty list does not undo it
+        let (st, acct) = (e.store.shared(), Account::from_json(&e.acct.to_json()).unwrap());
+        let mut e2 = Engine::new(Store::open(MemStorage(st.borrow().0.clone())).unwrap(), acct, FakeNet::new(&Account::from_json(&e.acct.to_json()).unwrap()));
+        assert!(e2.store.is_blocked(BOB_ACI));
+        e2.store.set_blocked(&[]).unwrap();
+        assert!(e2.store.is_blocked(BOB_ACI), "local block outlives the phone's list");
+        // unblock: later messages arrive again
+        e.store.set_local_block(BOB_ACI, false).unwrap();
+        assert!(!e.store.is_blocked(BOB_ACI));
+        e.net.push_peer_text("ya puedes", now_ms());
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).iter().any(|m| m.1 == "ya puedes"));
+        // a local unblock also wins over the phone's list, and the phone blocking someone we never touched works as before
+        e.net.push_phone_blocked(&[BOB_ACI], Duration::ZERO);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert!(crate::store::get(&e.store.shared(), "blocked").unwrap().is_some_and(|b| String::from_utf8_lossy(&b).contains(BOB_ACI)));
+        assert!(!e.store.is_blocked(BOB_ACI), "explicit local unblock is the last word");
     }
 
     #[test]
