@@ -129,3 +129,100 @@ fn end_to_end() {
     decrypt_in_place(&mut blob, &KEY, &d, j.len() as u32).unwrap();
     assert_eq!(blob, j);
 }
+
+// ---- WebP (fixtures made with PIL/libwebp: gradient 96x64 lossy+lossless, 128x128 sticker lossy+lossless with alpha, 2-frame animation) ----
+const W_LOSSY: &[u8] = include_bytes!("fixtures/lossy.webp");
+const W_LOSSLESS: &[u8] = include_bytes!("fixtures/lossless.webp");
+const W_ST_LOSSY: &[u8] = include_bytes!("fixtures/sticker_lossy_alpha.webp");
+const W_ST_LOSSLESS: &[u8] = include_bytes!("fixtures/sticker_lossless_alpha.webp");
+const W_ANIM: &[u8] = include_bytes!("fixtures/anim.webp");
+const ST_REF: &[u8] = include_bytes!("fixtures/sticker_ref.png"); // the RGBA source of both sticker fixtures
+
+fn ref_over(bg: [u8; 3]) -> Rgb { decode_over(ST_REF, Target::Fit(400, 240), bg).unwrap() }
+
+#[test]
+fn webp_lossless_alpha_is_exact_and_composited_over_bg() {
+    for bg in [BG, [0x45, 0x47, 0x5a]] {
+        let i = decode_over(W_ST_LOSSLESS, Target::Fit(400, 240), bg).unwrap();
+        assert_eq!((i.w, i.h), (128, 128));
+        assert_eq!(i.data, ref_over(bg).data); // identical to the PNG original
+        assert_eq!(&i.data[..3], &bg); // transparent corner = background colour
+    }
+    // no alpha: plain RGB lossless, and the default `decode` equals `decode_over(BG)`
+    let g = decode(W_LOSSLESS, Target::Fit(400, 240)).unwrap();
+    assert_eq!((g.w, g.h), (96, 64));
+    assert_eq!(&g.data[(63 * 96 + 95) * 3..][..3], &[(95 * 255 / 96) as u8, (63 * 255 / 64) as u8, (95 ^ 63) as u8]);
+    assert_eq!(decode(W_ST_LOSSLESS, Target::Fit(96, 96)).unwrap().data, decode_over(W_ST_LOSSLESS, Target::Fit(96, 96), BG).unwrap().data);
+}
+
+#[test]
+fn webp_lossy_close_to_original() {
+    let g = decode(W_LOSSY, Target::Fit(400, 240)).unwrap();
+    assert_eq!((g.w, g.h), (96, 64));
+    let exact = decode(W_LOSSLESS, Target::Fit(400, 240)).unwrap();
+    let mean = g.data.iter().zip(&exact.data).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as u64).sum::<u64>() as f64 / g.data.len() as f64;
+    assert!(mean < 12.0, "mean abs error {mean}");
+    // lossy + alpha: the opaque centre is yellow-ish, the corner is the background
+    let s = decode_over(W_ST_LOSSY, Target::Fit(400, 240), [10, 20, 30]).unwrap();
+    assert_eq!(&s.data[..3], &[10, 20, 30]);
+    let c = &s.data[(64 * 128 + 64) * 3..][..3];
+    assert!(c[0] > 200 && c[1] > 150 && c[2] < 120, "{c:?}");
+    let sc = decode(W_ST_LOSSY, Target::Fit(96, 96)).unwrap(); // sticker size in the chat
+    assert_eq!((sc.w, sc.h), (96, 96));
+}
+
+#[test]
+fn webp_animated_shows_first_frame() {
+    let a = decode(W_ANIM, Target::Fit(400, 240)).unwrap();
+    assert_eq!((a.w, a.h), (64, 64));
+    // frame 0 = unrotated smiley: bit-identical to the same drawing decoded as a still... compare to its own centre pixel
+    let c = &a.data[(32 * 64 + 32) * 3..][..3];
+    assert!(c[0] > 200 && c[1] > 150, "{c:?}");
+    assert_eq!(&a.data[..3], &BG);
+}
+
+#[test]
+fn webp_caps_and_hostile_headers() {
+    // VP8L header only: signature 0x2f, 14-bit w-1/h-1 = 16383 -> 16384x16384 declared, no payload
+    let mut b = b"RIFF".to_vec(); b.extend(&26u32.to_le_bytes()); b.extend(b"WEBPVP8L"); b.extend(&5u32.to_le_bytes());
+    let bits: u32 = 16383 | 16383 << 14;
+    b.push(0x2f); b.extend(&bits.to_le_bytes()); b.push(0);
+    assert!(matches!(decode(&b, Target::Fit(400, 240)), Err(Error::TooManyPixels(16384, 16384))), "{:?}", decode(&b, Target::Fit(400, 240)).err());
+    // truncated container, wrong sub-magic, RIFF that is not WebP
+    assert!(decode(&W_LOSSY[..20], Target::Fit(1, 1)).is_err());
+    assert!(decode(b"RIFF\x04\0\0\0WAVEfmt ", Target::Fit(1, 1)).is_err());
+    assert!(decode(b"RIFF\x04\0\0\0WEBP", Target::Fit(1, 1)).is_err());
+    // input cap
+    let mut big = W_LOSSY.to_vec(); big.resize((4 << 20) + 1, 0);
+    assert_eq!(decode(&big, Target::Fit(1, 1)).err(), Some(Error::TooLarge));
+}
+
+fn xorshift(x: &mut u32) -> u32 { *x ^= *x << 13; *x ^= *x >> 17; *x ^= *x << 5; *x }
+
+#[test]
+fn webp_fuzz_never_panics_or_balloons() {
+    let mut x = 0x9e37_79b9u32;
+    let mut total = 0usize;
+    let mut worst = 0;
+    for src in [W_LOSSY, W_LOSSLESS, W_ST_LOSSY, W_ST_LOSSLESS, W_ANIM] {
+        let mut cases: Vec<Vec<u8>> = (0..src.len()).step_by(3).map(|n| src[..n].to_vec()).collect(); // truncations
+        for i in 0..src.len() { for bit in [0u8, 3, 7] { let mut v = src.to_vec(); v[i] ^= 1 << bit; cases.push(v); } } // single-bit flips
+        for _ in 0..1500 { // multi-byte garbage, 0xFFFFFFFF / 0 written over u32 fields
+            let mut v = src.to_vec();
+            for _ in 0..1 + xorshift(&mut x) % 4 { let i = xorshift(&mut x) as usize % v.len(); v[i] = xorshift(&mut x) as u8; }
+            if xorshift(&mut x) % 3 == 0 { let i = xorshift(&mut x) as usize % (v.len() - 4); v[i..i + 4].copy_from_slice(&[[0xff; 4], [0; 4], [0xff, 0xff, 0xff, 0x7f]][(x % 3) as usize]); }
+            cases.push(v);
+        }
+        for v in cases {
+            let (t, b0) = (std::time::Instant::now(), CUR.load(Relaxed));
+            PEAK.store(b0, Relaxed);
+            let r = std::panic::catch_unwind(|| decode(&v, Target::Fit(96, 96)));
+            worst = worst.max(PEAK.load(Relaxed) - b0);
+            assert!(r.is_ok(), "panic on {} bytes (head {:02x?})", v.len(), &v[..v.len().min(40)]);
+            assert!(t.elapsed().as_secs() < 5, "slow input");
+            total += 1;
+        }
+    }
+    eprintln!("webp fuzz: {total} cases, worst per-decode peak heap {} KB", worst / 1024);
+    assert!(worst < 12 << 20, "peak {worst}");
+}

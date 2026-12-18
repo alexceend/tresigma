@@ -1,0 +1,16 @@
+# Vendored image-webp 0.2.5 (MIT OR Apache-2.0), PATCHED: see PATCH.md. Dev-dependencies/benches dropped.
+[package]
+name = "image-webp"
+version = "0.2.5"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.80.1"
+description = "WebP encoding and decoding in pure Rust"
+repository = "https://github.com/image-rs/image-webp"
+
+[dependencies]
+byteorder-lite = "0.1.0"
+quick-error = "2.0.1"
+
+[features]
+_benchmarks = []

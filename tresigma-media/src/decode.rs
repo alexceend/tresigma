@@ -6,7 +6,12 @@ use crate::Error;
 pub const MAX_PIXELS: u32 = 16_000_000;
 /// Progressive JPEG keeps all DCT coefficients (6 B/px) and interlaced PNG a full frame (<=4 B/px): ~12 MB max.
 pub const MAX_PIXELS_BUFFERED: u32 = 2_000_000;
-const BG: [u8; 3] = [30, 30, 46]; // alpha is composited over this
+/// WebP is decoded into one full RGB(A) frame (<= 4 MB at this cap) plus the decoder's own planes.
+pub const MAX_PIXELS_WEBP: u32 = 1 << 20;
+/// Animated WebP also keeps a canvas and a frame buffer (3 x 4 B/px): stickers are 512x512.
+pub const MAX_PIXELS_WEBP_ANIM: u32 = 1 << 18;
+const MAX_WEBP_BYTES: usize = 4 << 20;
+pub const BG: [u8; 3] = [30, 30, 46]; // default colour alpha is composited over
 
 #[derive(Clone, Copy)]
 pub enum Target {
@@ -69,12 +74,15 @@ impl Accum {
     }
 }
 
-pub fn decode(data: &[u8], t: Target) -> Result<Rgb, Error> {
+pub fn decode(data: &[u8], t: Target) -> Result<Rgb, Error> { decode_over(data, t, BG) }
+
+/// Like `decode`, but transparent PNG/WebP pixels are composited over `bg` (stickers: the bubble colour).
+pub fn decode_over(data: &[u8], t: Target, bg: [u8; 3]) -> Result<Rgb, Error> {
     match data {
         [0xFF, 0xD8, ..] => jpeg(data, t),
-        [0x89, b'P', b'N', b'G', ..] => png(data, t),
+        [0x89, b'P', b'N', b'G', ..] => png(data, t, bg),
         [b'G', b'I', b'F', ..] => Err(Error::Unsupported("gif")),
-        [b'R', b'I', b'F', b'F', ..] => Err(Error::Unsupported("webp")),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp(data, t, bg),
         _ => Err(Error::Unsupported("unknown image format")),
     }
 }
@@ -107,7 +115,7 @@ fn jpeg(data: &[u8], t: Target) -> Result<Rgb, Error> {
     Ok(a.finish())
 }
 
-fn png(data: &[u8], t: Target) -> Result<Rgb, Error> {
+fn png(data: &[u8], t: Target, bg: [u8; 3]) -> Result<Rgb, Error> {
     use png::{ColorType::*, Transformations};
     let c = |e: png::DecodingError| Error::Corrupt(e.to_string());
     let mut dec = png::Decoder::new_with_limits(std::io::Cursor::new(data), png::Limits { bytes: 16 << 20 });
@@ -124,8 +132,8 @@ fn png(data: &[u8], t: Target) -> Result<Rgb, Error> {
             let p: [u8; 3] = match ct {
                 Grayscale => [src[x]; 3],
                 Rgb => [src[x * 3], src[x * 3 + 1], src[x * 3 + 2]],
-                GrayscaleAlpha => blend([src[x * 2]; 3], src[x * 2 + 1]),
-                Rgba => blend([src[x * 4], src[x * 4 + 1], src[x * 4 + 2]], src[x * 4 + 3]),
+                GrayscaleAlpha => blend([src[x * 2]; 3], src[x * 2 + 1], bg),
+                Rgba => blend([src[x * 4], src[x * 4 + 1], src[x * 4 + 2]], src[x * 4 + 3], bg),
                 Indexed => return Err(Error::Unsupported("png indexed")),
             };
             row[x * 3..x * 3 + 3].copy_from_slice(&p);
@@ -146,7 +154,31 @@ fn png(data: &[u8], t: Target) -> Result<Rgb, Error> {
     Ok(a.finish())
 }
 
-fn blend(p: [u8; 3], a: u8) -> [u8; 3] {
+fn blend(p: [u8; 3], a: u8, bg: [u8; 3]) -> [u8; 3] {
     let a = a as u32;
-    [0, 1, 2].map(|i| ((p[i] as u32 * a + BG[i] as u32 * (255 - a)) / 255) as u8)
+    [0, 1, 2].map(|i| ((p[i] as u32 * a + bg[i] as u32 * (255 - a)) / 255) as u8)
+}
+
+/// Lossy (VP8), lossless (VP8L) and alpha, via the pure-Rust `image-webp` (no unsafe). Animated: the first frame.
+fn webp(data: &[u8], t: Target, bg: [u8; 3]) -> Result<Rgb, Error> {
+    let c = |e: image_webp::DecodingError| Error::Corrupt(e.to_string());
+    if data.len() > MAX_WEBP_BYTES { return Err(Error::TooLarge); }
+    let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(data)).map_err(c)?;
+    d.set_memory_limit(16 << 20);
+    let (sw, sh) = d.dimensions();
+    let cap = if d.is_animated() { MAX_PIXELS_WEBP_ANIM } else { MAX_PIXELS_WEBP };
+    if sw == 0 || sh == 0 || (sw as u64 * sh as u64) > cap as u64 { return Err(Error::TooManyPixels(sw, sh)); }
+    let bpp = if d.has_alpha() { 4 } else { 3 };
+    let mut buf = vec![0u8; d.output_buffer_size().ok_or(Error::TooLarge)?];
+    d.read_image(&mut buf).map_err(c)?;
+    let mut a = Accum::new(geom(sw, sh, t));
+    let mut row = vec![0u8; sw as usize * 3];
+    for y in 0..sh {
+        let src = &buf[(y * sw) as usize * bpp..((y + 1) * sw) as usize * bpp];
+        for (o, p) in row.chunks_exact_mut(3).zip(src.chunks_exact(bpp)) {
+            o.copy_from_slice(&if bpp == 4 { blend([p[0], p[1], p[2]], p[3], bg) } else { [p[0], p[1], p[2]] });
+        }
+        a.push(y, &row);
+    }
+    Ok(a.finish())
 }

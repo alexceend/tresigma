@@ -11,10 +11,15 @@ hmac = "0.13"
 sha2 = "0.11"
 jpeg-decoder = { path = "third_party/jpeg-decoder", default-features = false }
 png = "0.18"
+image-webp = { path = "third_party/image-webp" }
 ctru-rs = { git = "https://github.com/rust3ds/ctru-rs", optional = true }
 
 [features]
 demo = ["dep:ctru-rs"]
+
+[[bin]]
+name = "webp-bench"
+path = "src/webp_bench.rs"
 
 [[bin]]
 name = "media-demo"

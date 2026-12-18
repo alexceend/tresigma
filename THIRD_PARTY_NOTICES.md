@@ -31,3 +31,4 @@ combinarlos en una "Larger Work" bajo AGPL; los crates llevan el texto MPL estan
   la version exacta esta fijada en `tresigma/Cargo.lock` y `tresigma-audio/Cargo.lock`. Quien reciba el `.3dsx` puede pedir esas fuentes
   (no hay modificaciones nuestras en ficheros MPL).
 - Texto de la licencia: https://www.mozilla.org/MPL/2.0/
+| image-webp 0.2.5 (tresigma-media/third_party, PARCHEADO: ver PATCH.md; tablas de particion VP8 acotadas por la entrada) + byteorder-lite 0.1, quick-error 2 | MIT OR Apache-2.0 (todos) | compatible con AGPL-3.0-or-later; `forbid(unsafe_code)` |
