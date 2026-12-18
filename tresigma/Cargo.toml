@@ -3,6 +3,8 @@ name = "tresigma"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
+description = "Unofficial third-party client compatible with the Signal protocol. Not affiliated with Signal Messenger."
+authors = ["tresigma contributors"]
 
 [dependencies]
 ctru-rs = { git = "https://github.com/rust3ds/ctru-rs" }
