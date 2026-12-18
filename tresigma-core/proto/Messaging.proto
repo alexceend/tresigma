@@ -92,9 +92,14 @@ message SyncMessage {
     optional Type type = 1;
   }
   message Read { optional string senderAci = 3; optional uint64 timestamp = 2; optional bytes senderAciBinary = 4; }
+  // Field numbers verified against Signal-Desktop protos/SignalService.proto (main): blocked=6, configuration=9.
+  message Blocked { repeated string acis = 3; repeated bytes acisBinary = 4; repeated BlockedAci blockedAcis = 6; message BlockedAci { optional bytes aciBinary = 1; optional uint64 timestamp = 2; } }
+  message Configuration { optional bool readReceipts = 1; optional bool unidentifiedDeliveryIndicators = 2; optional bool typingIndicators = 3; optional bool linkPreviews = 6; }
   optional Sent sent = 1;
   optional Contacts contacts = 2;
   optional Request request = 4;
+  optional Blocked blocked = 6;
+  optional Configuration configuration = 9;
   repeated Read read = 5;
   optional bytes padding = 8;
   optional CallEvent callEvent = 19;

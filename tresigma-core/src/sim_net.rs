@@ -362,6 +362,25 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
+    /// Our phone syncs its settings (`SyncMessage.Configuration`).
+    pub fn push_phone_config(&mut self, read_receipts: Option<bool>, typing: Option<bool>, delay: Duration) {
+        use crate::proto::{sync_message::Configuration, Content, SyncMessage};
+        self.ensure_phone_session();
+        let c = Content { sync_message: Some(SyncMessage { configuration: Some(Configuration { read_receipts, typing_indicators: typing, ..Default::default() }), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, now_ms());
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
+    /// Our phone syncs its blocked list (the full list, in the deprecated string field and the newer binary one).
+    pub fn push_phone_blocked(&mut self, acis: &[&str], delay: Duration) {
+        use crate::proto::{sync_message::{blocked::BlockedAci, Blocked}, Content, SyncMessage};
+        self.ensure_phone_session();
+        let b = Blocked { acis: acis.iter().take(1).map(|a| a.to_string()).collect(), blocked_acis: acis.iter().skip(1).map(|a| BlockedAci { aci_binary: Some(uuid_bytes(a)), timestamp: Some(1) }).collect(), ..Default::default() };
+        let c = Content { sync_message: Some(SyncMessage { blocked: Some(b), ..Default::default() }), ..Default::default() }.encode_to_vec();
+        let f = self.frame_from(false, &c, now_ms());
+        self.out.push_back((Instant::now() + delay, f));
+    }
+
     /// Our phone syncs how a 1:1 call with Bob ended.
     pub fn push_phone_call_event(&mut self, call_id: u64, ts: u64, incoming: bool, accepted: bool, delay: Duration) {
         use crate::proto::{sync_message::{call_event as ce, CallEvent}, Content, SyncMessage};
@@ -601,6 +620,10 @@ mod tests {
         let mut all = vec![];
         for _ in 0..400 { all.extend(e.tick(rng, 0)); if done(e) { return all; } }
         panic!("condition not reached; status {} warn {} log {:?}", e.status_text(), e.warn, e.net.log);
+    }
+    /// The phone's contact list (`cn`) already names these accounts: receipts to them are allowed (see `Engine::rcpt_allowed`).
+    fn know(e: &Engine<MemStorage, FakeNet>, acis: &[&str]) {
+        crate::store::put(&e.store.shared(), "cn", acis.iter().map(|a| format!("{a}\tX\n")).collect::<String>().as_bytes()).unwrap();
     }
     fn bodies(e: &Engine<MemStorage, FakeNet>, t: &str) -> Vec<(bool, String)> { e.db.load(t).unwrap().into_iter().map(|m| (m.outgoing, m.body)).collect() }
 
@@ -844,6 +867,7 @@ mod tests {
     fn delivery_and_read_receipts_both_directions() {
         let mut rng = StdRng::from_os_rng();
         let mut e = full_engine(&mut rng);
+        know(&e, &[BOB_ACI]);
         let first = e.net.t0;
         run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
         assert_eq!(e.net.bob_rcpts[0], (1, vec![first]), "DELIVERY receipt for Bob's first message");
@@ -880,6 +904,7 @@ mod tests {
     fn read_receipts_can_be_switched_off_and_old_messages_are_not_announced() {
         let mut rng = StdRng::from_os_rng();
         let mut e = full_engine(&mut rng);
+        know(&e, &[BOB_ACI]);
         e.rcpt_read = false;
         run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
         e.mark_read(BOB_ACI);
@@ -888,6 +913,7 @@ mod tests {
         assert_eq!(e.db.load(BOB_ACI).unwrap()[0].rcpt, 2);
         // a message from last year is marked locally but never announced
         let mut e = full_engine(&mut rng);
+        know(&e, &[BOB_ACI]);
         e.net.first = None;
         e.net.push_peer_text("viejo", 1_700_000_000_000);
         run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
@@ -919,7 +945,7 @@ mod tests {
         e.net.drop_next = true;
         run_until(&mut e, &mut rng, |e| e.net.connects == 2);
         for _ in 0..20 { e.tick(&mut rng, 0); }
-        assert_eq!(e.net.log.iter().filter(|l| **l == own).count(), 1);
+        assert_eq!(e.net.log.iter().filter(|l| **l == own).count(), 3, "contacts + blocked + configuration requests, once");
         // the phone answers: its name for Bob wins over the profile name; unknown contacts are not stored
         e.net.push_phone_contacts(&[(BOB_ACI, "Roberto (móvil)"), ("dddddddd-0000-4000-8000-000000000000", "Nadie")], Duration::ZERO);
         run_until(&mut e, &mut rng, |e| e.prof.get(BOB_ACI).is_some_and(|c| c.phone == "Roberto (móvil)"));
@@ -929,6 +955,89 @@ mod tests {
         // ...but it is remembered: when that contact later writes for the first time it gets the phone's name at once
         e.name_from_contacts("dddddddd-0000-4000-8000-000000000000");
         assert_eq!(e.prof.get("dddddddd-0000-4000-8000-000000000000").unwrap().phone, "Nadie");
+    }
+
+    fn engine_with(rng: &mut StdRng, rr: Option<bool>, settings: &str) -> Engine<MemStorage, FakeNet> {
+        let mut a = link(rng);
+        a.read_receipts = rr;
+        let store = Store::from_account(MemStorage::default(), &a).unwrap();
+        if !settings.is_empty() { crate::store::put(&store.shared(), "settings", settings.as_bytes()).unwrap(); }
+        let net = FakeNet::new(&a);
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e
+    }
+
+    #[test]
+    fn read_receipt_default_comes_from_the_phone_then_follows_configuration_syncs() {
+        let mut rng = StdRng::from_os_rng();
+        // link-time value is the default; an old account without the field means "on"; the user's own settings line beats both
+        assert!(!engine_with(&mut rng, Some(false), "").rcpt_read);
+        assert!(engine_with(&mut rng, Some(true), "").rcpt_read);
+        assert!(engine_with(&mut rng, None, "").rcpt_read);
+        assert!(engine_with(&mut rng, Some(false), "receipts.read=true").rcpt_read);
+        assert!(!engine_with(&mut rng, Some(true), "receipts.read=false").rcpt_read);
+        // the phone turns it on later: applied, persisted, and still applied after a restart that has a different link-time value
+        let mut e = engine_with(&mut rng, Some(false), "");
+        e.quiet = true;
+        for _ in 0..10 { e.tick(&mut rng, 0); } // up, backlog drained
+        e.net.push_phone_config(Some(true), Some(false), Duration::ZERO);
+        let mut label = false;
+        run_until(&mut e, &mut rng, |e| { label |= e.diag().contains("config sync"); e.rcpt_read });
+        assert!(label, "diag.txt names the event, never its content");
+        assert_eq!((e.store.cfg_opt("readReceipts"), e.store.cfg_opt("typingIndicators"), e.store.cfg_opt("linkPreviews")), (Some(true), Some(false), None));
+        let (st, acct) = (e.store.shared(), Account::from_json(&e.acct.to_json()).unwrap());
+        let e2 = Engine::new(Store::open(MemStorage(st.borrow().0.clone())).unwrap(), acct, FakeNet::new(&Account::from_json(&e.acct.to_json()).unwrap()));
+        assert!(e2.rcpt_read);
+        // ...and off again; an explicit `settings` line keeps winning even over a sync
+        e.net.push_phone_config(Some(false), None, Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| !e.rcpt_read);
+        let mut e = engine_with(&mut rng, Some(false), "receipts.read=true");
+        e.quiet = true;
+        e.net.push_phone_config(Some(false), None, Duration::ZERO);
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        assert!(e.rcpt_read);
+    }
+
+    #[test]
+    fn receipts_go_only_to_accepted_unblocked_senders_and_delivery_can_be_switched_off() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = full_engine(&mut rng);
+        // Bob is a stranger (not in the contact list, nothing sent to him): no delivery receipt for his first message
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert!(e.net.bob_rcpts.is_empty(), "{:?}", e.net.bob_rcpts);
+        e.mark_read(BOB_ACI);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert!(e.net.bob_rcpts.is_empty(), "no READ receipt to a stranger either");
+        // the phone's contacts sync names him: he is accepted from now on
+        e.net.push_phone_contacts(&[(BOB_ACI, "Bob")], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.prof.get(BOB_ACI).is_some_and(|c| c.phone == "Bob"));
+        e.net.push_peer_text("segundo", now_ms());
+        run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+        // blocked on the phone (full list replaced): nothing more, of either kind
+        e.net.push_phone_blocked(&[BOB_ACI], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.store.is_blocked(BOB_ACI));
+        let n = e.net.bob_rcpts.len();
+        let t = now_ms();
+        e.net.push_peer_text("tercero", t);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 3);
+        e.mark_read(BOB_ACI);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.bob_rcpts.len(), n, "blocked: no receipts");
+        // unblocked again (empty list) and delivery receipts switched off by the user: still nothing
+        e.net.push_phone_blocked(&[], Duration::ZERO);
+        e.net.push_phone_config(None, None, Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| !e.store.is_blocked(BOB_ACI));
+        e.rcpt_delivery = false;
+        e.net.push_peer_text("cuarto", t + 1);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 4);
+        for _ in 0..30 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.bob_rcpts.len(), n, "receipts.delivery=false");
+        // a message WE sent also makes the conversation accepted
+        let mut e = full_engine(&mut rng);
+        e.enqueue(BOB_ACI, "hola", now_ms());
+        run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
     }
 
     #[derive(Default)]
@@ -1044,6 +1153,7 @@ mod tests {
     fn group_chat_lands_in_the_group_thread_with_senders_and_receipts_to_members() {
         let mut rng = StdRng::from_os_rng();
         let mut e = full_engine(&mut rng);
+        know(&e, &[BOB_ACI, CARLA_ACI]);
         e.net.push_group_chat(Duration::ZERO, false);
         let t0 = Instant::now();
         while !(group_rows(&e).len() == 3 && done_profiles(&e) && e.prof.get(CARLA_ACI).is_some_and(|c| c.fetched) && !e.net.bob_rcpts.is_empty() && !e.net.carla_rcpts.is_empty()) {

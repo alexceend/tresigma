@@ -147,7 +147,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn new(store: Store<S>, acct: Account, net: N) -> Self {
         let now = Instant::now();
         let auto_decline = store.setting_bool("calls.auto_decline", false);
-        let (rcpt_delivery, rcpt_read) = (store.setting_bool("receipts.delivery", true), store.setting_bool("receipts.read", true));
+        // read receipts: the user's own `settings` line > what the phone last synced (Configuration) > the phone's value at link time > on
+        let (rcpt_delivery, rcpt_read) = (store.setting_bool("receipts.delivery", true), store.setting_opt("receipts.read").or(store.cfg_opt("readReceipts")).or(acct.read_receipts).unwrap_or(true));
         let prof = ProfileDb::new(store.shared());
         let mut prof_todo = VecDeque::new();
         if let Some(k) = acct.profile_key.as_deref().and_then(|k| base64::Engine::decode(&crate::send::B64, k).ok()).and_then(|k| <[u8; 32]>::try_from(k).ok()) {
@@ -280,6 +281,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
+                    Event::Config { .. } => "config sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
                     Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
                     Event::Response { id, status, .. } => format!("response id={id} status={status}"),
                 };
@@ -297,10 +299,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
                         // in a group the delivery receipt goes to the member who wrote it, never to the group thread
                         let peer = if crate::group::is_group(&thread) { sender.clone() } else { thread.clone() };
                         self.name_from_contacts(&peer);
-                        if !message.outgoing && self.rcpt_delivery && !self.quiet { self.rcpt_queue(&peer, RCPT_DELIVERY, message.ts); }
+                        if !message.outgoing && self.rcpt_delivery && !self.quiet && self.rcpt_allowed(&peer) { self.rcpt_queue(&peer, RCPT_DELIVERY, message.ts); }
                     }
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
                     Event::ReadSync { n: c } => if c > 0 { n.push(Notice::Changed); },
+                    Event::Config { .. } => self.refresh_rcpt(),
                     Event::ContactsBlob { ptr } => if !self.quiet { self.ct_todo = attach::parse(&ptr); },
                     Event::QueueEmpty => { self.want_keys = true; if !self.quiet { self.request_contacts(); } }
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
@@ -328,6 +331,22 @@ impl<S: Storage, N: Net> Engine<S, N> {
         match changed { Ok(true) => { if !self.prof_todo.iter().any(|a| a == aci) { self.prof_todo.push_back(aci.into()); } } Ok(false) => {} Err(e) => self.warn = format!("perfil: {e}") }
     }
 
+    /// Re-derive `rcpt_read` after the phone's Configuration changed (an explicit `settings` line still wins).
+    fn refresh_rcpt(&mut self) {
+        self.rcpt_read = self.store.setting_opt("receipts.read").or(self.store.cfg_opt("readReceipts")).or(self.acct.read_receipts).unwrap_or(true);
+    }
+
+    /// May we send a receipt (delivery or read) to `peer`? Never to a blocked account. Otherwise only to an "accepted" conversation:
+    /// the sender is in the phone's contact list (`cn`, from the contacts sync) or we have already written to them (a message of ours,
+    /// sent here or by the phone, is in the thread). Signal-Android gates READ receipts the same way (SendReadReceiptJob:
+    /// isMessageRequestAccepted + not blocked); its delivery receipts have no such gate, we apply it to both so that a stranger
+    /// cannot learn that this number is online. Before the first contacts sync only the "we wrote to them" half can apply.
+    fn rcpt_allowed(&self, peer: &str) -> bool {
+        if self.store.is_blocked(peer) { return false; }
+        let known = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.split_once('\t').is_some_and(|(a, _)| a == peer)));
+        known || self.db.load(peer).is_ok_and(|m| m.iter().any(|m| m.outgoing && m.call.is_none()))
+    }
+
     /// Coalesce receipts per (peer, kind); `rcpt_flush` turns them into one message each.
     fn rcpt_queue(&mut self, dest: &str, kind: u8, ts: u64) {
         match self.rq.iter_mut().find(|r| r.0 == dest && r.1 == kind && r.2.len() < 50) {
@@ -352,7 +371,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let Ok(all) = self.db.load(thread) else { return };
         let ts: Vec<u64> = all.iter().filter(|m| !m.outgoing && m.call.is_none() && m.rcpt < 2).map(|m| m.ts).collect();
         if ts.is_empty() || self.db.set_rcpt(thread, &ts, false, 2).is_err() { return; }
-        if self.rcpt_read && !self.quiet && !group {
+        if self.rcpt_read && !self.quiet && !group && self.rcpt_allowed(thread) {
             let now = now_ms();
             for t in ts.into_iter().filter(|t| now.saturating_sub(*t) < RCPT_WINDOW_MS) { self.rcpt_queue(thread, RCPT_READ, t); }
         }
@@ -365,10 +384,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
         // once a day, but also whenever we have never kept the contact names (`cn`): older installs only stored them for existing threads
         let have_cn = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some();
         if now.saturating_sub(last) < if have_cn { DAY_MS } else { 600_000 } { return; } // every 10 min until the phone has answered once
-        let req = proto::sync_message::Request { r#type: Some(proto::sync_message::request::Type::Contacts as i32) };
-        let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
-            self.outbox.push_back(Out { dest: self.acct.aci.clone(), text: String::new(), ts: now, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None });
+            // contacts (names, "accepted" senders), the blocked list and the receipt/typing settings: one small request each
+            for (i, t) in [proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration].into_iter().enumerate() {
+                let req = proto::sync_message::Request { r#type: Some(t as i32) };
+                let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
+                self.outbox.push_back(Out { dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None });
+            }
         }
     }
 

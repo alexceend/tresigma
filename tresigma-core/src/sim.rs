@@ -16,11 +16,13 @@ pub struct SimPrimary {
     pub aci: IdentityKeyPair,
     pub pni: IdentityKeyPair,
     pub number: Option<String>,
+    /// The phone's read-receipts setting the ProvisionMessage carries.
+    pub read_receipts: Option<bool>,
 }
 
 impl SimPrimary {
     pub fn new<R: rand::Rng + rand::CryptoRng>(rng: &mut R, number: Option<&str>) -> Self {
-        Self { aci: IdentityKeyPair::generate(rng), pni: IdentityKeyPair::generate(rng), number: number.map(Into::into) }
+        Self { aci: IdentityKeyPair::generate(rng), pni: IdentityKeyPair::generate(rng), number: number.map(Into::into), read_receipts: Some(true) }
     }
 
     /// A serialized ProvisionEnvelope encrypted to `to` (the 3DS's real ephemeral public key).
@@ -35,7 +37,7 @@ impl SimPrimary {
             number: self.number.clone(),
             provisioning_code: Some(FAKE_CODE.into()),
             profile_key: Some(vec![0x42; 32]),
-            read_receipts: Some(true),
+            read_receipts: self.read_receipts,
             provisioning_version: Some(1),
             account_entropy_pool: Some("s".repeat(64)),
             ..Default::default()

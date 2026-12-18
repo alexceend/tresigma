@@ -219,6 +219,11 @@ impl<S: Storage> KyberPreKeyStore for KyberFiles<S> {
     }
 }
 
+fn lines_bool(b: &[u8], key: &str) -> Option<bool> {
+    String::from_utf8_lossy(b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key)
+        .and_then(|(_, v)| match v.trim() { "true" => Some(true), "false" => Some(false), _ => None })
+}
+
 pub struct Store<S> {
     pub session: SessionFiles<S>,
     pub identity: IdentityFiles<S>,
@@ -265,10 +270,27 @@ impl<S: Storage> Store<S> {
     }
 
     /// `key=value` lines in the `settings` file (written by hand or by the app); anything but `true`/`false` is the default.
-    pub fn setting_bool(&self, key: &str, default: bool) -> bool {
-        let b = get(&self.st, "settings").ok().flatten().unwrap_or_default();
-        String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key)
-            .map_or(default, |(_, v)| match v.trim() { "true" => true, "false" => false, _ => default })
+    pub fn setting_bool(&self, key: &str, default: bool) -> bool { self.setting_opt(key).unwrap_or(default) }
+
+    /// Same, but `None` when the user did not set the key (so a phone-synced value or a provisioning default can apply).
+    pub fn setting_opt(&self, key: &str) -> Option<bool> { lines_bool(&get(&self.st, "settings").ok().flatten().unwrap_or_default(), key) }
+
+    /// The phone's `SyncMessage.Configuration` (encrypted file `cfg`, same `key=value` lines): readReceipts, typingIndicators,
+    /// unidentifiedDeliveryIndicators, linkPreviews. `None` = the phone never told us.
+    pub fn cfg_opt(&self, key: &str) -> Option<bool> { lines_bool(&get(&self.st, "cfg").ok().flatten().unwrap_or_default(), key) }
+    pub fn cfg_set(&self, key: &str, v: bool) -> Result<(), Error> {
+        let old = get(&self.st, "cfg").map_err(|e| Error::Io(e.to_string()))?.unwrap_or_default();
+        let mut out: String = String::from_utf8_lossy(&old).lines().filter(|l| l.split_once('=').is_some_and(|(k, _)| k != key)).map(|l| format!("{l}\n")).collect();
+        out += &format!("{key}={v}\n");
+        put(&self.st, "cfg", out.as_bytes()).map_err(|e| Error::Io(e.to_string()))
+    }
+
+    /// Accounts the phone told us are blocked (`blocked` file, one ACI per line; the sync always carries the full list).
+    pub fn is_blocked(&self, aci: &str) -> bool {
+        get(&self.st, "blocked").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l == aci))
+    }
+    pub fn set_blocked(&self, acis: &[String]) -> Result<(), Error> {
+        put(&self.st, "blocked", acis.iter().map(|a| format!("{a}\n")).collect::<String>().as_bytes()).map_err(|e| Error::Io(e.to_string()))
     }
 
     pub fn shared(&self) -> Shared<S> { self.st.clone() }

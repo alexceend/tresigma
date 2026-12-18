@@ -53,6 +53,10 @@ pub enum Event {
     ReadSync { n: usize },
     /// The phone answered our contacts request: encoded `AttachmentPointer` of the (encrypted) contacts blob.
     ContactsBlob { ptr: Vec<u8> },
+    /// The phone's `SyncMessage.Configuration` was stored (`cfg` file): the settings it carried.
+    Config { read_receipts: Option<bool>, typing: Option<bool> },
+    /// The phone's blocked list replaced ours (`n` accounts).
+    Blocked { n: usize },
     /// Informational, acked: something about Sender Keys (a distribution message was stored, or a group message was given up on). Never content.
     SenderKey(&'static str),
     /// NOT acked: a group message whose sender key we do not have (yet). The engine keeps the frame and replays it after the next
@@ -187,6 +191,8 @@ enum Parsed {
     Receipt { thread: String, level: u8, ts: Vec<u64> },
     ReadSync { items: Vec<(String, u64)> },
     Contacts { ptr: Vec<u8> },
+    Config(crate::proto::sync_message::Configuration),
+    Blocked(Vec<String>),
     Offer { thread: String, id: u64, video: bool, ts: u64 },
     Hangup { thread: String, id: u64, ts: u64, ty: call::hangup::Type },
     CallSync { thread: String, id: u64, ts: u64, state: CallState },
@@ -248,6 +254,12 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         if !sm.read.is_empty() {
             let items = sm.read.iter().filter_map(|r| Some((svc(&r.sender_aci, &r.sender_aci_binary).and_then(|s| aci_str(&s))?, r.timestamp?))).collect();
             return Ok(Parsed::ReadSync { items });
+        }
+        if let Some(c) = &sm.configuration { return Ok(Parsed::Config(c.clone())); }
+        if let Some(b) = &sm.blocked {
+            let bin = b.acis_binary.iter().cloned().chain(b.blocked_acis.iter().filter_map(|x| x.aci_binary.clone()));
+            let acis = b.acis.iter().map(|a| a.to_lowercase()).chain(bin.filter_map(|x| ServiceId::parse_from_service_id_binary(&x)).filter_map(|s| aci_str(&s))).collect();
+            return Ok(Parsed::Blocked(acis));
         }
         if let Some(b) = sm.contacts.as_ref().and_then(|c| c.blob.as_ref()) { return Ok(Parsed::Contacts { ptr: b.encode_to_vec() }); }
     }
@@ -328,6 +340,14 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
                 done(Event::ReadSync { n })
             }
             Ok(Parsed::Contacts { ptr }) => done(Event::ContactsBlob { ptr }),
+            Ok(Parsed::Config(c)) => {
+                // stored before the ack: a failing disk means redelivery, not a lost setting
+                for (k, v) in [("readReceipts", c.read_receipts), ("typingIndicators", c.typing_indicators), ("unidentifiedDeliveryIndicators", c.unidentified_delivery_indicators), ("linkPreviews", c.link_previews)] {
+                    if let Some(v) = v { store.cfg_set(k, v)?; }
+                }
+                done(Event::Config { read_receipts: c.read_receipts, typing: c.typing_indicators })
+            }
+            Ok(Parsed::Blocked(acis)) => { store.set_blocked(&acis)?; done(Event::Blocked { n: acis.len() }) }
             Ok(Parsed::Offer { thread, id, video, ts }) => {
                 let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 if now.saturating_sub(ts) > call::OFFER_TTL_MS {
