@@ -17,6 +17,8 @@ fn main() {
             .flag("-mtune=mpcore")
             .flag("-mfloat-abi=hard")
             .flag("-mtp=soft")
+            // newlib ARM: int32_t is long, shine psy.c mixes it with int (same size, GCC 14 turns the mismatch into an error)
+            .flag("-Wno-error=incompatible-pointer-types")
             .opt_level(3);
     }
     b.compile("shine");

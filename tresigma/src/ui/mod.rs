@@ -5,6 +5,7 @@ pub mod backend;
 mod font_data;
 pub mod gfx;
 mod kbd;
+mod voice;
 
 use backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread};
 use std::{sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
@@ -23,7 +24,7 @@ pub struct Input { pub down: KeyPad, pub held: KeyPad, pub touch: Option<(i32, i
 impl Input { fn any(&self) -> bool { !self.down.is_empty() || !self.held.is_empty() || self.touch.is_some() } }
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Scr { Link, List, Chat, Viewer }
+pub enum Scr { Link, List, Chat, Viewer, Rec }
 
 type R4 = (i32, i32, i32, i32);
 fn inr(r: R4, t: Option<(i32, i32)>) -> bool { t.is_some_and(|(x, y)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) }
@@ -39,7 +40,8 @@ const R_SEND: R4 = (4, 84, 152, 40);
 const R_WRITE: R4 = (164, 84, 152, 40);
 const R_ATT: R4 = (4, 134, 152, 40);
 const R_NXT: R4 = (164, 134, 152, 40);
-const R_BACK: R4 = (4, 190, 312, 40);
+const R_BACK: R4 = (4, 190, 152, 40);
+const R_REC: R4 = (164, 190, 152, 40);
 const BUBBLE_W: i32 = 250;
 const TOAST_FRAMES: u32 = 360;
 
@@ -94,13 +96,15 @@ pub struct App<B: Backend> {
     last_input: Instant,
     /// Idle time before auto-lock (from the backend; tests may shorten it).
     pub idle_limit: Option<Duration>,
+    /// Voice screen: why the mic could not start.
+    rec_err: Option<String>,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -175,6 +179,7 @@ impl<B: Backend> App<B> {
     pub fn lock_now(&mut self) {
         if self.be.lock_state() != LockState::Open { return; }
         self.be.att_stop();
+        self.be.voice_cancel();
         self.be.lock();
         self.chat = None;
         self.threads.clear();
@@ -279,6 +284,7 @@ impl<B: Backend> App<B> {
                 }
                 if d.contains(KeyPad::A) { self.open_chat(); }
             }
+            Scr::Rec => self.update_rec(inp),
             Scr::Chat if self.typing => {
                 match self.kbd.handle(inp, &mut self.draft) { KbdEv::Send => self.send(), KbdEv::Close => self.typing = false, KbdEv::None => {} }
             }
@@ -290,6 +296,7 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
                 if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
+                if d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t)) { self.enter_rec(); }
                 if d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t))) { self.typing = true; }
                 if inp.tdown && inr(R_SEND, t) { self.send(); }
                 if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.be.att_stop(); self.scr = Scr::List; self.chat = None; self.draft.clear(); }
@@ -335,6 +342,7 @@ impl<B: Backend> App<B> {
             Scr::Link => self.draw_link(top, bot),
             Scr::List => self.draw_list(top, bot),
             Scr::Viewer => self.draw_viewer(top, bot),
+            Scr::Rec => self.draw_rec(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
         if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }
@@ -508,7 +516,7 @@ impl<B: Backend> App<B> {
         let ok = !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG)] {
+        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", FG)] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }

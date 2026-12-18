@@ -3,14 +3,15 @@
 //! Phases: Link (provisioning websocket, QR regenerated on close/timeout) -> Run (`engine::Engine` on the authenticated socket).
 use crate::net::*;
 use crate::media::Media;
-use crate::ui::backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread};
+use crate::voice::VoiceCtl;
+use crate::ui::backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread, VoiceState};
 use rand::rngs::OsRng;
 use rand_core::TryRngCore as _;
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::{Duration, Instant, SystemTime}};
 use tresigma_core::{
     attach,
     crypt::{self, CryptError, EncStorage, KdfParams, KeySlot},
-    engine::{Engine, Notice},
+    engine::{Engine, Net as _, Notice},
     flow::{self, Account},
     provisioning::ProvisioningCipher,
     store::{FsStorage, MessageDb, Store, Storage},
@@ -191,6 +192,7 @@ pub struct RealBackend {
     status: String,
     last_diag: String,
     media: Media,
+    pub voice: VoiceCtl,
 }
 
 /// Wrong-passphrase backoff: free for 2 failures, then 5 s doubling up to 15 min. Only slows the UI: an attacker with the SD
@@ -247,7 +249,7 @@ impl RealBackend {
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
             .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(5.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
-        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new() }
+        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new(), voice: VoiceCtl::new() }
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }
@@ -305,6 +307,23 @@ impl RealBackend {
     }
 }
 
+#[cfg(feature = "sim-primary")]
+impl RealBackend {
+    /// Decrypts what Bob received (pointer + blob from the fake CDN) into `path`; returns a one-line description for the sim log.
+    pub fn sim_voice_dump(&mut self, path: &str) -> String {
+        use tresigma_core::proto::attachment_pointer::AttachmentIdentifier as Id;
+        let Phase::Run(e) = &mut self.phase else { return "no engine".into() };
+        let Some(p) = e.net.bob_last_pointer().and_then(|b| attach::parse(&b)) else { return "Bob received no attachment".into() };
+        let Some(Id::CdnKey(k)) = p.attachment_identifier.clone() else { return "no cdn key".into() };
+        let Some(mut blob) = e.net.cdn_blob(&k).cloned() else { return format!("cdn has no blob {k}") };
+        let digest_ok = tresigma_media::digest(&blob)[..] == *p.digest.as_deref().unwrap_or(&[]);
+        let r = tresigma_media::decrypt_in_place(&mut blob, p.key.as_deref().unwrap_or(&[]), p.digest.as_deref().unwrap_or(&[]), p.size.unwrap_or(0));
+        let _ = std::fs::write(path, &blob);
+        format!("Bob got {:?} flags {:?} cdn {:?} size {:?} dur {:?}s waveform {} uploadTs {:?}; blob {} B digest_ok {digest_ok} decrypt {:?}; plaintext {} B -> {path}",
+            p.content_type, p.flags, p.cdn_number, p.size, p.audio_duration_seconds, p.audio_waveform.as_ref().map_or(0, Vec::len), p.upload_timestamp, e.net.cdn_blob(&k).map_or(0, Vec::len), r.is_ok(), blob.len())
+    }
+}
+
 impl Backend for RealBackend {
     fn lock_state(&self) -> LockState {
         match self.phase { Phase::Locked => LockState::Unlock, Phase::Setup(m) => LockState::Setup { migrate: m }, _ => LockState::Open }
@@ -334,6 +353,7 @@ impl Backend for RealBackend {
         unsafe { ts_close() };
         self.slot.lock();
         self.media = Media::new();
+        self.voice = VoiceCtl::new();
         self.ids.borrow_mut().clear();
         self.read.borrow_mut().clear();
         (self.pending, self.toasts, self.own, self.err, self.status) = (vec![], vec![], String::new(), None, String::new());
@@ -365,6 +385,7 @@ impl Backend for RealBackend {
         e.enqueue(&aci, text, self.last_ts);
     }
     fn att_open(&mut self, id: u32, ts: u64) {
+        if self.voice.busy() { return; } // the CDN socket is in use by the upload
         let Some(aci) = self.aci(id) else { return };
         let p = self.db.load(&aci).unwrap_or_default().into_iter().find(|m| m.ts == ts).and_then(|m| m.att).and_then(|a| attach::parse(&a));
         if let Some(p) = p { self.media.open(ts, p); }
@@ -375,6 +396,18 @@ impl Backend for RealBackend {
         self.media.stop(e);
     }
     fn att_status(&self) -> AttStatus { self.media.status() }
+    fn voice_start(&mut self) -> Result<(), String> {
+        if !matches!(self.phase, Phase::Run(_)) { return Err("Sin conexion".into()); }
+        self.media.stop::<Enc, NetImpl>(None); // the CDN socket and the audio channel are shared with downloads/playback
+        self.voice.start()
+    }
+    fn voice_stop(&mut self) { self.voice.stop(); }
+    fn voice_send(&mut self, id: u32) { if let Some(aci) = self.aci(id) { self.voice.send(aci); } }
+    fn voice_cancel(&mut self) {
+        if self.voice.busy() { if let Phase::Run(e) = &mut self.phase { e.net.dl_close(); } }
+        self.voice.cancel();
+    }
+    fn voice_status(&self) -> VoiceState { self.voice.status() }
     fn status(&self) -> String { self.status.clone() }
     fn take_toast(&mut self) -> Option<String> { if self.toasts.is_empty() { None } else { Some(self.toasts.remove(0)) } }
     fn link_url(&self) -> Option<String> { if let Phase::Link(l) = &self.phase { l.url.clone() } else { None } }
@@ -396,6 +429,7 @@ impl Backend for RealBackend {
             },
             Phase::Run(e) => {
                 changed |= self.media.tick(Some(&mut **e));
+                changed |= self.voice.tick(Some(&mut **e));
                 let d = e.diag();
                 if d != self.last_diag { diag_log(self.dir, &d); self.last_diag = d; }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick

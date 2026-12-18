@@ -7,6 +7,7 @@ mod media;
 mod net;
 mod real;
 mod ui;
+mod voice;
 
 use ctru::prelude::*;
 use real::RealBackend;
@@ -89,6 +90,8 @@ mod simdemo {
         let (mut peak, mut min_free) = (0, u32::MAX);
         let mut last_url = None;
         let mut last_att = String::new();
+        let mut did = 0u32;
+        fn snap_once(d: &mut u32, bit: u32) -> bool { let r = *d & bit == 0; *d |= bit; r }
         // "Hola ñá": shift H o l a space ñ á (key centres of the touch keyboard), then Enviar
         let taps = [(24, 187), (192, 155), (272, 123), (288, 155), (32, 155), (150, 219), (208, 91), (16, 91)];
         loop {
@@ -135,7 +138,24 @@ mod simdemo {
                 6 if sf == 26 => { press = Some(KeyPad::X); stage = 7; sf = 0; log("open voice"); } // voice note
                 7 if matches!(app.be.att_status(), ui::backend::AttStatus::Audio { pos_ms, .. } if pos_ms > 2500) => { snap = Some("9_voice_playing"); press = Some(KeyPad::X); stage = 8; sf = 0; } // X again = pause
                 8 if sf == 20 => { snap = Some("10_voice_paused"); }
-                8 if sf == 60 => { stage = 20; sf = 0; }
+                8 if sf == 60 => { stage = 40; sf = 0; }
+                // voice note out: SELECT opens the recorder, X records the synthetic tone, A uploads to the fake CDN
+                40 if sf == 5 => { press = Some(KeyPad::SELECT); }
+                40 if sf == 15 => { snap = Some("voice_send_1_ready"); }
+                40 if sf == 20 => { press = Some(KeyPad::X); stage = 41; sf = 0; log("voice: record"); }
+                41 if matches!(app.be.voice_status(), ui::backend::VoiceState::Recording { ms, .. } if ms >= 3000) && sf % 30 == 0 && snap_once(&mut did, 1) => { snap = Some("voice_send_2_recording"); }
+                41 if matches!(app.be.voice_status(), ui::backend::VoiceState::Recording { ms, .. } if ms >= 4200) => { press = Some(KeyPad::X); stage = 42; sf = 0; }
+                41 if sf > 60 * 20 => { log("voice: recording timeout"); break; }
+                42 if sf == 10 => { snap = Some("voice_send_3_ready"); log(&format!("voice: status {:?}, encoder cpu {} ms", app.be.voice_status(), app.be.voice.last_cpu.as_millis())); }
+                42 if sf == 14 => { press = Some(KeyPad::A); stage = 43; sf = 0; log("voice: send"); }
+                43 if matches!(app.be.voice_status(), ui::backend::VoiceState::Working { pct, .. } if pct >= 30) && snap_once(&mut did, 2) => { snap = Some("voice_send_4_uploading"); }
+                43 if app.scr == ui::Scr::Chat && app.be.messages(1).iter().any(|m| m.from_me && m.att.is_some()) => { stage = 44; sf = 0; log("voice: sent bubble in chat"); }
+                43 if sf > 60 * 60 => { log(&format!("voice: upload timeout, status {:?}", app.be.voice_status())); break; }
+                44 if sf == 2 => { press = Some(KeyPad::R); }
+                44 if sf == 10 => { snap = Some("voice_send_5_chat_sent"); log(&app.be.sim_voice_dump(&format!("{DIR}/ui/voice_out.mp3"))); }
+                44 if sf == 14 => { press = Some(KeyPad::X); stage = 45; sf = 0; log("voice: open own note"); }
+                45 if matches!(app.be.att_status(), ui::backend::AttStatus::Audio { pos_ms, .. } if pos_ms > 1500) => { snap = Some("voice_send_6_playing"); press = Some(KeyPad::X); stage = 20; sf = 0; }
+                45 if sf > 60 * 40 => { log(&format!("voice: playback timeout, att {}", att_text(&app.be.att_status()))); stage = 20; sf = 0; }
                 5 | 7 if sf > 60 * 60 => { log("attachment stage timeout"); break; }
                                 20 if sf == 2 => { press = Some(KeyPad::R); } // back to the newest messages
                 20 if sf == 5 => { app.be.sim_call(0); stage = 21; sf = 0; } // Bob rings: auto-declined

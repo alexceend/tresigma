@@ -22,6 +22,21 @@ pub enum AttStatus {
     Audio { ts: u64, paused: bool, pos_ms: u32 },
 }
 
+/// Voice-note recorder / uploader as the UI sees it (`Backend::voice_*`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum VoiceState {
+    Idle,
+    /// `level` 0..=255 (recent peak), `bars` the waveform so far (one byte per 100 ms).
+    Recording { ms: u32, level: u8, bars: Vec<u8> },
+    /// Stopped: can be sent, re-recorded or discarded.
+    Ready { ms: u32 },
+    /// Encrypting / uploading, with percentage.
+    Working { text: String, pct: u32 },
+    /// Handed to the send queue.
+    Sent,
+    Err(String),
+}
+
 /// Passphrase gate in front of everything else. `Setup`: no passphrase yet (`migrate`: unencrypted data from an older version was found).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LockState { Open, Unlock, Setup { migrate: bool } }
@@ -49,6 +64,15 @@ pub trait Backend {
     /// Close the image viewer / stop audio / cancel the download.
     fn att_stop(&mut self) {}
     fn att_status(&self) -> AttStatus { AttStatus::Idle }
+    /// Voice notes: start recording from the mic (stops any playback). `Err` = text for the user.
+    fn voice_start(&mut self) -> Result<(), String> { Err("Sin microfono".into()) }
+    /// Stop recording (the clip stays in `Ready`).
+    fn voice_stop(&mut self) {}
+    /// Encrypt + upload the clip and queue it for `thread`.
+    fn voice_send(&mut self, _thread: u32) {}
+    /// Discard the clip / abort the upload / acknowledge `Sent` or `Err`.
+    fn voice_cancel(&mut self) {}
+    fn voice_status(&self) -> VoiceState { VoiceState::Idle }
     /// `sgnl://linkdevice?...` to show as QR while unlinked.
     fn link_url(&self) -> Option<String> { None }
     fn linked(&self) -> bool { true }

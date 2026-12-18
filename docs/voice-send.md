@@ -81,3 +81,23 @@ the real test fails. Header names/values with CR/LF are rejected.
   production upload URL host is `cdnN.signal.org`, whether the pinned CA covers the upload hosts.
 * How the iOS/Android/Desktop apps render the received MP3 as a voice note.
 * Encoder CPU cost on a real Old 3DS (measured in Azahar only; see section 5).
+
+## 4. Implementation and results
+
+* `tresigma-mp3`: shine wrapper (16 kHz mono, 32 kbit/s CBR MPEG-2 Layer III, quality 0). Host tests: frame headers, chunking
+  invariance, `ffprobe` (codec mp3, 16000 Hz, mono, duration) and `ffmpeg` decode with a 440 Hz magnitude check.
+  `tresigma-dec/tests/own_voice_note.rs`: our own player decodes it.
+* `tresigma-core/src/upload.rs`: form parsing/validation, cdn2/cdn3 requests, response head reader, padding buckets, pointer
+  builder, `UploadJob` (16 KB per tick over the new `Net::dl_write`). `send.rs`: attachment DataMessage + sync transcript.
+  `engine.rs`: `rest()`, `enqueue_att()`. Sim CDN fake (POST/PATCH/PUT) and tests for cdn2 and cdn3 (Bob decrypts the blob back).
+* App: `tresigma/src/voice.rs` (mic ring -> resample 16360->16000 -> encode per frame; pad, encrypt, upload, queue),
+  `tresigma/src/ui/voice.rs` (screen). Chat: SELECT or the "Voz" button opens it; X record/stop, A send, B cancel; max 60 s.
+  The mic only runs on that screen; lock/sleep drops it; opening attachments is refused while uploading (shared CDN socket).
+* Sim run (Azahar, synthetic tone, `--features sim-primary`): screenshots `docs/screens/voice_send_*.png`; the decrypted file Bob
+  received (`ffprobe`): mp3, 16000 Hz, mono, 4.7 s; pointer: audio/mpeg, flags 1, cdn 3, digest verified, waveform 46 bars.
+  Encoder cost in the emulator clock: 184 ms CPU for 4.64 s of audio (about 40 ms per second, 4 % of a core; the emulator is not
+  cycle accurate, a real Old 3DS can be several times slower: not verified).
+* Memory: the encoded clip is at most about 240 KB (60 s); padding + encryption holds two copies briefly (about 0.5 MB peak), the
+  upload job one. Sim heap peak 1.85 MB for the whole session. Mic ring 192 KB, freed when leaving the screen.
+* Found on the way: the DSP channel kept the "paused" state of a previous note, so a new note opened after pausing never
+  played (`audio.rs`, one line).

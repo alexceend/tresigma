@@ -12,6 +12,8 @@ rand = "0.9"
 tresigma-core = { path = "../tresigma-core" }
 tresigma-media = { path = "../tresigma-media" }
 tresigma-dec = { path = "../tresigma-dec" }
+tresigma-mp3 = { path = "../tresigma-mp3" }
+ctru-sys = { git = "https://github.com/rust3ds/ctru-rs" }
 rand_core = "0.9"
 zeroize = "1"
 

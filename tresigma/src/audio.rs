@@ -45,6 +45,7 @@ impl Player {
         ch.set_format(AudioFormat::PCM16Mono);
         ch.set_sample_rate(rate as f32);
         ch.clear_queue();
+        ch.set_paused(false); // the DSP channel keeps a pause left by the previous note
         let waves = (0..4).map(|_| Wave::new({ let mut v = Vec::with_capacity_in(WAVE_SAMPLES * 2, LinearAllocator); v.resize(WAVE_SAMPLES * 2, 0u8); v.into_boxed_slice() }, AudioFormat::PCM16Mono, false)).collect();
         Ok(Player { ch, dec, rate, waves, inflight: vec![0; 4], stage: Vec::with_capacity(WAVE_SAMPLES * 2), eof: false, done_samples: 0, paused: false })
     }

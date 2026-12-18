@@ -11,3 +11,6 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["aac", "
 
 [profile.release]
 overflow-checks = false
+
+[dev-dependencies]
+tresigma-mp3 = { path = "../tresigma-mp3" }

@@ -221,6 +221,10 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
+    /// What Bob last received as an attachment (encoded pointer) and the blob the fake CDN stored for it (sim run / tests).
+    pub fn bob_last_pointer(&self) -> Option<Vec<u8>> { self.bob.db.load(&self.our_aci).ok()?.into_iter().rev().find_map(|m| m.att) }
+    pub fn cdn_blob(&self, key: &str) -> Option<&Vec<u8>> { self.cdn.get(&format!("/attachments/{key}")) }
+
     /// Queue an extra Bob message (tests).
     pub fn push_peer_text(&mut self, text: &str, ts: u64) { let f = self.peer_frame(text, ts); self.out.push_back((Instant::now(), f)); }
     pub fn bob_messages(&self) -> Vec<(bool, String)> {

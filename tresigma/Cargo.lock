@@ -2143,6 +2143,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "ctru-rs",
+ "ctru-sys",
  "libsignal-protocol",
  "qrcode",
  "rand 0.9.5",
@@ -2150,6 +2151,7 @@ dependencies = [
  "tresigma-core",
  "tresigma-dec",
  "tresigma-media",
+ "tresigma-mp3",
  "zeroize",
 ]
 
@@ -2194,6 +2196,13 @@ dependencies = [
  "jpeg-decoder",
  "png",
  "sha2",
+]
+
+[[package]]
+name = "tresigma-mp3"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
