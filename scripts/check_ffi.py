@@ -220,7 +220,13 @@ def main():
     if "--root" in sys.argv: root = sys.argv[sys.argv.index("--root") + 1]
     if "--selftest" in sys.argv: return selftest(root)
     rs, cs, hs = repo_files(root)
-    n, fails, notes = check(rs, cs, hs)
+    # the two TLS backends define the same ts_*/tc_* symbols and only one is linked: check the Rust side against each of them alone
+    alt = [c for c in cs if c.endswith("/tls.c") or c.endswith("/tls_wolf.c")]
+    passes = [[c for c in cs if c not in alt or c == a] for a in alt] or [cs]
+    n, fails, notes = 0, [], []
+    for pc in passes:
+        n1, f1, no1 = check(rs, pc, hs)
+        n, fails, notes = n1, fails + [x for x in f1 if x not in fails], notes + [x for x in no1 if x not in notes]
     for x in notes: print("note:", x)
     for x in fails: print("FAIL:", x)
     print(f"check-ffi: {n} extern \"C\" declarations in {len(rs)} Rust files, {len(cs)} C files + {len(hs)} SDK headers: {'FAIL' if fails else 'OK'}")

@@ -3,6 +3,7 @@ Componentes de terceros (resumen de THIRD_PARTY_NOTICES.md; texto completo en el
 - symphonia 0.6.1 (decodificar AAC/MP3, sin modificar), hpke-rs: MPL-2.0 (codigo fuente en github.com/pdeljanov/Symphonia)
 - shine (codificador MP3): LGPL-2.0-or-later, enlazado estaticamente, sin modificar; bajo el "o posterior" se usa dentro de esta app AGPL-3.0-or-later
 - mbedtls 2.28.8 (TLS): Apache-2.0 o GPL-2.0-or-later (se usa Apache-2.0)
+- wolfSSL 5.9.4 (TLS alternativo, solo en builds con la opcion tls-wolfssl): GPL-3.0-or-later, sin modificar
 - jpeg-decoder 0.3.2 (modificado 1 linea), image-webp 0.2.5 (modificado, ver PATCH.md): MIT o Apache-2.0
 - ctru-rs, ctru-sys, libctru (acceso a la 3DS): Zlib
 - curve25519-dalek, x25519-dalek, subtle: BSD-3-Clause

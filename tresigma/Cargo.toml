@@ -25,6 +25,8 @@ path = "src/ui/demo.rs"
 required-features = ["ui-demo"]
 
 [features]
+# TLS backend: default mbedtls 2.28 (src/tls.c); `tls-wolfssl` swaps in wolfSSL 5.9.4 (src/tls_wolf.c, needs scripts/build_wolfssl.sh). See docs/wolfssl-migration.md.
+tls-wolfssl = []
 # UI demo: mock backend + scripted input playback (src/ui/demo.rs).
 ui-demo = []
 # Test only: fake primary device + stubbed PUT /v1/devices/link (never in release builds).

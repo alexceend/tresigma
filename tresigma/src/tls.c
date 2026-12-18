@@ -16,6 +16,10 @@
 #include "mbedtls/net_sockets.h"
 #include "mbedtls/ecp.h"
 #include "mbedtls/sha1.h"
+#include <arpa/inet.h>
+#ifdef TS_TLS_TEST
+#include "tls_test.h"
+#endif
 
 // Two independent connections share the DRBG and CA: slot 0 = websocket (and one-shot HTTPS), slot 1 = CDN download.
 typedef struct { mbedtls_ssl_context ssl; mbedtls_ssl_config conf; int fd, up, timeout; } conn_t;
@@ -23,6 +27,11 @@ static mbedtls_ctr_drbg_context drbg; static mbedtls_x509_crt ca;
 static conn_t C[2] = { { .fd = -1, .timeout = -1 }, { .fd = -1, .timeout = -1 } };
 #define CONNECT_MS 10000
 #define HANDSHAKE_MS 15000
+#ifdef TS_TLS_TEST
+#define TS_FREEAI(a) do { if ((a) != &tai) freeaddrinfo(a); } while (0)
+#else
+#define TS_FREEAI(a) freeaddrinfo(a)
+#endif
 static int inited = 0; static char err[160];
 
 const char *ts_err(void) { return err; }
@@ -53,13 +62,18 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 		inited = 1;
 	}
 	struct addrinfo hints = {0}, *ai; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+#ifdef TS_TLS_TEST
+	struct sockaddr_in tsa; struct addrinfo tai = {0}; unsigned tcal = 0; unsigned char *tca = ts_test_ca(&tcal);
+	if (tca) { mbedtls_x509_crt_free(&ca); mbedtls_x509_crt_init(&ca); if (mbedtls_x509_crt_parse_der(&ca, tca, tcal)) return fail("test ca", -1); }
+	if (ts_test_addr(&tsa)) { tai.ai_addr = (struct sockaddr *)&tsa; tai.ai_addrlen = sizeof tsa; ai = &tai; r = 0; } else
+#endif
 	if ((r = getaddrinfo(host, "443", &hints, &ai))) { snprintf(err, sizeof err, "DNS failed (%d)", r); return -1; }
 	k->fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (k->fd < 0) { freeaddrinfo(ai); snprintf(err, sizeof err, "socket failed"); return -1; }
+	if (k->fd < 0) { TS_FREEAI(ai); snprintf(err, sizeof err, "socket failed"); return -1; }
 	// non-blocking connect bounded by CONNECT_MS: a black-holed network must not freeze the (single-threaded) UI for minutes
 	int fl = fcntl(k->fd, F_GETFL, 0); fcntl(k->fd, F_SETFL, fl | O_NONBLOCK);
 	r = connect(k->fd, ai->ai_addr, ai->ai_addrlen);
-	freeaddrinfo(ai);
+	TS_FREEAI(ai);
 	int e0 = errno, pr = 0, rev = 0;
 	if (r < 0 && (e0 == EINPROGRESS || e0 == EAGAIN || e0 == EWOULDBLOCK)) {
 		// libctru's getsockopt(SO_ERROR) is unreliable: decide from poll's revents (POLLOUT without POLLERR/POLLHUP = connected)
@@ -68,6 +82,9 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 	}
 	if (r < 0) { snprintf(err, sizeof err, "TCP connect failed or timed out (errno %d poll %d rev 0x%x)", e0, pr, rev); tc_close(h); return -1; }
 	fcntl(k->fd, F_SETFL, fl);
+#ifdef TS_TLS_TEST
+	int a0 = ts_arena();
+#endif
 	mbedtls_ssl_init(&k->ssl); mbedtls_ssl_config_init(&k->conf); k->up = 1;
 	// ECDHE-RSA only: otherwise chat.signal.org serves an Ed25519 leaf mbedtls can't verify. Same for the CDNs; Signal's private CA is the only trust root.
 	static const int suites[] = { MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, 0 };
@@ -91,13 +108,20 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 	mbedtls_ssl_set_bio(&k->ssl, k, snd, rcv, NULL);
 	// handshake bounded by HANDSHAKE_MS: rcv polls in 200 ms slices (WANT_READ) and we check the deadline between slices
 	k->timeout = 200;
-	u64 end = osGetTime() + HANDSHAKE_MS;
+	u64 t0 = osGetTime(), end = t0 + HANDSHAKE_MS;
 	while ((r = mbedtls_ssl_handshake(&k->ssl)) == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
 		if (osGetTime() > end) { snprintf(err, sizeof err, "TLS handshake timed out"); tc_close(h); return -1; }
 	}
-	if (r) { fail("TLS handshake", r); tc_close(h); return -1; }
+	if (r) { fail("TLS handshake", r);
+#ifdef TS_TLS_TEST
+		ts_tlog("mbedtls %s FAIL %s", host, err);
+#endif
+		tc_close(h); return -1; }
 	// belt and braces: VERIFY_REQUIRED already aborts on failure, but never hand out a connection without a verified peer certificate
 	if (mbedtls_ssl_get_peer_cert(&k->ssl) == NULL || mbedtls_ssl_get_verify_result(&k->ssl) != 0) { snprintf(err, sizeof err, "TLS peer not verified"); tc_close(h); return -1; }
+#ifdef TS_TLS_TEST
+	ts_tlog("mbedtls %s OK %s %s peer-key=%s handshake=%llums heap-arena-delta=%dK", host, mbedtls_ssl_get_version(&k->ssl), mbedtls_ssl_get_ciphersuite(&k->ssl), mbedtls_pk_get_name(&mbedtls_ssl_get_peer_cert(&k->ssl)->pk), (unsigned long long)(osGetTime() - t0), (ts_arena() - a0) / 1024);
+#endif
 	k->timeout = -1;
 	return 0;
 }
