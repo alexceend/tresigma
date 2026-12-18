@@ -172,6 +172,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         else { "Reconectando..." }
     }
     pub fn online(&self) -> bool { self.up }
+    /// Messages still waiting to be sent (tests, UI "sending" state).
+    pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
     pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
 
@@ -285,6 +287,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
                     Event::Response { id, status, .. } => format!("response id={id} status={status}"),
                 };
+                if h.key_changed { self.last_ev = format!("identity changed; {}", self.last_ev); n.push(Notice::Changed); }
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
                 if let Some((aci, key)) = &h.key { self.learn_key(aci, key); }
                 // phone number from the sealed-sender certificate: last-resort display name (stored encrypted, never logged)
@@ -342,7 +345,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// isMessageRequestAccepted + not blocked); its delivery receipts have no such gate, we apply it to both so that a stranger
     /// cannot learn that this number is online. Before the first contacts sync only the "we wrote to them" half can apply.
     fn rcpt_allowed(&self, peer: &str) -> bool {
-        if self.store.is_blocked(peer) { return false; }
+        if self.store.is_blocked(peer) || self.store.identity.trust_state(peer) == crate::store::TrustState::Changed { return false; }
         let known = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.split_once('\t').is_some_and(|(a, _)| a == peer)));
         known || self.db.load(peer).is_ok_and(|m| m.iter().any(|m| m.outgoing && m.call.is_none()))
     }
@@ -560,7 +563,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 match st { 200 => {}, 404 => return Err("contacto no registrado".into()), s => return Err(format!("claves del contacto: HTTP {s}")) }
                 let bundles: Vec<_> = send::parse_bundles(&body).map_err(es)?.into_iter()
                     .filter(|b| b.device_id().is_ok_and(|x| Some(u32::from(x)) != skip)).collect();
-                send::process_bundles(&mut self.store, rng, &local, dest, &bundles, SystemTime::now()).map_err(es)?;
+                if let Err(e) = send::process_bundles(&mut self.store, rng, &local, dest, &bundles, SystemTime::now()) {
+                    return Err(if self.store.identity.trust_state(dest) == crate::store::TrustState::Changed { send::KEY_CHANGED.into() } else { es(e) });
+                }
                 for x in send::target_devices(&self.store, dest, skip).map_err(es)? { if !devs.contains(&x) { devs.push(x); } }
             }
             if !send::missing_sessions(&self.store, dest, &devs).map_err(es)?.is_empty() { return Err("sin sesion con el contacto".into()); }
@@ -585,6 +590,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     fn send_one<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &Out) -> Result<(), String> {
         let own = self.acct.aci.clone();
+        // the contact's key changed and the user has not approved it: nothing leaves (receipts and hangups are simply dropped)
+        if o.dest != own && self.store.identity.trust_state(&o.dest) == crate::store::TrustState::Changed {
+            return if o.raw.is_some() { Ok(()) } else { Err(send::KEY_CHANGED.into()) };
+        }
         if let Some(a) = &o.att {
             let ptr = attach::parse(a).ok_or("adjunto invalido")?;
             if o.dest == own {

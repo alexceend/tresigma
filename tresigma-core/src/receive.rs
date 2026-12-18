@@ -80,6 +80,8 @@ pub struct Handled {
     pub skdm: bool,
     /// (sender ACI, E.164) from a sealed-sender certificate. Personal data: the engine stores it in the contact record and never logs it.
     pub number: Option<(String, String)>,
+    /// A contact's identity key differs from the approved one (recorded before the ack; the message itself was accepted and stored).
+    pub key_changed: bool,
 }
 
 pub fn ack(id: u64, status: u32) -> Vec<u8> {
@@ -276,6 +278,7 @@ pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
     let mut h = handle_inner(store, db, ctx, rng, frame, &mut skdm, &mut num)?;
     h.skdm = skdm;
     h.number = num;
+    h.key_changed = store.identity.take_changed();
     Ok(h)
 }
 
@@ -284,11 +287,11 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
 ) -> Result<Handled, Error> {
     let m = WebSocketMessage::decode(frame).map_err(|_| Error::Protobuf)?;
     if let Some(r) = m.response.filter(|_| m.r#type == Some(web_socket_message::Type::Response as i32)) {
-        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false, number: None });
+        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false, number: None, key_changed: false });
     }
     let req = m.request.ok_or(Error::BadMessage("websocket frame without request"))?;
     let id = req.id.unwrap_or(0);
-    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false, number: None });
+    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false, number: None, key_changed: false });
     match (req.verb.as_deref(), req.path.as_deref()) {
         (Some("PUT"), Some("/api/v1/queue/empty")) => return done(Event::QueueEmpty),
         (Some("PUT"), Some("/api/v1/message")) => {}
@@ -304,11 +307,11 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
         // is NOT acked: the server keeps it and redelivers on the next connection, when the distribution message may have arrived.
         // After MAX_DEFERRALS deliveries we ack and drop it (it would otherwise be redelivered forever).
         Err(SignalProtocolError::NoSenderKeyState { .. }) => {
-            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None }); }
+            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }); }
             let guid: String = env.server_guid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| format!("{}-{}", env.source_service_id.as_deref().unwrap_or("x"), env.client_timestamp.unwrap_or(0)));
             let n = crate::group::defer_bump(&store.shared(), &guid).map_err(|e| Error::Io(e.to_string()))?;
             if n >= crate::group::MAX_DEFERRALS { done(Event::SenderKey("no key for a group message after 3 deliveries: acked and dropped")) }
-            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None }) }
+            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }) }
         }
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),

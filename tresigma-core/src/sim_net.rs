@@ -362,6 +362,15 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
+    /// Bob reinstalls Signal: a brand-new identity key and no sessions; his next message to us is a PreKey message with the new key,
+    /// and his prekey bundle now carries it.
+    pub fn bob_reinstall(&mut self) {
+        let id = IdentityKeyPair::generate(&mut self.rng);
+        self.bob = Peer::new(&mut self.rng, BOB_ACI, 1, id);
+        let b = self.our_bundle.clone();
+        block_on(process_prekey_bundle(&ProtocolAddress::new(self.our_aci.clone(), b.device_id().unwrap()), &self.bob.local(), &mut self.bob.store.session, &mut self.bob.store.identity, &b, SystemTime::now(), &mut self.rng)).unwrap();
+    }
+
     /// Our phone syncs its settings (`SyncMessage.Configuration`).
     pub fn push_phone_config(&mut self, read_receipts: Option<bool>, typing: Option<bool>, delay: Duration) {
         use crate::proto::{sync_message::Configuration, Content, SyncMessage};
@@ -1038,6 +1047,109 @@ mod tests {
         let mut e = full_engine(&mut rng);
         e.enqueue(BOB_ACI, "hola", now_ms());
         run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+    }
+
+    fn trust(e: &Engine<MemStorage, FakeNet>) -> crate::store::TrustState { e.store.identity.trust_state(BOB_ACI) }
+    fn bob_addr() -> ProtocolAddress { ProtocolAddress::new(BOB_ACI.to_string(), DeviceId::new(1).unwrap()) }
+    fn safety(e: &Engine<MemStorage, FakeNet>) -> String {
+        let (me, key) = (block_on(e.store.identity.get_identity_key_pair()).unwrap(), e.store.identity.current_key(BOB_ACI).unwrap());
+        crate::store::safety_number(&e.acct.aci, me.identity_key(), BOB_ACI, &key).unwrap()
+    }
+
+    #[test]
+    fn contact_reinstall_is_accepted_flagged_blocks_sending_until_approved_and_loses_nothing() {
+        use crate::store::TrustState::*;
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        assert_eq!(trust(&e), Unverified);
+        let before = safety(&e);
+        assert_eq!(before.len(), 60);
+        // Bob reinstalls: his next message is stored (not rejected, not lost), the contact is flagged, the diag says so (label only)
+        e.net.bob_reinstall();
+        e.net.push_peer_text("soy yo otra vez", now_ms());
+        let (acks, mut label) = (e.net.acks.len(), false);
+        run_until(&mut e, &mut rng, |e| { label |= e.diag().contains("identity changed"); bodies(e, BOB_ACI).len() == 2 });
+        assert!(label && e.net.acks.len() > acks);
+        assert_eq!(bodies(&e, BOB_ACI)[1].1, "soy yo otra vez");
+        assert_eq!(trust(&e), Changed);
+        assert_ne!(safety(&e), before, "the number shown is the NEW key's");
+        assert!(!e.diag().contains("soy yo"));
+        // sending is refused with a specific reason and nothing reaches the server; receipts to him are dropped too
+        let puts = e.net.log.iter().filter(|l| l.starts_with("PUT /v1/messages/bbbb")).count();
+        let ts = now_ms();
+        e.enqueue(BOB_ACI, "no debe salir", ts);
+        let n = run_until(&mut e, &mut rng, |e| e.outbox_len() == 0);
+        assert!(n.contains(&Notice::Failed(ts, crate::send::KEY_CHANGED.into())), "{n:?}");
+        assert_eq!(e.net.log.iter().filter(|l| l.starts_with("PUT /v1/messages/bbbb")).count(), puts);
+        assert!(!e.store.identity.set_verified(BOB_ACI, true).unwrap(), "cannot verify a key that was not approved");
+        // approve: sending works again, through the new session
+        assert!(e.store.identity.approve(BOB_ACI).unwrap());
+        assert_eq!(trust(&e), Unverified);
+        e.enqueue(BOB_ACI, "ya si", now_ms());
+        run_until(&mut e, &mut rng, |e| e.net.bob_messages().iter().any(|m| m.1 == "ya si"));
+        // verified, then another change: the flag is gone after approving
+        assert!(e.store.identity.set_verified(BOB_ACI, true).unwrap());
+        assert_eq!(trust(&e), Verified);
+        e.net.bob_reinstall();
+        e.net.push_peer_text("otra vez", now_ms());
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).iter().any(|m| m.1 == "otra vez"));
+        assert_eq!(trust(&e), Changed);
+        e.store.identity.approve(BOB_ACI).unwrap();
+        assert_eq!(trust(&e), Unverified);
+    }
+
+    #[test]
+    fn changed_key_seen_in_a_prekey_bundle_blocks_the_send_and_can_be_approved() {
+        use crate::store::TrustState::*;
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        // we lost the session and Bob reinstalled in the meantime: the first thing we learn is the bundle
+        e.store.delete_session(&bob_addr()).unwrap();
+        e.net.bob_reinstall();
+        let ts = now_ms();
+        e.enqueue(BOB_ACI, "hola de nuevo", ts);
+        let n = run_until(&mut e, &mut rng, |e| e.outbox_len() == 0);
+        assert!(n.contains(&Notice::Failed(ts, crate::send::KEY_CHANGED.into())), "{n:?}");
+        assert_eq!(trust(&e), Changed);
+        assert!(e.net.bob_messages().is_empty());
+        e.store.identity.approve(BOB_ACI).unwrap();
+        e.enqueue(BOB_ACI, "ahora si", now_ms());
+        run_until(&mut e, &mut rng, |e| e.net.bob_messages().iter().any(|m| m.1 == "ahora si"));
+    }
+
+    #[test]
+    fn identity_change_with_a_failing_disk_is_not_acked_and_redelivery_stores_it() {
+        use crate::store::TrustState::*;
+        let mut rng = StdRng::from_os_rng();
+        let a = link(&mut rng);
+        let broken = Rc::new(Cell::new(false));
+        let store = Store::from_account(Flaky(MemStorage::default(), broken.clone()), &a).unwrap();
+        let mut net = FakeNet::new(&a);
+        net.first = None;
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e.quiet = true;
+        e.net.push_peer_text("primero", 10);
+        while e.db.load(BOB_ACI).unwrap().is_empty() { e.tick(&mut rng, 0); }
+        for _ in 0..3 { e.tick(&mut rng, 0); }
+        e.net.bob_reinstall();
+        let f = e.net.peer_frame("tras reinstalar", 20);
+        e.net.out.push_back((Instant::now(), f.clone()));
+        let acks = e.net.acks.len();
+        broken.set(true);
+        for _ in 0..3 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.acks.len(), acks, "no ack while the disk fails");
+        assert!(e.warn.contains("recepcion"));
+        assert_eq!(e.db.load(BOB_ACI).unwrap().len(), 1);
+        // the server redelivers the same frame once the disk is back: decrypts, stores, flags
+        broken.set(false);
+        e.net.out.push_back((Instant::now(), f));
+        for _ in 0..4 { e.tick(&mut rng, 0); }
+        assert_eq!(e.db.load(BOB_ACI).unwrap().len(), 2, "{}", e.warn);
+        assert_eq!(e.store.identity.trust_state(BOB_ACI), Changed);
+        assert!(e.net.acks.len() > acks);
     }
 
     #[derive(Default)]

@@ -19,6 +19,9 @@ use std::time::SystemTime;
 /// Encodes with padding, decodes with or without (Signal is inconsistent).
 pub const B64: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
 
+/// Shown instead of sending to a contact whose identity key changed and was not approved yet.
+pub const KEY_CHANGED: &str = "Clave de seguridad cambiada";
+
 pub fn put_path(dest_aci: &str) -> String { format!("/v1/messages/{dest_aci}") }
 /// Prekey bundle fetch path; device 1 uses `*` like LSR (all devices).
 pub fn bundle_path(dest_aci: &str, device: u32) -> String {
@@ -132,6 +135,8 @@ pub fn process_bundles<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, rng: &mut R, local: &ProtocolAddress, dest_aci: &str, bundles: &[PreKeyBundle], now: SystemTime,
 ) -> Result<(), Error> {
     for b in bundles {
+        // a different identity is recorded as "changed" first, so the UI can offer approval; libsignal then refuses it (Sending)
+        store.identity.note_bundle_identity(dest_aci, b.identity_key()?)?;
         block_on(process_prekey_bundle(&addr(dest_aci, b.device_id()?), local, &mut store.session, &mut store.identity, b, now, rng))?;
     }
     Ok(())

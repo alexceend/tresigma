@@ -117,7 +117,7 @@ fn addr_file(a: &ProtocolAddress) -> SResult<String> {
     Ok(format!("{n}.{}", u32::from(a.device_id())))
 }
 
-pub struct IdentityFiles<S> { st: Shared<S>, pair: IdentityKeyPair, reg: u32 }
+pub struct IdentityFiles<S> { st: Shared<S>, pair: IdentityKeyPair, reg: u32, changed: std::cell::Cell<bool> }
 pub struct SessionFiles<S>(Shared<S>);
 pub struct PreKeyFiles<S>(Shared<S>);
 pub struct SignedFiles<S>(Shared<S>);
@@ -129,18 +129,117 @@ impl<S: Storage> IdentityKeyStore for IdentityFiles<S> {
     async fn get_local_registration_id(&self) -> SResult<u32> { Ok(self.reg) }
     async fn save_identity(&mut self, a: &ProtocolAddress, id: &IdentityKey) -> SResult<IdentityChange> {
         let old = self.get_identity(a).await?;
+        // trust first: a failing disk must surface before the ack, or the "changed" flag would be lost with the message
+        if self.observe(a.name(), id).map_err(ioe)? { self.changed.set(true); }
         if old.as_ref() != Some(id) {
             put(&self.st, &format!("rid/{}", addr_file(a)?), &id.serialize()).map_err(ioe)?;
         }
         Ok(IdentityChange::from_changed(old.is_some_and(|o| o != *id)))
     }
-    /// Trust on first use.
-    async fn is_trusted_identity(&self, a: &ProtocolAddress, id: &IdentityKey, _: Direction) -> SResult<bool> {
-        Ok(self.get_identity(a).await?.is_none_or(|k| k == *id))
+    /// Signal-Android's rule (SignalBaseIdentityKeyStore): RECEIVING is always trusted (the message is authenticated by the new key
+    /// and refusing it would only lose it; `save_identity` records the change and the UI warns). SENDING needs the key to be the one
+    /// the user approved: a changed contact is blocked until `approve`.
+    async fn is_trusted_identity(&self, a: &ProtocolAddress, id: &IdentityKey, d: Direction) -> SResult<bool> {
+        if *id == *self.pair.identity_key() { return Ok(true); }
+        if d == Direction::Receiving {
+            // Called before libsignal touches any session state. When the key is new, prove now that the disk takes writes (nothing
+            // is recorded yet: the message is not authenticated), so a failing SD fails the frame here, un-acked, with the ratchet untouched.
+            let t = self.trust(a.name()).map_err(ioe)?;
+            if t.approved.is_some_and(|k| k[..] != *id.serialize()) { put(&self.st, &format!("trust/{}.probe", a.name()), &[0]).map_err(ioe)?; }
+            return Ok(true);
+        }
+        let t = self.trust(a.name()).map_err(ioe)?;
+        Ok(t.pending.is_none() && t.approved.is_none_or(|k| k[..] == *id.serialize()))
     }
     async fn get_identity(&self, a: &ProtocolAddress) -> SResult<Option<IdentityKey>> {
         get(&self.st, &format!("rid/{}", addr_file(a)?)).map_err(ioe)?.map(|b| IdentityKey::decode(&b)).transpose()
     }
+}
+
+/// Per-ACI trust of a contact's identity key (file `trust/<aci>`: flags u8 (bit0 verified, bit1 pending key follows) | approved 33 B |
+/// [pending 33 B]). No file = nothing seen yet; the approved key is then seeded from any `rid/<aci>.<dev>` the older versions wrote
+/// (trust on first use is preserved, nothing is migrated on disk until the key changes).
+#[derive(Clone, Default)]
+struct Trust { approved: Option<[u8; 33]>, pending: Option<[u8; 33]>, verified: bool }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrustState {
+    /// First use or approved by the user.
+    Unverified,
+    /// The user compared the safety number and confirmed it.
+    Verified,
+    /// A different key was seen and not approved yet: sending is blocked, the UI warns.
+    Changed,
+}
+
+impl<S: Storage> IdentityFiles<S> {
+    fn trust(&self, aci: &str) -> io::Result<Trust> {
+        if let Some(b) = get(&self.st, &format!("trust/{aci}"))? {
+            let k = |r: std::ops::Range<usize>| b.get(r).and_then(|x| <[u8; 33]>::try_from(x).ok());
+            return Ok(Trust { approved: k(1..34), pending: if b.first().is_some_and(|f| f & 2 != 0) { k(34..67) } else { None }, verified: b.first().is_some_and(|f| f & 1 != 0) });
+        }
+        let rid = self.st.borrow().list("rid")?;
+        for f in rid.iter().filter(|f| f.strip_prefix(aci).is_some_and(|r| r.starts_with('.'))) {
+            if let Some(k) = get(&self.st, &format!("rid/{f}"))?.and_then(|b| <[u8; 33]>::try_from(b).ok()) { return Ok(Trust { approved: Some(k), ..Default::default() }); }
+        }
+        Ok(Trust::default())
+    }
+    fn trust_put(&self, aci: &str, t: &Trust) -> io::Result<()> {
+        let mut b = vec![t.verified as u8 | 2 * t.pending.is_some() as u8];
+        b.extend_from_slice(&t.approved.unwrap_or([0; 33]));
+        if let Some(p) = &t.pending { b.extend_from_slice(p); }
+        put(&self.st, &format!("trust/{aci}"), &b)
+    }
+    /// Record that `aci` presented `key`. Returns true when this is a NEW unapproved change. The first key seen is approved
+    /// (TOFU); our own key (the phone, same account) is never flagged.
+    fn observe(&self, aci: &str, key: &IdentityKey) -> io::Result<bool> {
+        let k = <[u8; 33]>::try_from(&*key.serialize()).map_err(|_| io::ErrorKind::InvalidData)?;
+        if *key == *self.pair.identity_key() { return Ok(false); }
+        let old = self.trust(aci)?;
+        let mut t = old.clone();
+        match t.approved {
+            None => t.approved = Some(k),
+            Some(a) if a == k => { t.pending = None; } // back to the approved key (a restored backup)
+            Some(_) if t.pending == Some(k) => return Ok(false),
+            Some(_) => t.pending = Some(k),
+        }
+        let new_change = t.pending.is_some() && old.pending != t.pending;
+        if (old.approved, old.pending) != (t.approved, t.pending) || get(&self.st, &format!("trust/{aci}"))?.is_none() { self.trust_put(aci, &t)?; }
+        Ok(new_change)
+    }
+
+    pub fn trust_state(&self, aci: &str) -> TrustState {
+        match self.trust(aci) { Ok(t) if t.pending.is_some() => TrustState::Changed, Ok(t) if t.verified => TrustState::Verified, _ => TrustState::Unverified }
+    }
+    /// The key to show a safety number for: the pending one while a change is unapproved, else the approved one.
+    pub fn current_key(&self, aci: &str) -> Option<IdentityKey> {
+        let t = self.trust(aci).ok()?;
+        IdentityKey::decode(&t.pending.or(t.approved)?).ok()
+    }
+    /// The user accepts the new key (sending works again). A changed key is never "verified": that flag is cleared.
+    pub fn approve(&self, aci: &str) -> Result<bool, Error> {
+        let mut t = self.trust(aci).map_err(|e| Error::Io(e.to_string()))?;
+        let Some(p) = t.pending.take() else { return Ok(false) };
+        (t.approved, t.verified) = (Some(p), false);
+        self.trust_put(aci, &t).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(true)
+    }
+    /// The user compared the safety numbers and they match. Refused while a change is pending (approve first).
+    pub fn set_verified(&self, aci: &str, v: bool) -> Result<bool, Error> {
+        let mut t = self.trust(aci).map_err(|e| Error::Io(e.to_string()))?;
+        if t.pending.is_some() || t.approved.is_none() { return Ok(false); }
+        t.verified = v;
+        self.trust_put(aci, &t).map_err(|e| Error::Io(e.to_string()))?;
+        Ok(true)
+    }
+    /// A bundle fetched for `aci` (sending side): note a different identity before libsignal rejects it, so the UI can offer approval.
+    pub fn note_bundle_identity(&self, aci: &str, key: &IdentityKey) -> Result<bool, Error> {
+        let c = self.observe(aci, key).map_err(|e| Error::Io(e.to_string()))?;
+        if c { self.changed.set(true); }
+        Ok(c)
+    }
+    /// True once per detected key change since the last call (feeds the diag label).
+    pub fn take_changed(&self) -> bool { self.changed.replace(false) }
 }
 
 #[async_trait(?Send)]
@@ -238,7 +337,7 @@ impl<S: Storage> Store<S> {
     fn new(st: Shared<S>, pair: IdentityKeyPair, reg: u32) -> Self {
         Self {
             session: SessionFiles(st.clone()), pre_key: PreKeyFiles(st.clone()), signed: SignedFiles(st.clone()),
-            kyber: KyberFiles(st.clone()), sender: crate::group::SenderKeyFiles(st.clone()), identity: IdentityFiles { st: st.clone(), pair, reg }, st,
+            kyber: KyberFiles(st.clone()), sender: crate::group::SenderKeyFiles(st.clone()), identity: IdentityFiles { st: st.clone(), pair, reg, changed: Default::default() }, st,
         }
     }
 
@@ -462,4 +561,76 @@ pub fn pad(mut p: Vec<u8>) -> Vec<u8> {
     p.push(0x80);
     p.resize(p.len().div_ceil(80) * 80, 0);
     p
+}
+
+/// The 60-digit safety number of the conversation with `remote_aci`, as Signal shows it (ACI based, fingerprint version 2, 5200
+/// iterations: Signal-Android VerifyDisplayScreenViewModel). Identifiers are the 16 raw ACI bytes. Both sides compute the same string.
+/// About 5200 SHA-512 rounds per key: tens of milliseconds on a PC, noticeable (a second or so) on the 3DS, so call it once per screen.
+pub fn safety_number(local_aci: &str, local_key: &IdentityKey, remote_aci: &str, remote_key: &IdentityKey) -> Option<String> {
+    let id = |a: &str| crate::profile::uuid_bytes(a);
+    libsignal_protocol::Fingerprint::new(2, 5200, &id(local_aci)?, local_key, &id(remote_aci)?, remote_key).ok()?.display_string().ok()
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    fn pair() -> IdentityKeyPair { IdentityKeyPair::generate(&mut rand::rng()) }
+    fn addr(n: &str, d: u8) -> ProtocolAddress { ProtocolAddress::new(n.into(), libsignal_protocol::DeviceId::new(d).unwrap()) }
+    const BOB: &str = "bbbbbbbb-2222-4222-8333-555555555555";
+
+    #[test]
+    fn legacy_rid_seeds_trust_and_the_rules_match_signal_android() {
+        let t = crate::e2e::Tmp::new("trust");
+        let mut s = Store::create(t.fs(), pair(), 7).unwrap();
+        let (old, new) = (*pair().identity_key(), *pair().identity_key());
+        // a store written by the previous version: only rid/<aci>.<dev>, no trust file
+        put(&s.shared(), &format!("rid/{BOB}.1"), &old.serialize()).unwrap();
+        let st = |s: &Store<crate::store::FsStorage>| s.identity.trust_state(BOB);
+        assert_eq!(st(&s), TrustState::Unverified);
+        let a = addr(BOB, 1);
+        assert!(block_on(s.identity.is_trusted_identity(&a, &old, Direction::Sending)).unwrap());
+        assert!(!block_on(s.identity.is_trusted_identity(&a, &new, Direction::Sending)).unwrap(), "unknown key: no send");
+        assert!(block_on(s.identity.is_trusted_identity(&a, &new, Direction::Receiving)).unwrap(), "receiving always accepts");
+        // receiving it records the change; the first key stays the approved one until the user approves
+        assert!(matches!(block_on(s.identity.save_identity(&a, &new)).unwrap(), IdentityChange::ReplacedExisting));
+        assert!(s.identity.take_changed() && !s.identity.take_changed());
+        assert_eq!((st(&s), s.identity.current_key(BOB)), (TrustState::Changed, Some(new)));
+        assert!(!block_on(s.identity.is_trusted_identity(&a, &new, Direction::Sending)).unwrap());
+        assert!(!block_on(s.identity.is_trusted_identity(&a, &old, Direction::Sending)).unwrap(), "while pending nothing is sent, not even to the old key");
+        // the same new key again is not a new event; a second device (no rid yet) sees the same ACI-level state
+        block_on(s.identity.save_identity(&a, &new)).unwrap();
+        block_on(s.identity.save_identity(&addr(BOB, 2), &new)).unwrap();
+        assert!(!s.identity.take_changed());
+        // survives a reopen; approve unblocks; verified needs an approved key and is cleared by the next change
+        let mut s = Store::open(t.fs()).unwrap();
+        assert_eq!(st(&s), TrustState::Changed);
+        assert!(!s.identity.set_verified(BOB, true).unwrap());
+        assert!(s.identity.approve(BOB).unwrap() && !s.identity.approve(BOB).unwrap());
+        assert!(block_on(s.identity.is_trusted_identity(&a, &new, Direction::Sending)).unwrap());
+        assert!(s.identity.set_verified(BOB, true).unwrap());
+        assert_eq!(st(&s), TrustState::Verified);
+        block_on(s.identity.save_identity(&a, &old)).unwrap();
+        assert_eq!(st(&s), TrustState::Changed);
+        s.identity.approve(BOB).unwrap();
+        assert_eq!(st(&s), TrustState::Unverified);
+        assert!(s.identity.take_changed());
+        // our own key (the phone shares our identity) is never flagged, and a brand-new contact is trusted on first use
+        let me = *s.identity.pair.identity_key();
+        block_on(s.identity.save_identity(&addr("aaaaaaaa-1111-4222-8333-444444444444", 1), &me)).unwrap();
+        assert!(!s.identity.take_changed());
+        block_on(s.identity.save_identity(&addr("cccccccc-2222-4222-8333-666666666666", 1), &new)).unwrap();
+        assert!(!s.identity.take_changed());
+    }
+
+    #[test]
+    fn safety_number_is_60_digits_and_identical_on_both_sides() {
+        let (a, b) = (pair(), pair());
+        let (aa, ba) = ("aaaaaaaa-1111-4222-8333-444444444444", BOB);
+        let x = safety_number(aa, a.identity_key(), ba, b.identity_key()).unwrap();
+        let y = safety_number(ba, b.identity_key(), aa, a.identity_key()).unwrap();
+        assert_eq!(x, y);
+        assert!(x.len() == 60 && x.bytes().all(|c| c.is_ascii_digit()));
+        assert_ne!(x, safety_number(aa, a.identity_key(), ba, pair().identity_key()).unwrap());
+        assert!(safety_number("not-an-aci", a.identity_key(), ba, b.identity_key()).is_none());
+    }
 }
