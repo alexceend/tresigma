@@ -345,7 +345,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let now = now_ms();
         // once a day, but also whenever we have never kept the contact names (`cn`): older installs only stored them for existing threads
         let have_cn = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some();
-        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 3_600_000 } { return; } // hourly until the phone has answered once
+        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 600_000 } { return; } // every 10 min until the phone has answered once
         let req = proto::sync_message::Request { r#type: Some(proto::sync_message::request::Type::Contacts as i32) };
         let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
