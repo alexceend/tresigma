@@ -288,7 +288,8 @@ impl RealBackend {
     /// A conversation we trust enough for automatic downloads: a 1:1 thread with a contact we know (saved name or profile name) or one
     /// where we have sent a message ourselves. Groups and strangers keep the manual "Abrir X".
     fn trusted(&self, aci: &str, msgs: &[tresigma_core::store::Message]) -> bool {
-        !group::is_group(aci) && (self.contact(aci).is_some_and(|c| c.display().is_some()) || msgs.iter().any(|m| m.outgoing && m.call.is_none()))
+        let _ = msgs;
+        !group::is_group(aci) && matches!(&self.phase, Phase::Run(e) if e.rcpt_allowed(aci))
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }

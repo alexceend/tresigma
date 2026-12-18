@@ -545,6 +545,10 @@ impl<R: Read> Vp8Decoder<R> {
 
         self.frame.width = w & 0x3FFF;
         self.frame.height = h & 0x3FFF;
+        // tresigma: the real VP8 frame size decides the allocations below, not the (separate) VP8X canvas the caller checked
+        if u32::from(self.frame.width) * u32::from(self.frame.height) > 1 << 20 {
+            return Err(DecodingError::ImageTooLarge);
+        }
 
         self.mbwidth = self.frame.width.div_ceil(16);
         self.mbheight = self.frame.height.div_ceil(16);

@@ -188,6 +188,15 @@ fn webp_caps_and_hostile_headers() {
     let bits: u32 = 16383 | 16383 << 14;
     b.push(0x2f); b.extend(&bits.to_le_bytes()); b.push(0);
     assert!(matches!(decode(&b, Target::Fit(400, 240)), Err(Error::TooManyPixels(16384, 16384))), "{:?}", decode(&b, Target::Fit(400, 240)).err());
+    // VP8X canvas 4x4 wrapping a VP8 frame whose OWN header says 16383x16383: the canvas cap passes, the frame cap must refuse (was ~268 MB alloc -> abort)
+    let mut vp8x = vec![0u8; 10]; vp8x[4] = 3; vp8x[7] = 3; // canvas width-1 = 3, height-1 = 3 (24-bit LE each)
+    let mut frame = vec![0x10, 0x05, 0x00, 0x9d, 0x01, 0x2a]; frame.extend(&16383u16.to_le_bytes()); frame.extend(&16383u16.to_le_bytes());
+    frame.extend(vec![0u8; 100]); // first partition (16 bytes) + more, so the header gets as far as the buffer allocations
+    let mut h = b"WEBP".to_vec();
+    h.extend(b"VP8X"); h.extend(&10u32.to_le_bytes()); h.extend(&vp8x);
+    h.extend(b"VP8 "); h.extend(&(frame.len() as u32).to_le_bytes()); h.extend(&frame); if frame.len() % 2 == 1 { h.push(0); }
+    let mut w = b"RIFF".to_vec(); w.extend(&(h.len() as u32).to_le_bytes()); w.extend(&h);
+    assert!(decode(&w, Target::Fit(96, 96)).is_err(), "frame header beyond the pixel cap must be refused, not allocated");
     // truncated container, wrong sub-magic, RIFF that is not WebP
     assert!(decode(&W_LOSSY[..20], Target::Fit(1, 1)).is_err());
     assert!(decode(b"RIFF\x04\0\0\0WAVEfmt ", Target::Fit(1, 1)).is_err());

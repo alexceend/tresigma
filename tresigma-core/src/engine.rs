@@ -277,6 +277,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn drop_conn(&mut self, why: String) {
         self.up = false;
         self.net.close();
+        // frames of the dead socket: their request ids mean nothing on the next one (an ack would hit another message); the server redelivers
+        self.held.clear();
+        self.backlog.clear();
         self.fails += 1;
         self.last_err = why;
         self.next_try = Instant::now() + (self.min_backoff * (1u32 << self.fails.min(6)).min(60)).min(Duration::from_secs(60));
@@ -392,7 +395,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// sent here or by the phone, is in the thread). Signal-Android gates READ receipts the same way (SendReadReceiptJob:
     /// isMessageRequestAccepted + not blocked); its delivery receipts have no such gate, we apply it to both so that a stranger
     /// cannot learn that this number is online. Before the first contacts sync only the "we wrote to them" half can apply.
-    fn rcpt_allowed(&self, peer: &str) -> bool {
+    /// Peer we may talk to implicitly (receipts, automatic downloads): a phone contact or a thread where we wrote, never blocked or key-changed.
+    pub fn rcpt_allowed(&self, peer: &str) -> bool {
         if self.store.is_blocked(peer) || self.store.identity.trust_state(peer) == crate::store::TrustState::Changed { return false; }
         let known = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some_and(|b| String::from_utf8_lossy(&b).lines().any(|l| l.split_once('\t').is_some_and(|(a, _)| a == peer)));
         known || self.db.load(peer).is_ok_and(|m| m.iter().any(|m| m.outgoing && m.call.is_none()))
@@ -522,6 +526,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
             },
             Bg::AvDec(aci, key, blob) => {
                 let mut webp = false;
+                // marked failed BEFORE decoding: a decoder that aborts the process must not be retried on every launch
+                let _ = self.prof.update(&aci, |c| c.av_failed = true);
                 let r = profile::gcm_open(&key, &blob).ok_or("avatar: bad tag".to_string())
                     .and_then(|img| { webp = img.starts_with(b"RIFF"); Ok(img) })
                     .and_then(|img| tresigma_media::decode(&img, tresigma_media::Target::Cover(profile::THUMB, profile::THUMB)).map_err(|e| format!("avatar: {e}")));
@@ -529,7 +535,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Ok(i) if i.w <= 255 && i.h <= 255 => {
                         if webp { self.last_ev = "avatar: webp ok".into(); }
                         let t = Thumb { w: i.w as u8, h: i.h as u8, rgb: i.data };
-                        if self.prof.update(&aci, |c| c.thumb = Some(t)).unwrap_or(false) { self.pstat[3] += 1; n.push(Notice::Changed); }
+                        if self.prof.update(&aci, |c| { c.thumb = Some(t); c.av_failed = false; }).unwrap_or(false) { self.pstat[3] += 1; n.push(Notice::Changed); }
                     }
                     Ok(_) => { let _ = self.prof.update(&aci, |c| c.av_failed = true); }
                     Err(e) => { // formats the decoders do not handle: initials circle instead
