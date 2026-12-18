@@ -172,7 +172,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.probe, self.pstat, self.gstat) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
@@ -364,7 +364,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let now = now_ms();
         // once a day, but also whenever we have never kept the contact names (`cn`): older installs only stored them for existing threads
         let have_cn = crate::store::get(&self.store.shared(), "cn").ok().flatten().is_some();
-        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 3_600_000 } { return; } // hourly until the phone has answered once
+        if now.saturating_sub(last) < if have_cn { DAY_MS } else { 600_000 } { return; } // every 10 min until the phone has answered once
         let req = proto::sync_message::Request { r#type: Some(proto::sync_message::request::Type::Contacts as i32) };
         let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
@@ -485,17 +485,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let Some(c) = self.prof.get(&aci) else { return false };
         let Some(key) = c.key else { return false };
         if c.fetched || c.tries >= 3 { return false; }
-        let Some(ver) = profile::key_version(&key, &aci) else { return false };
+        let Some(ver) = profile::key_version(&key, &aci) else { self.last_ev = "profile: bad aci/key version".into(); return false };
         self.prof_next = Instant::now() + self.prof_gap;
         match self.request("GET", &format!("/v1/profile/{aci}/{ver}"), None) {
-            Err(_) => { self.prof_todo.push_back(aci); false }
+            Err(e) => { self.last_ev = format!("profile err={e}"); self.prof_todo.push_back(aci); false }
             Ok((200, body)) => {
                 let j: ProfileJson = serde_json::from_slice(&body).unwrap_or_default();
                 let name = j.name.as_deref().and_then(|n| profile::open_name(&key, n));
                 if let Some(p) = j.avatar.as_deref().filter(|p| !profile::valid_avatar_path(p)) { self.last_ev = format!("avatar path rejected len={}", p.len()); }
+                let raw_av = j.avatar.is_some();
                 let path = j.avatar.filter(|p| profile::valid_avatar_path(p)).unwrap_or_default();
                 self.pstat[if name.is_some() || !path.is_empty() { 0 } else { 2 }] += 1;
                 let has_path = !path.is_empty();
+                self.last_ev = format!("profile 200 name={} avatar={}", name.is_some(), if has_path { "path" } else if raw_av { "rejected" } else { "none" });
                 let r = self.prof.update(&aci, |c| {
                     c.fetched = true;
                     if let Some(n) = name { c.name = n; }
@@ -504,9 +506,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 if has_path && !self.av_todo.contains(&aci) { self.av_todo.push_back(aci); }
                 r.unwrap_or(false)
             }
-            Ok((404, _)) => { self.pstat[1] += 1; let _ = self.prof.update(&aci, |c| c.fetched = true); false }
+            Ok((404, _)) => { self.pstat[1] += 1; self.last_ev = "profile 404".into(); let _ = self.prof.update(&aci, |c| c.fetched = true); false }
             Ok((429, _)) => { self.prof_todo.push_back(aci); self.prof_next = Instant::now() + Duration::from_secs(60); false }
-            Ok(_) => {
+            Ok((st, _)) => {
+                self.last_ev = format!("profile status={st}");
                 self.pstat[2] += 1;
                 let again = self.prof.update(&aci, |c| c.tries = c.tries.saturating_add(1)).is_ok_and(|_| self.prof.get(&aci).is_some_and(|c| c.tries < 3));
                 if again { self.prof_todo.push_back(aci); }
