@@ -125,7 +125,7 @@ mod simdemo {
                 0 if app.be.link_url().is_some() && sf > 20 => { snap = Some("1_link"); stage = 1; sf = 0; }
                 1 if app.scr == ui::Scr::List && !threads.is_empty() && sf > 20 => { snap = Some("2_list"); stage = 2; sf = 0; }
                 2 if sf == 10 => { tap = Some((100, 20)); } // first row
-                2 if sf == 30 => { snap = Some("3_chat_incoming"); tap = Some((240, 104)); } // Escribir
+                2 if sf == 30 => { snap = Some("3_chat_incoming"); tap = Some((150, 104)); } // Escribir
                 2 if (40..40 + taps.len() as u32 * 8).contains(&sf) && (sf - 40) % 8 == 0 => { tap = Some(taps[((sf - 40) / 8) as usize]); }
                 2 if sf == 120 => { snap = Some("4_keyboard"); }
                 2 if sf == 130 => { tap = Some((290, 219)); stage = 3; sf = 0; } // Enviar
@@ -186,11 +186,28 @@ mod simdemo {
                 50 if sf == 14 => { app.be.sim_group(true); } // Carla's message arrives BEFORE her key: held, then opens
                 50 if sf > 40 && threads.iter().any(|t| t.group && app.be.messages(t.id).len() >= 3 && app.be.messages(t.id).iter().any(|m| m.who == "Carla Prueba")) => { snap = Some("groups_1_list"); stage = 51; sf = 0; }
                 51 if sf == 5 => { let i = threads.iter().position(|t| t.group).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); } // its row on the bottom screen
-                51 if sf == 30 => { snap = Some("groups_2_chat"); tap = Some((240, 104)); } // Escribir: ignored in a group
+                51 if sf == 30 => { snap = Some("groups_2_chat"); tap = Some((150, 104)); } // Escribir: ignored in a group
                 51 if sf == 40 => { tap = Some((60, 104)); } // Enviar: ignored too
                 51 if sf == 60 => { snap = Some("groups_3_readonly"); for t in threads.iter().filter(|t| t.group) { log(&format!("groups: thread '{}' last '{}'", t.name, t.last)); for m in app.be.messages(t.id) { log(&format!("  who='{}' me={} '{}'", m.who, m.from_me, m.text)); } } }
                 51 if sf == 70 => { tap = Some((160, 210)); } // Atras
-                51 if sf == 90 => { stage = 30; sf = 0; }
+                51 if sf == 90 => { stage = 60; sf = 0; }
+                // key change: Bob reinstalls Signal; his message is kept, the contact is flagged, sending is blocked until approved
+                60 if sf == 2 || sf == 6 => { press = Some(KeyPad::B); } // leave the group chat
+                60 if sf == 10 => { app.be.sim_key_change(); }
+                60 if sf > 40 && threads.iter().any(|t| t.trust == tresigma_core::store::TrustState::Changed) => { snap = Some("correctness_1_list"); stage = 61; sf = 0; }
+                61 if sf == 5 => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); }
+                61 if sf == 30 => { snap = Some("correctness_2_chat_changed"); }
+                61 if sf == 34 => { tap = Some((260, 104)); } // Seguridad
+                61 if sf > 40 && app.safety_ready() => { snap = Some("correctness_3_safety"); log(&format!("safety number: {} digits", app.be.safety_number(1).map_or(0, |n| n.len()))); stage = 62; sf = 0; }
+                62 if sf == 10 => { tap = Some((160, 50)); } // Aprobar clave nueva
+                62 if sf == 20 => { snap = Some("correctness_4_approved"); }
+                62 if sf == 24 => { tap = Some((160, 50)); } // Marcar como verificado
+                62 if sf == 34 => { snap = Some("correctness_5_verified"); }
+                62 if sf == 38 => { tap = Some((60, 210)); } // Atras (to the chat)
+                62 if sf == 50 => { snap = Some("correctness_6_chat_verified"); }
+                62 if sf == 54 => { tap = Some((60, 210)); } // Atras (to the list)
+                62 if sf == 80 => { stage = 30; sf = 0; }
+                60..=62 if sf > 60 * 60 => { log(&format!("correctness stage {stage} timeout; status {}", app.be.status())); break; }
                 50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
                 _ => {}

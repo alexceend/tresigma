@@ -7,6 +7,7 @@ pub mod gfx;
 mod kbd;
 mod voice;
 
+use tresigma_core::store::TrustState;
 use backend::{AttInfo, AttStatus, Backend, LockState, Msg, Thread};
 use std::{sync::atomic::{AtomicBool, Ordering}, time::{Duration, Instant}};
 use zeroize::{Zeroize, Zeroizing};
@@ -24,7 +25,7 @@ pub struct Input { pub down: KeyPad, pub held: KeyPad, pub touch: Option<(i32, i
 impl Input { fn any(&self) -> bool { !self.down.is_empty() || !self.held.is_empty() || self.touch.is_some() } }
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Scr { Link, List, Chat, Viewer, Rec }
+pub enum Scr { Link, List, Chat, Viewer, Rec, Safety }
 
 type R4 = (i32, i32, i32, i32);
 fn inr(r: R4, t: Option<(i32, i32)>) -> bool { t.is_some_and(|(x, y)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) }
@@ -36,8 +37,11 @@ const BOT_ROWS: usize = 5;
 const R_UP: R4 = (288, 0, 32, 120);
 const R_DN: R4 = (288, 120, 32, 120);
 const R_DRAFT: R4 = (4, 6, 312, 66);
-const R_SEND: R4 = (4, 84, 152, 40);
-const R_WRITE: R4 = (164, 84, 152, 40);
+const R_SEND: R4 = (4, 84, 100, 40);
+const R_WRITE: R4 = (108, 84, 100, 40);
+const R_SEC: R4 = (212, 84, 104, 40);
+const R_SAFE_OK: R4 = (4, 20, 312, 60);
+const R_SAFE_BACK: R4 = (4, 190, 312, 40);
 const R_ATT: R4 = (4, 134, 152, 40);
 const R_NXT: R4 = (164, 134, 152, 40);
 const R_BACK: R4 = (4, 190, 152, 40);
@@ -68,7 +72,7 @@ impl Lk {
     fn new() -> Self { let mut kbd = Kbd::default(); kbd.mask = true; Lk { kbd, stage: LStage::Entry, pass: Zeroizing::new(String::with_capacity(400)), first: Zeroizing::new(String::with_capacity(400)), msg: String::new(), work: false, shown_wait: 0 } }
 } // ~6 s at 60 fps
 
-struct Chat { id: u32, group: bool, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
+struct Chat { id: u32, group: bool, trust: tresigma_core::store::TrustState, name: String, avatar: Option<std::rc::Rc<tresigma_media::Rgb>>, msgs: Vec<Msg>, lines: Vec<Vec<String>>, scroll: i32, sel: Option<usize> }
 
 /// (width, height) of the media row inside a bubble.
 /// Two little heads: marks a group in the conversation list, drawn over the avatar's bottom-right corner.
@@ -76,6 +80,14 @@ fn group_badge(cv: &mut Canvas, x: i32, y: i32) {
     cv.rrect(x, y, 14, 12, BG);
     cv.rrect(x + 1, y + 1, 12, 10, ACC);
     for hx in [x + 3, x + 8] { cv.fill(hx, y + 2, 3, 3, ONMINE); cv.fill(hx - 1, y + 6, 5, 3, ONMINE); }
+}
+
+/// Red "!" badge over an avatar's bottom-right corner: the contact's safety number changed and was not approved yet.
+fn key_badge(cv: &mut Canvas, x: i32, y: i32) {
+    cv.rrect(x, y, 14, 12, BG);
+    cv.rrect(x + 1, y + 1, 12, 10, WARN);
+    cv.fill(x + 6, y + 2, 2, 5, ONMINE);
+    cv.fill(x + 6, y + 8, 2, 2, ONMINE);
 }
 
 fn media_size(a: &AttInfo) -> (i32, i32) {
@@ -107,13 +119,16 @@ pub struct App<B: Backend> {
     pub idle_limit: Option<Duration>,
     /// Voice screen: why the mic could not start.
     rec_err: Option<String>,
+    /// Safety-number screen: the 60 digits once computed, and whether the (blocking) computation is due on the next frame.
+    safety: Option<String>,
+    safety_work: bool,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -135,18 +150,41 @@ impl<B: Backend> App<B> {
         let lines = msgs.iter().map(|m| if m.text.is_empty() && m.att.is_some() { vec![] } else { wrap(&m.text, BUBBLE_W - 16) }).collect();
         let keep = self.chat.as_ref().filter(|c| c.id == t.id).and_then(|c| c.sel.and_then(|i| c.msgs.get(i)).map(|m| m.ms));
         let sel = keep.and_then(|ms| msgs.iter().position(|m| m.ms == ms && m.att.is_some())).or_else(|| msgs.iter().rposition(|m| m.att.is_some()));
-        self.chat = Some(Chat { id: t.id, group: t.group, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
+        self.chat = Some(Chat { id: t.id, group: t.group, trust: t.trust, name: t.name.clone(), avatar: t.avatar.clone(), msgs, lines, scroll: 0, sel });
         self.scr = Scr::Chat;
     }
     fn send(&mut self) {
         let Some(c) = &self.chat else { return };
         let text = self.draft.trim().to_string();
         if text.is_empty() || c.group { return; } // groups are read-only
+        if c.trust == TrustState::Changed { self.typing = false; self.toast = Some(("Clave de seguridad cambiada: aprueba o verifica antes de enviar".into(), TOAST_FRAMES)); return; }
         self.be.send_text(c.id, &text);
         self.draft.clear();
         self.typing = false;
         self.threads = self.be.list_threads();
         self.open_chat_by_id();
+    }
+    /// Show the safety-number screen of the open chat; the digits are computed on the next frame (the screen says so meanwhile).
+    fn enter_safety(&mut self) {
+        if self.chat.as_ref().is_none_or(|c| c.group) { return; }
+        self.typing = false;
+        self.safety = None;
+        self.safety_work = true;
+        self.scr = Scr::Safety;
+        self.dirty = 2;
+    }
+    fn update_safety(&mut self, inp: &Input) {
+        let Some(id) = self.chat.as_ref().map(|c| c.id) else { self.scr = Scr::List; return };
+        if self.safety_work { self.safety = self.be.safety_number(id); self.safety_work = false; self.dirty = 2; return; }
+        let trust = self.chat.as_ref().map_or(TrustState::Unverified, |c| c.trust);
+        if inp.down.contains(KeyPad::A) || (inp.tdown && inr(R_SAFE_OK, inp.touch)) {
+            match trust { TrustState::Changed => self.be.approve_key(id), TrustState::Unverified => self.be.set_verified(id, true), TrustState::Verified => self.be.set_verified(id, false) }
+            self.threads = self.be.list_threads();
+            self.open_chat_by_id();
+            self.scr = Scr::Safety;
+            self.dirty = 2;
+        }
+        if inp.down.contains(KeyPad::B) || (inp.tdown && inr(R_SAFE_BACK, inp.touch)) { self.safety = None; self.scr = Scr::Chat; self.dirty = 2; }
     }
     fn open_chat_by_id(&mut self) {
         let Some(id) = self.chat.as_ref().map(|c| c.id) else { return };
@@ -181,6 +219,7 @@ impl<B: Backend> App<B> {
     }
 
     /// (working, message) of the passphrase screen, for the scripted sim run.
+    pub fn safety_ready(&self) -> bool { self.scr == Scr::Safety && self.safety.is_some() }
     pub fn thread_count(&self) -> usize { self.threads.len() }
     pub fn chat_open(&self) -> bool { self.chat.is_some() }
     pub fn lock_info(&self) -> (bool, &str) { (self.lk.work, &self.lk.msg) }
@@ -295,6 +334,7 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::A) { self.open_chat(); }
             }
             Scr::Rec => self.update_rec(inp),
+            Scr::Safety => self.update_safety(inp),
             Scr::Chat if self.typing => {
                 match self.kbd.handle(inp, &mut self.draft) { KbdEv::Send => self.send(), KbdEv::Close => self.typing = false, KbdEv::None => {} }
             }
@@ -308,8 +348,14 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
                 let ro = self.chat.as_ref().is_some_and(|c| c.group); // group chats are read-only
                 if !ro && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
-                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { self.typing = true; }
-                if !ro && inp.tdown && inr(R_SEND, t) { self.send(); }
+                let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
+                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { if changed { self.enter_safety(); } else { self.typing = true; } }
+                if !ro && inp.tdown && inr(R_SEND, t) {
+                    if changed { // "Aprobar": accept the new key and go on
+                        if let Some(id) = self.chat.as_ref().map(|c| c.id) { self.be.approve_key(id); self.threads = self.be.list_threads(); self.open_chat_by_id(); }
+                    } else { self.send(); }
+                }
+                if !ro && inp.tdown && inr(R_SEC, t) { self.enter_safety(); }
                 if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.be.att_stop(); self.scr = Scr::List; self.chat = None; self.draft.clear(); }
             }
         }
@@ -354,6 +400,7 @@ impl<B: Backend> App<B> {
             Scr::List => self.draw_list(top, bot),
             Scr::Viewer => self.draw_viewer(top, bot),
             Scr::Rec => self.draw_rec(top, bot),
+            Scr::Safety => self.draw_safety(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
         if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }
@@ -402,7 +449,7 @@ impl<B: Backend> App<B> {
             let y = 24 + (k - first) as i32 * TOP_ROW;
             if k == self.sel { top.rrect(2, y, 396, TOP_ROW - 2, SEL); }
             top.avatar(6, y + 1, 22, t.avatar.as_deref(), &t.name);
-            if t.group { group_badge(top, 20, y + 14); }
+            if t.group { group_badge(top, 20, y + 14); } else if t.trust == TrustState::Changed { key_badge(top, 20, y + 14); }
             top.text_fit(34, y + 4, &t.name, 106, FG);
             top.text_fit(146, y + 4, &t.last, 190, if k == self.sel { FG } else { DIM });
             top.text(344, y + 4, &hhmm(t.ts), if k == self.sel { FG } else { DIM });
@@ -421,7 +468,7 @@ impl<B: Backend> App<B> {
             let pressed = inr((0, y, 288, LIST_ROW), self.touch);
             bot.rrect(2, y + 2, 284, LIST_ROW - 4, if pressed { SEL } else if k == self.sel { ROWSEL } else { PANEL });
             bot.avatar(8, y + 11, 24, t.avatar.as_deref(), &t.name);
-            if t.group { group_badge(bot, 22, y + 25); }
+            if t.group { group_badge(bot, 22, y + 25); } else if t.trust == TrustState::Changed { key_badge(bot, 22, y + 25); }
             bot.text_fit(40, y + 6, &t.name, 170, FG);
             bot.text_fit(40, y + 24, &t.last, 196, DIM);
             bot.text(236, y + 6, &hhmm(t.ts), DIM);
@@ -480,6 +527,7 @@ impl<B: Backend> App<B> {
         top.fill(0, 0, 400, 22, PANEL);
         top.avatar(6, 2, 18, c.avatar.as_deref(), &c.name);
         top.text(30, 3, &c.name, FG);
+        if c.trust == TrustState::Verified { top.text(30 + Canvas::width(&c.name) + 8, 3, "verificado", OKC); }
         let (hdr, col) = match &st {
             AttStatus::Busy(s) => (s.clone(), ACC),
             AttStatus::Err(s) => (s.clone(), [0xf3, 0x8b, 0xa8]),
@@ -487,6 +535,40 @@ impl<B: Backend> App<B> {
             _ => (format!("{} msgs", c.msgs.len()), DIM),
         };
         top.text_fit(392 - Canvas::width(&hdr).min(280), 3, &hdr, 280, col);
+        if c.trust == TrustState::Changed {
+            top.fill(0, 22, 400, 22, PANEL);
+            top.fill(0, 43, 400, 1, WARN);
+            key_badge(top, 6, 26);
+            top.text(26, 26, "Clave de seguridad cambiada", WARN);
+            top.text_fit(238, 26, "sin aprobar", 156, DIM);
+        }
+    }
+
+    /// Safety number: 60 digits as 12 groups of 5 (Signal's layout), what to compare them with, and the current state.
+    fn draw_safety(&self, top: &mut Canvas, bot: &mut Canvas) {
+        let Some(c) = &self.chat else { return };
+        top.clear(BG);
+        top.fill(0, 0, 400, 22, PANEL);
+        top.text(8, 3, "Numero de seguridad", ACC);
+        top.text_fit(392 - Canvas::width(&c.name).min(180), 3, &c.name, 180, FG);
+        match &self.safety {
+            Some(n) if n.len() == 60 => for (i, g) in n.as_bytes().chunks(5).enumerate() {
+                top.text_c(55 + (i % 4) as i32 * 96, 34 + (i / 4) as i32 * 30, std::str::from_utf8(g).unwrap_or(""), FG);
+            },
+            Some(_) => top.text_c(200, 70, "No disponible", WARN),
+            None => top.text_c(200, 70, if self.safety_work { "Calculando..." } else { "No disponible" }, DIM),
+        }
+        let (state, col) = match c.trust { TrustState::Changed => ("La clave de este contacto cambio y NO esta aprobada.", WARN), TrustState::Verified => ("Verificado.", OKC), TrustState::Unverified => ("Sin verificar.", DIM) };
+        top.text(8, 132, state, col);
+        let help = "Compara estos 60 digitos con los que muestra el movil de tu contacto (Signal: perfil del chat > Ver numero de seguridad). Si coinciden, nadie esta interceptando la conversacion.";
+        for (i, l) in wrap(help, 384).iter().enumerate() { top.text(8, 154 + i as i32 * LINE, l, DIM); }
+        bot.clear(BG);
+        let (lab, col) = match c.trust { TrustState::Changed => ("Aprobar clave nueva (A)", WARN), TrustState::Unverified => ("Marcar como verificado (A)", OKC), TrustState::Verified => ("Quitar verificacion (A)", FG) };
+        for (rc, l, cl) in [(R_SAFE_OK, lab, col), (R_SAFE_BACK, "Atras (B)", FG)] {
+            bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
+            bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, l, cl);
+        }
+        if c.trust == TrustState::Changed { for (i, l) in wrap("Hasta que apruebes la clave nueva no se envia nada a este contacto.", 300).iter().enumerate() { bot.text(10, 96 + i as i32 * LINE, l, DIM); } }
     }
 
     /// Media row of a bubble at (x, y): thumbnail/placeholder for images, play button + waveform + duration for voice notes.
@@ -537,10 +619,15 @@ impl<B: Backend> App<B> {
         else if self.draft.is_empty() { bot.text(12, 12, "Toca para escribir...", DIM); }
         let lines = wrap(&self.draft, 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { bot.text(12, 10 + i as i32 * LINE, l, FG); }
-        let ok = !ro && !self.draft.trim().is_empty();
+        let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
+        if changed {
+            bot.rrect(r.0, r.1, r.2, r.3, PANEL);
+            for (i, l) in wrap("La clave de seguridad de este contacto cambio. Aprueba o verifica el numero antes de enviar.", 296).iter().enumerate() { bot.text(12, 10 + i as i32 * LINE, l, WARN); }
+        }
+        let ok = !ro && !changed && !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, "Enviar", if ok { OKC } else { DIM }), (R_WRITE, "Escribir (A)", if ro { DIM } else { FG }), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if ro { DIM } else { FG })] {
+        for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, if ro { DIM } else { FG }), (R_SEC, "Seguridad", if ro { DIM } else { FG }), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if ro { DIM } else { FG })] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }

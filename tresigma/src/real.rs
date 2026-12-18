@@ -295,6 +295,9 @@ impl RealBackend {
         if aci == self.own { return "Notas (yo)".into(); }
         self.contact(aci).and_then(|c| c.display().map(String::from)).unwrap_or_else(|| short_name(&self.own, aci))
     }
+    fn trust(&self, aci: &str) -> tresigma_core::store::TrustState {
+        match &self.phase { Phase::Run(e) if !group::is_group(aci) && aci != self.own => e.store.identity.trust_state(aci), _ => tresigma_core::store::TrustState::Unverified }
+    }
     fn unread(&self, aci: &str, last_ts: u64) -> u32 {
         let r = self.read.borrow().get(aci).copied().unwrap_or(0);
         if last_ts <= r { return 0; }
@@ -337,6 +340,13 @@ impl RealBackend {
         let _ = std::fs::write(path, &blob);
         format!("Bob got {:?} flags {:?} cdn {:?} size {:?} dur {:?}s waveform {} uploadTs {:?}; blob {} B digest_ok {digest_ok} decrypt {:?}; plaintext {} B -> {path}",
             p.content_type, p.flags, p.cdn_number, p.size, p.audio_duration_seconds, p.audio_waveform.as_ref().map_or(0, Vec::len), p.upload_timestamp, e.net.cdn_blob(&k).map_or(0, Vec::len), r.is_ok(), blob.len())
+    }
+
+    /// Bob reinstalls Signal (new identity key) and writes to us.
+    pub fn sim_key_change(&mut self) {
+        let Phase::Run(e) = &mut self.phase else { return };
+        e.net.bob_reinstall();
+        e.net.push_peer_text("Reinstale Signal, soy yo", tresigma_core::sim_net::now_ms());
     }
 
     /// A simulated group conversation (Bob + Carla distribute sender keys and write, our phone answers); `carla_first` = race.
@@ -397,7 +407,7 @@ impl Backend for RealBackend {
     }
     fn list_threads(&self) -> Vec<Thread> {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci),
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci),
             last: {
                 let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
                 match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
@@ -425,6 +435,19 @@ impl Backend for RealBackend {
         self.last_ts = now_ms().max(self.last_ts + 1);
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
+    }
+    fn safety_number(&self, id: u32) -> Option<String> {
+        let (aci, Phase::Run(e)) = (self.aci(id)?, &self.phase) else { return None };
+        let me = tresigma_core::store::block_on(libsignal_protocol::IdentityKeyStore::get_identity_key_pair(&e.store.identity)).ok()?;
+        tresigma_core::store::safety_number(&self.own, me.identity_key(), &aci, &e.store.identity.current_key(&aci)?)
+    }
+    fn approve_key(&mut self, id: u32) {
+        let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        if let Err(err) = e.store.identity.approve(&aci) { self.err = Some(format!("No se pudo guardar: {err}")); }
+    }
+    fn set_verified(&mut self, id: u32, v: bool) {
+        let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
+        if let Err(err) = e.store.identity.set_verified(&aci, v) { self.err = Some(format!("No se pudo guardar: {err}")); }
     }
     fn chat_opened(&mut self, id: u32) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
