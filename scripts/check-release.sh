@@ -12,6 +12,9 @@ fail() { echo "check-release: FAIL: $*" >&2; exit 1; }
 
 scripts/fetch-vendor.sh
 
+# FFI signature check (i64 vs C long class of bugs) runs before the slow build.
+scripts/check-ffi.sh || fail "FFI signature mismatch (scripts/check-ffi.sh)"
+
 # Reviewed pins. Cargo.toml cannot carry `rev` for these (pthread-3ds asks for an unpinned ctru-sys from the same repo, which
 # cargo rejects as a duplicate `links = "ctru"`), so Cargo.lock is the pin and this script is the enforcement.
 declare -A PIN=(
