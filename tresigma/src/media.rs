@@ -21,6 +21,10 @@ pub struct Media {
     pts: u64,
     queue: VecDeque<Pv>,
     failed: HashSet<u64>,
+    /// previews not fetched because the thread is not trusted (re-evaluated at every scan)
+    untrusted: HashSet<u64>,
+    /// BlurHash placeholders (sender-supplied string, validated) shown until the real preview arrives
+    pub blurs: HashMap<u64, Rc<Rgb>>,
     /// Something else (the voice upload) owns the download socket.
     pub hold: bool,
     /// previews: fetched ok, skipped by the budget, failed, served from the cache; plus the last event label (never content)
@@ -60,27 +64,34 @@ fn thumb(i: &Rgb) -> Rgb {
 }
 
 impl Media {
-    pub fn new() -> Self { Media { job: Job::Idle, ts: 0, prev: None, pts: 0, queue: VecDeque::new(), failed: HashSet::new(), hold: false, stats: [0; 4], last: String::new(), status: AttStatus::Idle, player: None, thumbs: HashMap::new(), last_pos: Instant::now() } }
+    pub fn new() -> Self { Media { job: Job::Idle, ts: 0, prev: None, pts: 0, queue: VecDeque::new(), failed: HashSet::new(), untrusted: HashSet::new(), blurs: HashMap::new(), hold: false, stats: [0; 4], last: String::new(), status: AttStatus::Idle, player: None, thumbs: HashMap::new(), last_pos: Instant::now() } }
     pub fn status(&self) -> AttStatus { self.status.clone() }
 
     /// An image/sticker bubble whose preview is still on its way (not cached, not skipped, not failed).
     pub fn pending(&self, ts: u64, p: &AttachmentPointer) -> bool {
-        matches!(attach::kind(p), Kind::Image | Kind::Sticker) && !self.thumbs.contains_key(&ts) && !self.failed.contains(&ts) && thumbs::policy(p) == Auto::Yes
+        matches!(attach::kind(p), Kind::Image | Kind::Sticker) && !self.thumbs.contains_key(&ts) && !self.failed.contains(&ts) && !self.untrusted.contains(&ts) && thumbs::policy(p, true) == Auto::Yes
     }
     pub fn diag(&self) -> String { format!("preview ok={} skip={} fail={} cached={} last={:?}", self.stats[0], self.stats[1], self.stats[2], self.stats[3], self.last) }
 
     /// Queue the automatic previews of `items` (newest first): cache hits are served at once, over-budget ones are skipped
     /// (their bubble keeps the "Abrir X" box), the rest wait for the download channel.
-    pub fn want<S: Storage>(&mut self, items: Vec<(u64, AttachmentPointer, bool)>, cache: Option<ThumbDb<S>>) {
-        for (ts, p, mine) in items {
+    pub fn want<S: Storage>(&mut self, items: Vec<(u64, AttachmentPointer, bool, bool)>, cache: Option<ThumbDb<S>>) {
+        for (ts, p, mine, trusted) in items {
+            if !self.blurs.contains_key(&ts) {
+                if let Some(b) = p.blur_hash.as_deref().and_then(|h| tresigma_media::blurhash::decode(h, 64, 64)) {
+                    if self.blurs.len() >= 96 { self.blurs.clear(); }
+                    self.blurs.insert(ts, Rc::new(b));
+                }
+            }
             if self.thumbs.contains_key(&ts) || self.failed.contains(&ts) || self.queue.iter().any(|q| q.ts == ts) || (self.pts == ts && self.prev.is_some()) { continue; }
             if let Some((w, h, data)) = thumbs::id(&p).and_then(|id| cache.as_ref()?.get(&id)) {
                 self.put_thumb(ts, Rgb { w, h, data });
                 self.stats[3] += 1; self.last = "preview cached".into();
                 continue;
             }
-            match thumbs::policy(&p) {
-                Auto::Yes => self.queue.push_back(Pv { ts, p, mine }),
+            match thumbs::policy(&p, trusted) {
+                Auto::Yes => { self.untrusted.remove(&ts); self.queue.push_back(Pv { ts, p, mine }) }
+                Auto::Skip("untrusted thread") => { if self.untrusted.insert(ts) { self.stats[1] += 1; self.last = "preview skip: untrusted thread".into(); } }
                 Auto::Skip(why) => { self.failed.insert(ts); self.stats[1] += 1; self.last = format!("preview skip: {why}"); }
             }
         }
@@ -134,7 +145,7 @@ impl Media {
             Job::Idle => false,
             Job::Start(p) => {
                 let Some(e) = e else { self.fail("Sin conexion".into()); return true };
-                match e.dl_start(&p) {
+                match if self.prev.is_some() { e.dl_start_cap(&p, thumbs::limits(&p).0) } else { e.dl_start(&p) } {
                     Ok(()) => { self.busy("Descargando 0%".into()); self.job = Job::Dl(p, 0); }
                     Err(m) => self.fail(m),
                 }
@@ -168,6 +179,11 @@ impl Media {
                 if let Some(mine) = self.prev {
                     // automatic preview: small, alpha composited over the bubble it will sit in; cached encrypted by attachment digest
                     let (t, bg) = if attach::kind(&p) == Kind::Sticker { (thumbs::STICKER, if mine { MINE } else { THEIRS }) } else { (thumbs::PREVIEW, tresigma_media::BG) };
+                    // E3: the pixel cap is checked on the image's own header, not on the pointer's width/height
+                    if tresigma_media::dimensions(&b).map_or(true, |(w, h)| w as u64 * h as u64 > thumbs::limits(&p).1 as u64) {
+                        self.prev = None; self.job = Job::Idle; self.failed.insert(self.pts); self.stats[1] += 1; self.last = "preview skip: pixels".into();
+                        return true;
+                    }
                     match decode_over(&b, Target::Fit(t.0, t.1), bg) {
                         Ok(img) => {
                             if let (Some(e), Some(id)) = (e.as_ref(), thumbs::id(&p)) { ThumbDb::new(e.store.shared()).put(&id, img.w, img.h, &img.data); }

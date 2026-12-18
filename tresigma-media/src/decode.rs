@@ -182,3 +182,14 @@ fn webp(data: &[u8], t: Target, bg: [u8; 3]) -> Result<Rgb, Error> {
     }
     Ok(a.finish())
 }
+
+/// Pixel dimensions from the image's OWN header (sender-supplied width/height are not trusted), without decoding it.
+pub fn dimensions(data: &[u8]) -> Result<(u32, u32), Error> {
+    let c = |e: String| Error::Corrupt(e);
+    match data {
+        [0xFF, 0xD8, ..] => { let mut d = jpeg_decoder::Decoder::new(data); d.read_info().map_err(|e| c(e.to_string()))?; let i = d.info().ok_or_else(|| c("no info".into()))?; Ok((i.width as u32, i.height as u32)) }
+        [0x89, b'P', b'N', b'G', ..] => { let r = png::Decoder::new(std::io::Cursor::new(data)).read_info().map_err(|e| c(e.to_string()))?; let i = r.info(); Ok((i.width, i.height)) }
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => image_webp::WebPDecoder::new(std::io::Cursor::new(data)).map(|d| d.dimensions()).map_err(|e| c(e.to_string())),
+        _ => Err(Error::Unsupported("unknown image format")),
+    }
+}

@@ -226,3 +226,18 @@ fn webp_fuzz_never_panics_or_balloons() {
     eprintln!("webp fuzz: {total} cases, worst per-decode peak heap {} KB", worst / 1024);
     assert!(worst < 12 << 20, "peak {worst}");
 }
+
+#[test]
+fn apng_sticker_shows_its_default_frame_and_headers_give_the_real_size() {
+    const APNG: &[u8] = include_bytes!("fixtures/sticker_apng.png"); // 2 frames: yellow disc, then a small blue one
+    let i = decode_over(APNG, Target::Fit(96, 96), [1, 2, 3]).unwrap();
+    assert_eq!((i.w, i.h), (64, 64));
+    let c = &i.data[(32 * 64 + 32) * 3..][..3];
+    assert!(c[0] > 200 && c[1] > 150 && c[2] < 100, "frame 0 (yellow) expected, got {c:?}");
+    assert_eq!(&i.data[..3], &[1, 2, 3]);
+    // E3: dimensions come from the file's own header
+    assert_eq!(dimensions(APNG).unwrap(), (64, 64));
+    assert_eq!(dimensions(W_ST_LOSSY).unwrap(), (128, 128));
+    assert_eq!(dimensions(&photo(300, 200, false)).unwrap(), (300, 200));
+    assert!(dimensions(b"GIF89a").is_err() && dimensions(&[0xFF, 0xD8, 1]).is_err() && dimensions(&W_LOSSY[..14]).is_err());
+}

@@ -499,6 +499,11 @@ impl<B: Backend> App<B> {
         match a.kind {
             Kind::Image | Kind::Sticker => match &a.thumb {
                 Some(t) => { cv.blit(x, y, t.w as i32, t.h as i32, &t.data); }
+                None if a.blur.is_some() => {
+                    let b = a.blur.as_ref().unwrap();
+                    cv.blit(x, y, b.w as i32, b.h as i32, &b.data);
+                    if !a.pending { cv.text_c(x + 32, y + 24, "Abrir X", FG); }
+                }
                 None => {
                     cv.fill(x, y, 64, 64, PANEL);
                     cv.text_c(x + 32, y + 14, if a.kind == Kind::Sticker { "Sticker" } else { "Foto" }, FG);

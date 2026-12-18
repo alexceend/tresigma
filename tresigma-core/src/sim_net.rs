@@ -223,7 +223,7 @@ impl FakeNet {
             let ptr = AttachmentPointer {
                 attachment_identifier: Some(Id::CdnKey(id.clone())), content_type: Some(ct.into()), key: Some(key.clone()), size: Some(plain.len() as u32),
                 digest: Some(tresigma_media::digest(&blob).to_vec()), flags: Some(flags), cdn_number: Some(2),
-                width: (!voice).then_some(640), height: (!voice).then_some(480),
+                width: (!voice).then_some(640), height: (!voice).then_some(480), blur_hash: (!voice).then(|| "LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
                 audio_waveform: voice.then(|| (0..64u32).map(|i| (40.0 + 200.0 * ((i as f32 * 0.37).sin() * (i as f32 * 0.11).cos()).abs()) as u8).collect()),
                 audio_duration_seconds: voice.then(|| adts_secs(AAC)), ..Default::default()
             };
@@ -848,8 +848,11 @@ mod tests {
         assert_eq!(st.body, "\u{1F600}"); // body = emoji; no text otherwise
         let p = attach::parse(st.att.as_ref().unwrap()).unwrap();
         assert_eq!(attach::kind(&p), attach::Kind::Sticker);
-        assert_eq!(crate::thumbs::policy(&p), crate::thumbs::Auto::Yes);
-        e.dl_start(&p).unwrap();
+        assert_eq!(crate::thumbs::policy(&p, true), crate::thumbs::Auto::Yes);
+        // E3: the byte cap is enforced while downloading, whatever `size` the pointer claims
+        e.dl_start_cap(&p, 1000).unwrap();
+        assert!(loop { match e.dl_step(0) { Ok(Dl::Done(_)) => break false, Ok(_) => {}, Err(_) => break true } }, "download beyond the cap must fail");
+        e.dl_start_cap(&p, crate::thumbs::limits(&p).0).unwrap();
         let mut blob = loop { match e.dl_step(0) { Ok(Dl::Done(b)) => break b, Ok(_) => {}, Err(x) => panic!("{x}") } };
         tresigma_media::decrypt_in_place(&mut blob, p.key.as_ref().unwrap(), p.digest.as_ref().unwrap(), p.size.unwrap()).unwrap();
         let i = tresigma_media::decode_over(&blob, tresigma_media::Target::Fit(96, 96), [1, 2, 3]).unwrap();

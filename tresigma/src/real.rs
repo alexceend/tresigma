@@ -266,13 +266,29 @@ impl RealBackend {
     fn scan_previews(&mut self) {
         use tresigma_core::thumbs::{ThumbDb, MAX_AUTO};
         let Phase::Run(e) = &self.phase else { return };
-        let pick = |m: &tresigma_core::store::Message| -> Option<(u64, tresigma_core::proto::AttachmentPointer, bool)> {
+        let pick = |m: &tresigma_core::store::Message, trusted: bool| -> Option<(u64, tresigma_core::proto::AttachmentPointer, bool, bool)> {
             let p = attach::parse(m.att.as_deref()?)?;
-            matches!(attach::kind(&p), attach::Kind::Image | attach::Kind::Sticker).then_some((m.ts, p, m.outgoing))
+            matches!(attach::kind(&p), attach::Kind::Image | attach::Kind::Sticker).then_some((m.ts, p, m.outgoing, trusted))
         };
-        let mut items: Vec<_> = self.open_thread.as_ref().map(|t| self.db.load(t).unwrap_or_default().iter().rev().filter_map(pick).take(MAX_AUTO).collect()).unwrap_or_default();
-        items.extend(self.db.threads().unwrap_or_default().iter().filter_map(|(_, last)| pick(last).filter(|(_, p, _)| attach::kind(p) == attach::Kind::Sticker)));
+        let mut items: Vec<_> = vec![];
+        if let Some(t) = &self.open_thread {
+            let all = self.db.load(t).unwrap_or_default();
+            let trusted = self.trusted(t, &all);
+            items = all.iter().rev().filter_map(|m| pick(m, trusted)).take(MAX_AUTO).collect();
+        }
+        for (t, last) in self.db.threads().unwrap_or_default() {
+            if let Some(it) = pick(&last, false).filter(|(_, p, ..)| attach::kind(p) == attach::Kind::Sticker) {
+                let trusted = self.trusted(&t, &self.db.load(&t).unwrap_or_default());
+                items.push((it.0, it.1, it.2, trusted));
+            }
+        }
         self.media.want(items, Some(ThumbDb::new(e.store.shared())));
+    }
+
+    /// A conversation we trust enough for automatic downloads: a 1:1 thread with a contact we know (saved name or profile name) or one
+    /// where we have sent a message ourselves. Groups and strangers keep the manual "Abrir X".
+    fn trusted(&self, aci: &str, msgs: &[tresigma_core::store::Message]) -> bool {
+        !group::is_group(aci) && (self.contact(aci).is_some_and(|c| c.display().is_some()) || msgs.iter().any(|m| m.outgoing && m.call.is_none()))
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }
@@ -447,7 +463,7 @@ impl Backend for RealBackend {
         all.into_iter().map(|m| {
             let att = m.att.as_deref().and_then(attach::parse).map(|p| AttInfo {
                 kind: attach::kind(&p), dur_ms: attach::dur_ms(&p), bars: attach::bars(p.audio_waveform.as_deref().unwrap_or(&[]), 40),
-                w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(), pending: self.media.pending(m.ts, &p),
+                w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(), pending: self.media.pending(m.ts, &p), blur: self.media.blurs.get(&m.ts).cloned(),
             });
             let sticker = att.as_ref().is_some_and(|a| a.kind == attach::Kind::Sticker);
             let who = self.who(&m).unwrap_or_default();

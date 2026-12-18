@@ -194,11 +194,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
-    pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
+    pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
+    /// Same with a hard cap on the downloaded bytes (previews: the sender's `size` is a claim, this is the limit).
+    pub fn dl_start_cap(&mut self, p: &crate::proto::AttachmentPointer, cap: usize) -> Result<(), String> {
         self.dl_cancel();
         let (host, req) = attach::plan(p)?;
         self.net.dl_open(host, &req)?;
-        self.dl = Some(attach::Http::new(attach::CAP));
+        self.dl = Some(attach::Http::new(cap.min(attach::CAP)));
         self.dl_t = Instant::now();
         Ok(())
     }

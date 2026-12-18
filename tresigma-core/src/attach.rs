@@ -16,12 +16,30 @@ pub fn parse(b: &[u8]) -> Option<AttachmentPointer> { AttachmentPointer::decode(
 /// stays as is, the kind rides inside the pointer. Never sent anywhere.
 pub const STICKER_FLAG: u32 = 1 << 30;
 
-/// `(emoji, encoded pointer marked as sticker)` of a `DataMessage.sticker` that carries an image.
+/// Flags that Signal defines (VOICE_MESSAGE, BORDERLESS, GIF). Everything else on the wire is dropped: the sender must not
+/// be able to set `STICKER_FLAG` (or any future local bit) on an ordinary attachment.
+const WIRE_FLAGS: u32 = 1 | 2 | 8;
+
+/// Encoded pointer of an ordinary attachment, as stored: wire flags masked.
+pub fn clean(p: &AttachmentPointer) -> Vec<u8> {
+    let mut p = p.clone();
+    p.flags = Some(p.flags.unwrap_or(0) & WIRE_FLAGS);
+    p.encode_to_vec()
+}
+
+/// Emoji of a sticker as shown/stored: no control/format characters except ZWJ and VS16, at most 8 chars (about one grapheme).
+fn clean_emoji(e: &str) -> String {
+    e.chars().filter(|c| !c.is_control() && (!matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF) )).take(8).collect()
+}
+
+/// `(emoji, encoded pointer marked as sticker)` of a `DataMessage.sticker`. Like Signal-Android it needs packId (16 B), packKey (32 B),
+/// stickerId and `data`; anything less is not a sticker. The marker is set here only, never taken from the wire.
 pub fn sticker(d: &crate::proto::DataMessage) -> Option<(String, Vec<u8>)> {
     let s = d.sticker.as_ref()?;
+    if s.pack_id.as_ref().map(Vec::len) != Some(16) || s.pack_key.as_ref().map(Vec::len) != Some(32) || s.sticker_id.is_none() { return None; }
     let mut p = s.data.clone()?;
-    p.flags = Some(p.flags.unwrap_or(0) | STICKER_FLAG);
-    Some((s.emoji.clone().unwrap_or_default().chars().take(16).collect(), p.encode_to_vec()))
+    p.flags = Some((p.flags.unwrap_or(0) & WIRE_FLAGS) | STICKER_FLAG);
+    Some((clean_emoji(s.emoji.as_deref().unwrap_or("")), p.encode_to_vec()))
 }
 
 pub fn kind(p: &AttachmentPointer) -> Kind {

@@ -12,25 +12,34 @@ pub const MAX_AUTO: usize = 12;
 pub const MAX_ENTRIES: usize = 96;
 const ID: usize = 12;
 /// Auto-fetch budget (ARM11 @ 267 MHz: a 2 MP JPEG decodes in ~2 s even with DCT downscaling, a WebP sticker in 0.7 s).
+/// Stickers follow Signal (<= 100 KiB encrypted). The pointer's `size`/`width`/`height` are the SENDER's claims: `size` only
+/// pre-filters, the real limits are `Limits` (hard byte cap while downloading, pixel cap on the decoded image's own header).
 const MAX_IMG_BYTES: u32 = 1_536_000;
-const MAX_IMG_PIXELS: u64 = 2_100_000;
-const MAX_STICKER_BYTES: u32 = 400_000;
+const MAX_STICKER_BYTES: u32 = 102_400;
+const MAX_IMG_PIXELS: u32 = 2_100_000;
+const MAX_STICKER_PIXELS: u32 = 600_000;
+/// The encrypted blob is IV (16) + padding (<= 16) + MAC (32) longer than the plaintext.
+const OVERHEAD: usize = 96;
 
 #[derive(Debug, PartialEq)]
 pub enum Auto { Yes, Skip(&'static str) }
 
-/// Whether the attachment is small enough to be fetched without being asked (else the bubble keeps its "Abrir X" box).
-pub fn policy(p: &AttachmentPointer) -> Auto {
+/// Enforced limits of an automatic preview of this attachment: (max downloaded bytes, max decoded pixels).
+pub fn limits(p: &AttachmentPointer) -> (usize, u32) {
+    if attach::kind(p) == Kind::Sticker { (MAX_STICKER_BYTES as usize + OVERHEAD, MAX_STICKER_PIXELS) } else { (MAX_IMG_BYTES as usize + OVERHEAD, MAX_IMG_PIXELS) }
+}
+
+/// Whether the attachment is fetched without being asked: only in a trusted conversation (a contact we know: saved name, or one we
+/// have written to) and within budget. Else the bubble keeps its "Abrir X" box.
+pub fn policy(p: &AttachmentPointer, trusted: bool) -> Auto {
+    if !trusted { return Auto::Skip("untrusted thread"); }
     let ct = p.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
     let size = p.size.unwrap_or(0);
     match attach::kind(p) {
         Kind::Sticker => if size > MAX_STICKER_BYTES { Auto::Skip("sticker too big") } else { Auto::Yes },
         Kind::Image => {
             if !matches!(ct.as_str(), "image/jpeg" | "image/jpg" | "image/png" | "image/webp") { return Auto::Skip("format"); }
-            if size > MAX_IMG_BYTES { return Auto::Skip("too many bytes"); }
-            let px = p.width.unwrap_or(0) as u64 * p.height.unwrap_or(0) as u64;
-            // no dimensions: only when the file itself is small
-            if px > MAX_IMG_PIXELS || (px == 0 && size > 200_000) { Auto::Skip("too many pixels") } else { Auto::Yes }
+            if size > MAX_IMG_BYTES { Auto::Skip("too many bytes") } else { Auto::Yes }
         }
         _ => Auto::Skip("not an image"),
     }
@@ -82,16 +91,18 @@ mod tests {
         AttachmentPointer { content_type: Some(ct.into()), size: Some(size), width: Some(w), height: Some(h), flags: Some(flags), digest: Some((0..32).collect()), ..Default::default() }
     }
     #[test]
-    fn policy_budgets() {
-        assert_eq!(policy(&ptr("image/jpeg", 900_000, 1600, 1200, 0)), Auto::Yes);
-        assert_eq!(policy(&ptr("image/jpeg", 1_000_000, 4000, 3000, 0)), Auto::Skip("too many pixels")); // 12 MP: decode would stall the UI
-        assert_eq!(policy(&ptr("image/jpeg", 2_000_000, 800, 600, 0)), Auto::Skip("too many bytes"));
-        assert_eq!(policy(&ptr("image/gif", 10_000, 100, 100, 0)), Auto::Skip("format"));
-        assert_eq!(policy(&ptr("image/png", 300_000, 0, 0, 0)), Auto::Skip("too many pixels")); // unknown size, big file
-        assert_eq!(policy(&ptr("image/png", 20_000, 0, 0, 0)), Auto::Yes);
-        assert_eq!(policy(&ptr("image/webp", 30_000, 512, 512, attach::STICKER_FLAG)), Auto::Yes);
-        assert_eq!(policy(&ptr("image/webp", 900_000, 512, 512, attach::STICKER_FLAG)), Auto::Skip("sticker too big"));
-        assert_eq!(policy(&ptr("audio/aac", 10_000, 0, 0, 1)), Auto::Skip("not an image"));
+    fn policy_budgets_and_trust() {
+        assert_eq!(policy(&ptr("image/jpeg", 900_000, 1600, 1200, 0), true), Auto::Yes);
+        assert_eq!(policy(&ptr("image/jpeg", 900_000, 1600, 1200, 0), false), Auto::Skip("untrusted thread")); // unknown sender: no automatic traffic
+        assert_eq!(policy(&ptr("image/jpeg", 2_000_000, 800, 600, 0), true), Auto::Skip("too many bytes"));
+        assert_eq!(policy(&ptr("image/gif", 10_000, 100, 100, 0), true), Auto::Skip("format"));
+        // width/height are only hints: a tiny claim does not buy anything, a huge one does not forbid (the header decides later)
+        assert_eq!(policy(&ptr("image/png", 20_000, 1, 1, 0), true), Auto::Yes);
+        assert_eq!(policy(&ptr("image/png", 20_000, 60_000, 60_000, 0), true), Auto::Yes);
+        assert_eq!(policy(&ptr("image/webp", 100_000, 512, 512, attach::STICKER_FLAG), true), Auto::Yes);
+        assert_eq!(policy(&ptr("image/webp", 102_401, 512, 512, attach::STICKER_FLAG), true), Auto::Skip("sticker too big")); // Signal's 100 KiB
+        assert_eq!(policy(&ptr("audio/aac", 10_000, 0, 0, 1), true), Auto::Skip("not an image"));
+        assert!(limits(&ptr("image/webp", 1, 1, 1, attach::STICKER_FLAG)).0 < 103_000 && limits(&ptr("image/jpeg", 1, 1, 1, 0)).0 > 1_536_000);
     }
     #[test]
     fn cache_roundtrip_eviction_and_damage() {
@@ -119,13 +130,29 @@ mod tests {
     #[test]
     fn sticker_pointer_is_marked_and_other_bits_kept() {
         use crate::proto::{data_message::Sticker, DataMessage};
-        let d = DataMessage { sticker: Some(Sticker { emoji: Some("x".repeat(40)), data: Some(ptr("image/webp", 5, 512, 512, 0)), ..Default::default() }), ..Default::default() };
-        let (emoji, enc) = attach::sticker(&d).unwrap();
-        assert_eq!(emoji.chars().count(), 16);
+        let full = |s: Sticker| DataMessage { sticker: Some(s), ..Default::default() };
+        let ok = Sticker { emoji: Some("x\u{0}\u{202e}y".repeat(40)), data: Some(ptr("image/webp", 5, 512, 512, 0)), pack_id: Some(vec![1; 16]), pack_key: Some(vec![2; 32]), sticker_id: Some(0) };
+        let (emoji, enc) = attach::sticker(&full(ok.clone())).unwrap();
+        assert_eq!(emoji, "xyxyxyxy"); // controls and bidi overrides dropped, <= 8 chars
+        // E5: every Signal-required field must be there, with the right sizes
+        for bad in [Sticker { pack_id: None, ..ok.clone() }, Sticker { pack_id: Some(vec![1; 15]), ..ok.clone() }, Sticker { pack_key: Some(vec![2; 31]), ..ok.clone() },
+                    Sticker { pack_key: None, ..ok.clone() }, Sticker { sticker_id: None, ..ok.clone() }, Sticker { data: None, ..ok.clone() }] {
+            assert!(attach::sticker(&full(bad)).is_none());
+        }
+        let d = full(ok);
         let p = attach::parse(&enc).unwrap();
         assert_eq!((attach::kind(&p), p.size), (Kind::Sticker, Some(5)));
         assert!(attach::sticker(&DataMessage::default()).is_none());
-        assert!(attach::sticker(&DataMessage { sticker: Some(Sticker::default()), ..Default::default() }).is_none()); // pack reference without image
+        // E1: the marker is never taken from the wire: an ordinary attachment with bit 30 (and any other unknown bit) is stored without it
+        let evil = ptr("image/jpeg", 5, 1, 1, attach::STICKER_FLAG | 1 << 5 | 8);
+        let kept = attach::parse(&attach::clean(&evil)).unwrap();
+        assert_eq!((kept.flags, attach::kind(&kept)), (Some(8), Kind::Image));
+        // ... and a sticker's own `data` pointer cannot smuggle other local bits either
+        let mut st = Sticker { data: Some(ptr("image/webp", 5, 1, 1, 1 << 29)), pack_id: Some(vec![1; 16]), pack_key: Some(vec![2; 32]), sticker_id: Some(1), ..Default::default() };
+        let sp = attach::parse(&attach::sticker(&full(st.clone())).unwrap().1).unwrap();
+        assert_eq!(sp.flags, Some(attach::STICKER_FLAG));
+        st.data = None;
+        assert!(attach::sticker(&full(st)).is_none());
         // a voice flag on a sticker pointer does not matter, and a plain image is not a sticker
         assert_eq!(attach::kind(&ptr("image/webp", 5, 1, 1, 0)), Kind::Image);
     }
