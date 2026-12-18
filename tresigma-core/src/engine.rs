@@ -54,6 +54,26 @@ pub enum Notice {
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
 struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
 
+/// Parse the contacts-sync stream (varint length | ContactDetails | avatar bytes)*. Returns (records seen, named contacts,
+/// `(aci, name)` of every named contact). Peer-controlled input (decrypted from the primary device): every length is checked.
+pub fn parse_contacts(b: &[u8]) -> (usize, usize, Vec<(String, String)>) {
+    let (mut r, mut seen, mut out) = (b, 0, vec![]);
+    while !r.is_empty() && seen < 5000 {
+        seen += 1;
+        let Ok(len) = prost::decode_length_delimiter(r) else { break };
+        let skip = prost::length_delimiter_len(len);
+        let Some(rec) = skip.checked_add(len).and_then(|e| r.get(skip..e)) else { break };
+        let Ok(d) = proto::ContactDetails::decode(rec) else { break };
+        r = &r[skip + len..];
+        r = r.get(d.avatar.as_ref().and_then(|a| a.length).unwrap_or(0) as usize..).unwrap_or(&[]);
+        let aci = d.aci.clone().map(|a| a.to_lowercase()).or_else(|| d.aci_binary.as_deref().and_then(uuid_string));
+        let (Some(aci), Some(name)) = (aci, d.name.filter(|n| !n.is_empty())) else { continue };
+        out.push((aci, name.chars().filter(|c| !c.is_control()).take(60).collect()));
+    }
+    (seen, out.len(), out)
+}
+
+
 /// Make a diagnostics line safe to keep in plaintext on the SD: UUIDs (ACIs) -> `<id>`, runs of 6+ digits (phone numbers, ids) -> `<num>`,
 /// everything after "password=" cut. libsignal error texts embed the peer address ("untrusted identity for address <aci>.<dev>").
 pub fn redact_diag(s: &str) -> String {
@@ -536,23 +556,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if self.prof.update(aci, |c| c.phone = name).unwrap_or(false) { self.pstat[7] += 1; }
     }
 
-    /// Parse the contacts-sync stream (varint length | ContactDetails | avatar bytes)* and keep the phone's name for every
-    /// contact we have a conversation with. Returns how many names changed.
+    /// Apply the contacts-sync stream (see `parse_contacts`): keep the phone's name for every contact we have a conversation with.
+    /// Returns how many names changed.
     fn apply_contacts(&mut self, b: &[u8]) -> usize {
         let threads: Vec<String> = self.store.shared().borrow().list("msg").unwrap_or_default();
-        let (mut r, mut changed, mut seen, mut all, mut named) = (b, 0, 0, String::new(), 0);
-        while !r.is_empty() && seen < 5000 {
-            seen += 1;
-            let Ok(len) = prost::decode_length_delimiter(r) else { break };
-            let skip = prost::length_delimiter_len(len);
-            let Some(rec) = r.get(skip..skip + len) else { break };
-            let Ok(d) = proto::ContactDetails::decode(rec) else { break };
-            r = &r[skip + len..];
-            r = r.get(d.avatar.as_ref().and_then(|a| a.length).unwrap_or(0) as usize..).unwrap_or(&[]);
-            let aci = d.aci.clone().map(|a| a.to_lowercase()).or_else(|| d.aci_binary.as_deref().and_then(uuid_string));
-            let (Some(aci), Some(name)) = (aci, d.name.filter(|n| !n.is_empty())) else { continue };
-            named += 1;
-            let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+        let (seen, named, list) = parse_contacts(b);
+        let (mut changed, mut all) = (0, String::new());
+        for (aci, name) in list {
             if all.len() < 400_000 { all += &format!("{aci}\t{name}\n"); } // every contact, so a NEW conversation gets its name at its first message
             if !threads.contains(&aci) { continue; }
             if self.prof.update(&aci, |c| c.phone = name).unwrap_or(false) { changed += 1; self.pstat[7] += 1; }
@@ -772,5 +782,20 @@ mod redact_tests {
         assert!(!r.contains("0a0a") && !r.contains("34600123456") && !r.contains("hunter2"), "{r}");
         assert!(r.contains("<id>.2") && r.contains("<num>"));
         assert_eq!(redact_diag("frames=79 qempty=1 todo=0/0"), "frames=79 qempty=1 todo=0/0");
+    }
+}
+
+#[cfg(test)]
+mod contacts_tests {
+    use super::parse_contacts;
+    use prost::Message;
+    #[test]
+    fn contacts_stream_lengths_never_overflow() {
+        // a varint length of u64::MAX: `skip + len` wrapped with overflow-checks off (and panicked with them on)
+        let mut b = vec![]; prost::encode_length_delimiter(usize::MAX, &mut b).ok(); b.extend_from_slice(&[0xff; 4]);
+        assert_eq!(parse_contacts(&b).2.len(), 0);
+        let c = crate::proto::ContactDetails { aci: Some("AAAAAAAA-1111-4222-8333-444444444444".into()), name: Some("Ana\n".into()), ..Default::default() };
+        let mut ok = vec![]; c.encode_length_delimited(&mut ok).unwrap();
+        assert_eq!(parse_contacts(&ok).2, vec![("aaaaaaaa-1111-4222-8333-444444444444".to_string(), "Ana".to_string())]);
     }
 }

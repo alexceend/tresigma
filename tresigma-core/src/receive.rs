@@ -643,3 +643,11 @@ mod trust_root_tests {
     #[test]
     fn production_root_parses() { assert_eq!(super::default_trust_roots().len(), super::TRUST_ROOTS_B64.len()); }
 }
+
+/// Fuzzing entry point (feature `fuzzing`, never in release): `Content` plaintext as a peer controls it, through the real interpreter.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub fn fuzz_interpret(plain: Vec<u8>) {
+    let ctx = Ctx { aci: "00000000-0000-4000-8000-000000000000", device_id: 2, trust_roots: &[], now: SystemTime::UNIX_EPOCH, auto_decline: false, replay: false };
+    let _ = interpret(&ctx, "11111111-1111-4111-8111-111111111111", 1, 1, plain);
+}

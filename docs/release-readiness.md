@@ -67,7 +67,7 @@ Los datos del par entran por: protobuf (prost), `AttachmentPointer`, adjuntos de
 
 | Parser | Lenguaje | Tope | Riesgo residual |
 |---|---|---|---|
-| WebSocket + protobuf manual | Rust, seguro | frame 1 MiB, mensaje 2 MiB | bajo; fuzz target solo para `wire` [verificado en codigo: tresigma-core/fuzz/fuzz_targets/wire.rs] |
+| WebSocket + protobuf manual | Rust, seguro | frame 1 MiB, mensaje 2 MiB | bajo; fuzz target solo para `wire` [verificado en codigo: fuzz/fuzz_targets/wire.rs] |
 | prost (envelope, Content, profile) | Rust | por tamano de frame | bajo; sin fuzz propio |
 | JPEG: `jpeg-decoder` 0.3.2 **parcheado** en `third_party` | Rust (con `unsafe` SIMD solo en host) | 16 MP, 2 MP progresivo [verificado en codigo: tresigma-media/src/decode.rs:6-8] | bajo-medio: el diff contra upstream es de una linea (vease 2.1); falta fuzz |
 | PNG: crate `png` 0.18 | Rust | 16 MiB PNG, MP | bajo-medio |
@@ -227,7 +227,9 @@ Plan (P0-5):
 
 ### 2.2 Plan de fuzzing (cargo-fuzz, i686 y x86_64, con ASan)
 
-Hoy solo existe `wire` [verificado en codigo: tresigma-core/fuzz/fuzz_targets/wire.rs]. Targets a crear (cada uno con semillas de corpus de los tests existentes):
+**Implementado** en `fuzz/` (16 targets: wire, http_resp, attach, proto, content, frame, cipher, jpeg, png, webp, blurhash, audio, profile, records, crypt, contacts; `scripts/fuzz.sh`). Ejecucion de 100 s y de 240 s por target en x86_64 con ASan y `overflow-checks`: sin crash. i686 y las 1 h por target siguen pendientes. La tabla de abajo es el plan original.
+
+Hoy solo existe `wire` [verificado en codigo: fuzz/fuzz_targets/wire.rs]. Targets a crear (cada uno con semillas de corpus de los tests existentes):
 
 | Target | Entrada | Funcion | Invariante |
 |---|---|---|---|

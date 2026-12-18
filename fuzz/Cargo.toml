@@ -1,0 +1,127 @@
+[package]
+name = "tresigma-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rand = "0.9"
+prost = "0.14"
+uuid = "1"
+libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
+tresigma-core = { path = "../tresigma-core", features = ["fuzzing"] }
+tresigma-media = { path = "../tresigma-media" }
+tresigma-dec = { path = "../tresigma-dec" }
+
+# Own workspace: NOT part of the app build (tresigma/ never depends on this), so check-release.sh / cargo 3ds are unaffected.
+[workspace]
+
+[profile.release]
+debug = 1
+# The app release profile turns this off; fuzzing keeps it on so every arithmetic overflow in OUR code is a finding.
+overflow-checks = true
+# Known upstream: symphonia isomp4 can overflow on crafted input (wrapping is harmless in the app build, see tresigma/Cargo.toml).
+[profile.release.package.symphonia-format-isomp4]
+overflow-checks = false
+
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "http_resp"
+path = "fuzz_targets/http_resp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "attach"
+path = "fuzz_targets/attach.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "proto"
+path = "fuzz_targets/proto.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "content"
+path = "fuzz_targets/content.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "frame"
+path = "fuzz_targets/frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "cipher"
+path = "fuzz_targets/cipher.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "jpeg"
+path = "fuzz_targets/jpeg.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "png"
+path = "fuzz_targets/png.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "webp"
+path = "fuzz_targets/webp.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "blurhash"
+path = "fuzz_targets/blurhash.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "audio"
+path = "fuzz_targets/audio.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "profile"
+path = "fuzz_targets/profile.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "crypt"
+path = "fuzz_targets/crypt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "contacts"
+path = "fuzz_targets/contacts.rs"
+test = false
+doc = false

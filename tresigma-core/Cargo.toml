@@ -36,3 +36,5 @@ hex = "0.4"
 [features]
 # Test-only: fabricate a primary device + a local stub of PUT /v1/devices/link. NEVER enable in release builds.
 sim-primary = []
+# Fuzzing hooks only (fuzz/ workspace). Never enable in release builds.
+fuzzing = []
