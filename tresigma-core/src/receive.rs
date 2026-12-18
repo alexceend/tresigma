@@ -64,6 +64,9 @@ pub enum Event {
     /// NOT acked: a group message whose sender key we do not have (yet). The engine keeps the frame and replays it after the next
     /// distribution message; otherwise the server redelivers it on the next connection (see `group::MAX_DEFERRALS`).
     SenderKeyHeld,
+    /// NOT acked: the sealed-sender certificate looks expired by OUR clock (and the envelope carried no server time to judge by): the console's
+    /// clock is most likely wrong. The server keeps the message and redelivers it, so nothing is lost while the user fixes the date.
+    ClockOff,
     /// Something we deliberately do not handle (receipts, typing, groups, ...), with the reason.
     Ignored(&'static str),
     /// Acked but not decryptable (duplicate, no session, bad MAC...). The app may send a retry request later.
@@ -116,6 +119,9 @@ fn aci_str(s: &ServiceId) -> Option<String> {
     matches!(s, ServiceId::Aci(_)).then(|| s.service_id_string())
 }
 
+/// Marker of the "certificate expired by the local clock" failure (see `Event::ClockOff`).
+const CLOCK_OFF: &str = "sender certificate expired by the local clock";
+
 /// Decrypt one envelope. `Ok(None)` = not for us / nothing to decrypt.
 fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, ctx: &Ctx, env: &Envelope, rng: &mut R,
@@ -144,8 +150,12 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
         envelope::Type::UnidentifiedSender => {
             // Same as libsignal's sealed_sender_decrypt, but accepting several trust roots.
             let usmc = block_on(sealed_sender_decrypt_to_usmc(content, &store.identity))?;
-            let ts = Timestamp::from_epoch_millis(ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
-            if !usmc.sender()?.validate_with_trust_roots(ctx.trust_roots, ts)? {
+            // Like Signal-Android: judge the certificate at the SERVER's receive time when the envelope has it, so a wrong console clock (or a
+            // message that waited days in the queue) cannot make a valid certificate look expired. Without it we fall back to our clock.
+            let local_ms = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let (at, by_server) = match env.server_timestamp.filter(|t| *t > 0) { Some(t) => (t, true), None => (local_ms, false) };
+            if !usmc.sender()?.validate_with_trust_roots(ctx.trust_roots, Timestamp::from_epoch_millis(at))? {
+                if !by_server && usmc.sender()?.expiration()?.epoch_millis() <= at { return Err(SignalProtocolError::InvalidSealedSenderMessage(CLOCK_OFF.into())); }
                 return Err(SignalProtocolError::InvalidSealedSenderMessage("trust root validation failed".into()));
             }
             let (uuid, dev) = (usmc.sender()?.sender_uuid()?.to_lowercase(), usmc.sender()?.sender_device_id()?);
@@ -287,6 +297,8 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
 /// Handle one binary websocket frame. Decrypts, stores the text in `db`, and returns the ack to send.
 /// `Err` (storage failure) means: do NOT ack, the server will redeliver.
 /// Known gap: decrypt advances ratchet state before `db.append`; if append fails the retry hits DuplicatedMessage (message lost).
+/// Hence every other write after decrypt is best-effort and ordered AFTER the message is stored: only `append` (and call-log upserts,
+/// whose frame carries nothing else) may fail the frame.
 pub fn handle_frame<S: Storage, R: rand::Rng + rand::CryptoRng>(
     store: &mut Store<S>, db: &mut MessageDb<S>, ctx: &Ctx, rng: &mut R, frame: &[u8],
 ) -> Result<Handled, Error> {
@@ -321,14 +333,16 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
         Err(e) if is_storage_error(&e) => Err(Error::Io(e.to_string())),
         // Signal's own clients ack everything and send a retry request; we cannot send one, so a group message we have no key for
         // is NOT acked: the server keeps it and redelivers on the next connection, when the distribution message may have arrived.
-        // After MAX_DEFERRALS deliveries we ack and drop it (it would otherwise be redelivered forever).
+        // After MAX_DEFERRALS deliveries AND MAX_DEFER_AGE_S since the first (so reconnect flaps never lose it) we ack and drop it.
         Err(SignalProtocolError::NoSenderKeyState { .. }) => {
             if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }); }
             let guid: String = env.server_guid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| format!("{}-{}", env.source_service_id.as_deref().unwrap_or("x"), env.client_timestamp.unwrap_or(0)));
-            let n = crate::group::defer_bump(&store.shared(), &guid).map_err(|e| Error::Io(e.to_string()))?;
-            if n >= crate::group::MAX_DEFERRALS { done(Event::SenderKey("no key for a group message after 3 deliveries: acked and dropped")) }
+            let now_s = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let (n, age) = crate::group::defer_bump(&store.shared(), &guid, now_s).map_err(|e| Error::Io(e.to_string()))?;
+            if n >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S { done(Event::SenderKey("no key for a group message after 3 deliveries over hours: acked and dropped")) }
             else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }) }
         }
+        Err(SignalProtocolError::InvalidSealedSenderMessage(m)) if m == CLOCK_OFF => Ok(Handled { event: Event::ClockOff, response: None, key: None, skdm: false, number: None, key_changed: false }),
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain, number))) => {
@@ -339,7 +353,9 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
                 if let (Some(b), Ok(d)) = (skdm_bytes(&plain), crate::device_id(dev)) {
                     match SenderKeyDistributionMessage::try_from(&b[..]).and_then(|m| block_on(process_sender_key_distribution_message(&ProtocolAddress::new(sender.clone(), d), &m, &mut store.sender))) {
                         Ok(()) => *skdm = true,
-                        Err(e) if is_storage_error(&e) => return Err(Error::Io(e.to_string())),
+                        // a failing disk must not cost the message that came with the key (ratchet state is already advanced: a
+                        // redelivery would be a duplicate): go on, the key is lost and the sender has to distribute again
+                        Err(e) if is_storage_error(&e) => {}
                         Err(_) => return done(Event::SenderKey("bad sender key distribution message")),
                     }
                 }
@@ -350,36 +366,42 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
             Ok(Parsed::Text { thread, outgoing, body, ts, att, pk, timer }) => {
                 let group = crate::group::is_group(&thread);
                 let from = if group && !outgoing { crate::profile::uuid_bytes(&sender) } else { None };
-                // the message carries the conversation's timer: follow it (1:1 only; a group's timer lives in its group state),
-                // and keep the countdown with the message. Stored before the message, so a failing disk loses nothing.
-                if !group { db.apply_timer(&thread, timer.secs, timer.version)?; }
+                // a stranger can invent group master keys: bound the number of group threads they can make us create
+                if group && !db.group_thread_allowed(&thread) { return done(Event::Ignored("too many group threads")); }
                 let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 let exp = (timer.secs > 0).then(|| (timer.secs, timer.start.map_or(0, |s| s.min(now.max(1)))));
                 let message = Message { ts, outgoing, body, att, call: None, rcpt: 0, from, exp };
                 let new = db.append(&thread, &message)?;
+                // the message carries the conversation's timer: follow it (1:1 only; a group's timer lives in its group state). Strictly
+                // AFTER the append and best-effort: the ratchet is already advanced, so a failure here must not leave the frame un-acked
+                // (its redelivery would be a duplicate and the message, already stored, would only be acked as Undecryptable).
+                if !group { let _ = db.apply_timer(&thread, timer.secs, timer.version); }
                 done(Event::Text { thread, sender, sender_device: dev, message, new }).map(|mut h| { h.key = pk; h })
             }
             Ok(Parsed::TimerUpdate { thread, timer }) => {
-                if !crate::group::is_group(&thread) { db.apply_timer(&thread, timer.secs, timer.version)?; }
+                // the update is the whole content: nothing else to lose, and a redelivery would be a duplicate; ack either way
+                if !crate::group::is_group(&thread) && db.apply_timer(&thread, timer.secs, timer.version).is_err() { return done(Event::Ignored("timer update not saved (disk error)")); }
                 done(Event::Timer { thread, secs: timer.secs })
             }
             Ok(Parsed::Key { aci, key }) => done(Event::ProfileKey { aci: aci.clone(), key: key.clone() }).map(|mut h| { h.key = Some((aci, key)); h }),
-            Ok(Parsed::Receipt { thread, level, ts }) => { let n = db.set_rcpt(&thread, &ts, true, level)?; done(Event::Receipt { thread, level, n, ts }) }
+            Ok(Parsed::Receipt { thread, level, ts }) => { let n = db.set_rcpt(&thread, &ts, true, level).unwrap_or(0); done(Event::Receipt { thread, level, n, ts }) }
             Ok(Parsed::ReadSync { items }) => {
                 let mut n = 0;
                 let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                for (aci, ts) in items { n += db.set_rcpt(&aci, &[ts], false, 2)?; db.start_expiry(&aci, Some(&[ts]), now)?; } // read on the phone: the timer runs
+                for (aci, ts) in items { n += db.set_rcpt(&aci, &[ts], false, 2).unwrap_or(0); let _ = db.start_expiry(&aci, Some(&[ts]), now); } // read on the phone: the timer runs
                 done(Event::ReadSync { n })
             }
             Ok(Parsed::Contacts { ptr }) => done(Event::ContactsBlob { ptr }),
             Ok(Parsed::Config(c)) => {
-                // stored before the ack: a failing disk means redelivery, not a lost setting
+                // Acked even when the disk refuses: the ratchet already advanced, so a redelivery would only be a duplicate (setting lost either way)
+                let mut ok = true;
                 for (k, v) in [("readReceipts", c.read_receipts), ("typingIndicators", c.typing_indicators), ("unidentifiedDeliveryIndicators", c.unidentified_delivery_indicators), ("linkPreviews", c.link_previews)] {
-                    if let Some(v) = v { store.cfg_set(k, v)?; }
+                    if let Some(v) = v { ok &= store.cfg_set(k, v).is_ok(); }
                 }
+                if !ok { return done(Event::Ignored("config sync not saved (disk error)")); }
                 done(Event::Config { read_receipts: c.read_receipts, typing: c.typing_indicators })
             }
-            Ok(Parsed::Blocked(acis)) => { store.set_blocked(&acis)?; done(Event::Blocked { n: acis.len() }) }
+            Ok(Parsed::Blocked(acis)) => { if store.set_blocked(&acis).is_err() { return done(Event::Ignored("blocked list not saved (disk error)")); } done(Event::Blocked { n: acis.len() }) }
             Ok(Parsed::Offer { thread, id, video, ts }) => {
                 let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 if now.saturating_sub(ts) > call::OFFER_TTL_MS {

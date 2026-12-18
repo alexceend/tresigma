@@ -15,6 +15,8 @@ use std::{cell::RefCell, future::Future, io, rc::Rc};
 /// bounds RAM on a 64 MB device. shortcut: we refuse instead of pruning, since libsignal's caps are not configurable here.
 pub const MAX_SESSION_BYTES: usize = 192 * 1024;
 pub const MAX_THREAD_MESSAGES: usize = 200;
+pub const MAX_GROUP_THREADS: usize = 100;
+pub const CLOCK_SLACK_MS: u64 = 10 * 60 * 1000;
 const MAX_BODY: usize = 8 * 1024;
 const MAX_POINTER: usize = 2048;
 const MAX_KYBER_BASE_KEYS: usize = 64;
@@ -589,9 +591,20 @@ impl<S: Storage> MessageDb<S> {
         Ok(n)
     }
 
+    /// At most this many group threads exist on the SD for groups we only know from incoming messages: a stranger can invent master keys
+    /// (no membership check is possible), so beyond it messages for a NEW group are ignored (existing groups are unaffected).
+    pub fn group_thread_allowed(&self, thread: &str) -> bool {
+        let l = self.0.borrow().list("msg").unwrap_or_default();
+        l.iter().any(|t| t == thread) || l.iter().filter(|t| t.starts_with("g-")).count() < MAX_GROUP_THREADS
+    }
+
     /// Delete the expired records of `thread`; returns them (the caller drops whatever it cached for them).
+    /// `Err(BadMessage("clock"))` (nothing deleted): a record is newer than `now_ms` (tolerance `CLOCK_SLACK_MS`), so the clock went backwards or is
+    /// wrong and "expired" cannot be trusted. Only threads that hold a timed message are checked. (Incoming `ts` is the sender's, so a sender
+    /// with a far-future clock only stops the sweep in their own thread, where `load` still hides what is due.)
     pub fn sweep(&mut self, thread: &str, now_ms: u64) -> Result<Vec<Message>, Error> {
         let all = self.load_all(thread)?;
+        if all.iter().any(|m| m.exp.is_some()) && all.iter().any(|m| m.ts > now_ms.saturating_add(CLOCK_SLACK_MS) || m.exp.is_some_and(|(_, s)| s > now_ms.saturating_add(CLOCK_SLACK_MS))) { return Err(Error::BadMessage("clock")); }
         let (gone, keep): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.expired(now_ms));
         if !gone.is_empty() { self.save(thread, &keep)?; }
         Ok(gone)

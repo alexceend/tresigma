@@ -79,12 +79,22 @@ pub fn parse_contacts(b: &[u8]) -> (usize, usize, Vec<(String, String)>) {
 pub fn redact_diag(s: &str) -> String {
     let s = s.split("password=").next().unwrap_or("");
     let b: Vec<char> = s.chars().collect();
-    let (mut out, mut i) = (String::new(), 0);
     let is_uuid = |w: &[char]| w.len() == 36 && w.iter().enumerate().all(|(k, c)| if [8, 13, 18, 23].contains(&k) { *c == '-' } else { c.is_ascii_hexdigit() });
+    // pass 1: UUIDs, found at EVERY offset (a digit run right before one must not swallow its first digits)
+    let (mut ids, mut i) = (String::new(), 0);
     while i < b.len() {
-        if i + 36 <= b.len() && is_uuid(&b[i..i + 36]) { out.push_str("<id>"); i += 36; continue; }
+        if i + 36 <= b.len() && is_uuid(&b[i..i + 36]) { ids.push_str("<id>"); i += 36; } else { ids.push(b[i]); i += 1; }
+    }
+    // pass 2: dotted IPv4 addresses (four groups of 1-3 digits) -> <ip>, then runs of 6+ digits -> <num>
+    let b: Vec<char> = ids.chars().collect();
+    let (mut out, mut i) = (String::new(), 0);
+    while i < b.len() {
         if b[i].is_ascii_digit() {
-            let j = (i..b.len()).find(|&k| !b[k].is_ascii_digit()).unwrap_or(b.len());
+            let run = |from: usize| (from..b.len()).find(|&k| !b[k].is_ascii_digit()).unwrap_or(b.len());
+            let (mut j, mut groups) = (i, 0);
+            while groups < 4 { let e = run(j); if e == j || e - j > 3 { break; } groups += 1; j = e; if groups < 4 { if b.get(j) == Some(&'.') { j += 1; } else { break; } } }
+            if groups == 4 { out.push_str("<ip>"); i = j; continue; }
+            let j = run(i);
             if j - i >= 6 { out.push_str("<num>"); } else { out.extend(&b[i..j]); }
             i = j; continue;
         }
@@ -97,6 +107,8 @@ pub fn redact_diag(s: &str) -> String {
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
 const MAX_HELD: usize = 16;
 const AV_CAP: usize = 1024 * 1024; // iOS uploads 1024 px q0.95 JPEGs (docs/media-protocols.md A)
+/// 2025-01-01: no sane console clock is earlier than the build.
+const MIN_SANE_MS: u64 = 1_735_689_600_000;
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// Read receipts are only sent for messages newer than this (older ones are marked locally): no burst after an upgrade.
 const RCPT_WINDOW_MS: u64 = 3 * DAY_MS;
@@ -138,6 +150,8 @@ pub struct Engine<S: Storage, N: Net> {
     pub db: MessageDb<S>,
     /// Non-fatal problems (prekey upload refused, sync transcript failed...), last one only.
     pub warn: String,
+    /// The console clock looks wrong: a sealed-sender certificate failed by it (frame left un-acked), or the timed-message sweep refused it.
+    pub clock_bad: bool,
     /// `calls.auto_decline` from the `settings` file (default false: hanging up from the 3DS also ends the call on the phone).
     pub auto_decline: bool,
     /// First reconnect delay; doubles up to 60 s.
@@ -200,7 +214,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(5), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], gstat: [0; 3], replay_held: false, pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -208,7 +222,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     pub fn status_text(&self) -> &'static str {
-        if self.up { "Conectado" }
+        if self.clock_bad { "Reloj de la consola incorrecto" }
+        else if self.up { "Conectado" }
         else if self.connecting || self.last_err.is_empty() { "Conectando..." }
         else if self.last_err.contains("DNS") || self.last_err.contains("TCP") { "Sin red" }
         else if self.last_err.contains(" 401") || self.last_err.contains(" 403") { "No autorizado (dispositivo desvinculado?)" }
@@ -218,7 +233,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// Messages still waiting to be sent (tests, UI "sending" state).
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -329,7 +344,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 self.last_ev = match &h.event {
                     Event::QueueEmpty => "queue-empty".into(), Event::Text { new, thread, .. } if crate::group::is_group(thread) => format!("group msg new={new}"),
                     Event::Text { new, message, .. } => format!("{} new={new}", if message.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker) { "sticker" } else { "text" }),
-                    Event::SenderKey(w) => format!("senderkey: {w}"), Event::SenderKeyHeld => "senderkey: no key yet, not acked (held)".into(),
+                    Event::SenderKey(w) => format!("senderkey: {w}"), Event::ClockOff => "clock wrong: sealed-sender certificate expired, not acked".into(), Event::SenderKeyHeld => "senderkey: no key yet, not acked (held)".into(),
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
@@ -339,10 +354,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 };
                 if h.key_changed { self.last_ev = format!("identity changed; {}", self.last_ev); n.push(Notice::Changed); }
                 self.stat[match h.event { Event::QueueEmpty => 1, Event::Text { .. } => 2, Event::IncomingCall { .. } | Event::CallLog { .. } => 3, _ => 4 }] += 1;
+                if h.event == Event::ClockOff { self.clock_bad = true; n.push(Notice::Changed); }
                 if let Some((aci, key)) = &h.key { self.learn_key(aci, key); }
                 // phone number from the sealed-sender certificate: last-resort display name (stored encrypted, never logged)
                 if let Some((aci, num)) = &h.number { if self.prof.update(aci, |c| if c.number != *num { c.number = num.clone(); }).unwrap_or(false) { n.push(Notice::Changed); } }
-                if h.event == Event::SenderKeyHeld && !replay && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
+                // a replay that still has no key stays held (an unrelated distribution message must not empty the list)
+                if h.event == Event::SenderKeyHeld && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
                 if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
                 if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }
                 if matches!(&h.event, Event::Text { thread, new: true, .. } if crate::group::is_group(thread)) { self.gstat[0] += 1; }
@@ -433,7 +450,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     /// Sweep one thread now (chat open).
     pub fn sweep_thread(&mut self, thread: &str, now: u64) -> usize {
+        // a clock before the build date, or behind a stored message, cannot say what has expired: never delete on it
+        if now < MIN_SANE_MS { self.clock_bad = true; return 0; }
         match self.db.sweep(thread, now) {
+            Err(crate::Error::BadMessage("clock")) => { self.clock_bad = true; 0 }
             Ok(gone) => {
                 if !gone.is_empty() { self.last_ev = format!("expire sweep n={}", gone.len()); }
                 let n = gone.len();
@@ -717,7 +737,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
             self.connecting = false;
             match self.net.connect() {
-                Ok(()) => { self.up = true; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.probe_pending = true; }
+                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.probe_pending = true; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
@@ -788,6 +808,9 @@ mod redact_tests {
         assert!(!r.contains("0a0a") && !r.contains("34600123456") && !r.contains("hunter2"), "{r}");
         assert!(r.contains("<id>.2") && r.contains("<num>"));
         assert_eq!(redact_diag("frames=79 qempty=1 todo=0/0"), "frames=79 qempty=1 todo=0/0");
+        // a UUID right after a digit run keeps its leading digits out of the output; dotted IPv4 goes too
+        let r = redact_diag("n=5aaaaaaaa-1111-4222-8333-444444444444 id=12345678-1111-4222-8333-444444444444 peer 192.168.1.20:443 v1.2");
+        assert_eq!(r, "n=5<id> id=<id> peer <ip>:443 v1.2", "{r}");
     }
 }
 

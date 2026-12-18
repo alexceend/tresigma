@@ -256,7 +256,22 @@ fn sealed_sender_and_trust() {
     assert_eq!(text_of(ev), (BOB.into(), "sealed hi".into(), true, BOB.into()));
     // expired certificate
     let f = sealed(&mut bob, &cert(now_ms - 1000, BOB), &alice, "late");
-    assert!(matches!(recv(&mut alice, &[root.public_key], &f).0, Event::Undecryptable(_)));
+    // by OUR clock it is expired: most likely the console's clock is wrong. NOT acked (the server redelivers), flagged, nothing stored
+    let (ev, resp) = recv(&mut alice, &[root.public_key], &f);
+    assert!(ev == Event::ClockOff && resp.is_none(), "{ev:?}");
+    assert_eq!(alice.db.load(BOB).unwrap().len(), 1, "only the earlier 'sealed hi'");
+    // the same frame carrying the server's receive time (inside the certificate's life) opens whatever the console clock says
+    let mut env = Envelope::decode(&*WebSocketMessage::decode(&*f).unwrap().request.unwrap().body.unwrap()).unwrap();
+    env.server_timestamp = Some(now_ms - 60_000);
+    let (ev, resp) = recv(&mut alice, &[root.public_key], &frame(&env, 2));
+    assert_eq!(text_of(ev), (BOB.into(), "late".into(), false /* same client ts as "sealed hi": a duplicate, but it decrypted */, BOB.into()));
+    assert!(resp.is_some());
+    // a certificate that is expired at the server's own time is simply invalid: acked as undecryptable
+    let f = sealed(&mut bob, &cert(now_ms - 1000, BOB), &alice, "forged");
+    let mut env = Envelope::decode(&*WebSocketMessage::decode(&*f).unwrap().request.unwrap().body.unwrap()).unwrap();
+    env.server_timestamp = Some(now_ms);
+    let (ev, resp) = recv(&mut alice, &[root.public_key], &frame(&env, 3));
+    assert!(matches!(ev, Event::Undecryptable(_)) && resp.is_some());
 }
 
 #[test]
@@ -524,7 +539,7 @@ fn group_messages_via_sender_key() {
     let (root, server) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
     let bob_pk = *block_on(bob.store.identity.get_identity_key_pair()).unwrap().public_key();
     let now_ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64;
-    let cert = SenderCertificate::new(BOB.into(), Some("+34600111222".into()), bob_pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms + 3_600_000),
+    let cert = SenderCertificate::new(BOB.into(), Some("+34600111222".into()), bob_pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms + 3 * 86_400_000),
         ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap(), &server.private_key, &mut rng).unwrap();
     let roots = [root.public_key];
     let alice_addr = ProtocolAddress::new(ALICE.into(), DeviceId::new(2).unwrap());
@@ -550,16 +565,20 @@ fn group_messages_via_sender_key() {
         let plain = pad(Content { sender_key_distribution_message: Some(skdm.serialized().to_vec()), ..Default::default() }.encode_to_vec());
         env("guid-skdm", block_on(sealed_sender_encrypt(&alice_addr, &cert, &plain, &mut bob.store.session, &mut bob.store.identity, SystemTime::now(), &mut rand::rng())).unwrap())
     };
+    let clock = std::cell::Cell::new(SystemTime::now());
     let run = |a: &mut Acct, f: &[u8], replay: bool| {
-        let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &roots, now: SystemTime::now(), auto_decline: true, replay };
+        let ctx = Ctx { aci: ALICE, device_id: 2, trust_roots: &roots, now: clock.get(), auto_decline: true, replay };
         receive::handle_frame(&mut a.store, &mut a.db, &ctx, &mut rand::rng(), f).unwrap()
     };
 
-    // 1. the group message beats its distribution message: NOT acked (twice), then acked and dropped on the third delivery
+    // 1. the group message beats its distribution message: NOT acked however many reconnect flaps deliver it within the age bound...
     let m1 = group_frame(&mut bob, "guid-1", "hola grupo", 1000);
-    for _ in 0..2 { let h = run(&mut alice, &m1, false); assert_eq!(h.event, Event::SenderKeyHeld); assert!(h.response.is_none()); }
+    for _ in 0..6 { let h = run(&mut alice, &m1, false); assert_eq!(h.event, Event::SenderKeyHeld); assert!(h.response.is_none()); }
+    // ...and acked and dropped by the first delivery after MAX_DEFER_AGE_S (it must not come back forever)
+    clock.set(clock.get() + std::time::Duration::from_secs(group::MAX_DEFER_AGE_S + 1));
     let h = run(&mut alice, &m1, false);
     assert!(matches!(h.event, Event::SenderKey(w) if w.contains("dropped")) && h.response.is_some());
+    clock.set(SystemTime::now());
     // a held replay in the same session is not another delivery
     let m2 = group_frame(&mut bob, "guid-2", "segundo", 2000);
     assert!(run(&mut alice, &m2, false).response.is_none());

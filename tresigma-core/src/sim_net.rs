@@ -1319,6 +1319,16 @@ mod tests {
 
     #[derive(Default)]
     struct Flaky(MemStorage, Rc<Cell<bool>>);
+    /// Fails only writes whose path starts with the prefix (everything else works), while `.1` is set.
+    #[derive(Default)]
+    struct FlakyPath(MemStorage, Rc<Cell<bool>>, &'static [&'static str]);
+    impl Storage for FlakyPath {
+        fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> { self.0.read(p) }
+        fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> { if self.1.get() && self.2.iter().any(|x| p.starts_with(x)) { Err(io::ErrorKind::Other.into()) } else { self.0.write(p, d) } }
+        fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { if self.1.get() && self.2.iter().any(|x| b.starts_with(x)) { Err(io::ErrorKind::Other.into()) } else { self.0.rename(a, b) } }
+        fn remove(&mut self, p: &str) -> io::Result<()> { self.0.remove(p) }
+        fn list(&self, d: &str) -> io::Result<Vec<String>> { self.0.list(d) }
+    }
     impl Storage for Flaky {
         fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> { self.0.read(p) }
         fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> { if self.1.get() { Err(io::ErrorKind::Other.into()) } else { self.0.write(p, d) } }
@@ -1347,6 +1357,77 @@ mod tests {
         assert_eq!(e.net.acks.len(), acks, "no ack while the disk fails");
         assert!(e.warn.contains("recepcion"));
         assert!(e.db.load(BOB_ACI).unwrap().is_empty());
+    }
+
+    /// The message itself is stored BEFORE anything secondary (timer, phone settings, block list); when those writes fail the frame is
+    /// still acked (the ratchet already advanced, so a redelivery would only be a duplicate and the message would be acked as Undecryptable).
+    #[test]
+    fn secondary_write_failures_after_decrypt_neither_lose_the_message_nor_leave_it_unacked() {
+        let mut rng = StdRng::from_os_rng();
+        let a = link(&mut rng);
+        let broken = Rc::new(Cell::new(false));
+        let store = Store::from_account(FlakyPath(MemStorage::default(), broken.clone(), &["tt/", "cfg", "blocked"]), &a).unwrap();
+        let mut net = FakeNet::new(&a);
+        net.first = None;
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e.quiet = true;
+        while !e.online() { e.tick(&mut rng, 0); }
+        for _ in 0..3 { e.tick(&mut rng, 0); }
+        let acks = e.net.acks.len();
+        broken.set(true);
+        let t = now_ms();
+        e.net.push_peer_timed(Some("con temporizador"), t, 60, 1);
+        e.net.push_phone_config(Some(false), None, Duration::ZERO);
+        e.net.push_phone_blocked(&[CARLA_ACI], Duration::ZERO);
+        for _ in 0..6 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.acks.len(), acks + 3, "all three frames acked: {}", e.warn);
+        assert_eq!(e.db.load(BOB_ACI).unwrap().iter().map(|m| m.body.as_str()).collect::<Vec<_>>(), ["con temporizador"]);
+        assert_eq!(e.db.timer(BOB_ACI), (0, 0), "the timer write failed, the message did not suffer");
+        assert!(e.diag().contains("config sync not saved") || e.diag().contains("blocked list not saved"), "{}", e.diag());
+        // disk back: later updates apply normally
+        broken.set(false);
+        e.net.push_peer_timed(None, t + 1, 60, 2);
+        for _ in 0..4 { e.tick(&mut rng, 0); }
+        assert_eq!(e.db.timer(BOB_ACI), (60, 2));
+    }
+
+    /// A held group message whose key still has not arrived stays held when an UNRELATED distribution message replays it.
+    #[test]
+    fn held_group_message_survives_an_unrelated_distribution_message() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.push_group_chat(Duration::ZERO, true); // out: skdm_bob, bob_msg, carla_msg, skdm_carla, phone
+        let carla_msg = e.net.out.remove(2).unwrap();
+        e.net.out.push_front(carla_msg); // Carla's message first, then Bob's key (unrelated to it), Carla's key last
+        for f in e.net.out.iter_mut().skip(3) { f.0 += Duration::from_millis(300); } // so the replay after Bob's key runs before Carla's key arrives
+        let t0 = Instant::now();
+        while group_rows(&e).len() < 3 { assert!(t0.elapsed() < Duration::from_secs(5), "{}", e.diag()); e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(5)); }
+        assert!(group_rows(&e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
+        assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag());
+    }
+
+    /// The console clock is a day ahead: sealed-sender certificates look expired. Not acked, flagged in the status line and diag.
+    #[test]
+    fn expired_by_local_clock_is_not_acked_and_is_flagged() {
+        // (the frame-level behaviour, with and without the server's receive time, is in e2e::sealed_sender_and_trust)
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        assert_eq!(e.status_text(), "Conectando...");
+        e.clock_bad = true;
+        assert_eq!(e.status_text(), "Reloj de la consola incorrecto");
+        assert!(e.diag().contains("clock=BAD"));
+        // timed messages are never swept on a clock before the build date, nor behind a stored message
+        let t = now_ms();
+        e.db.append(BOB_ACI, &crate::store::Message { ts: t, body: "x".into(), exp: Some((5, t - 60_000)), ..Default::default() }).unwrap();
+        e.clock_bad = false;
+        assert_eq!(e.sweep_expired(1_000_000, 8), 0);
+        assert!(e.clock_bad);
+        e.clock_bad = false;
+        assert_eq!(e.sweep_expired(t - 3_600_000, 8), 0, "clock an hour behind the newest stored message");
+        assert!(e.clock_bad);
+        assert_eq!(e.db.load_all(BOB_ACI).unwrap().len(), 1);
+        assert_eq!(e.sweep_expired(t + 1_000, 8), 1, "a sane clock sweeps as before");
     }
 
     /// Voice note out: upload form -> CDN create -> PATCH/PUT -> pointer -> DataMessage to Bob + sync to our phone; Bob can fetch and decrypt it.

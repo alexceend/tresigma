@@ -5,8 +5,10 @@
 //! bytes are the group identifier (`GroupIdentifierBytes`). We reproduce exactly that with `poksho` (already a dependency) instead of pulling zkgroup in.
 //!
 //! Sender keys: records live in `sk/<aci>.<device>.<distribution id, 32 hex>` through the same `put`/`get` as everything else
-//! (so they are encrypted by `EncStorage` on the console). Bounded: a record above `MAX_RECORD` is refused and at most `MAX_KEYS`
-//! files are kept (shortcut: when full, an arbitrary old one is dropped instead of true LRU; the sender re-distributes on demand).
+//! (so they are encrypted by `EncStorage` on the console). Bounded: a record above `MAX_RECORD` is refused, at most `MAX_PER_SENDER`
+//! keys per sender and `MAX_KEYS` overall. Eviction is deterministic LRU: `skuse` records when each key was last used (coarse, rewritten at
+//! most every `TOUCH_EVERY_S`); a sender over its quota loses its own least recently used key, and when the store is full the globally least
+//! recently used goes, unless it was used in the last `PROTECT_S`: then the NEW key is refused, so a flood cannot flush live keys.
 use crate::store::{get, ioe, put, Shared, Storage};
 use async_trait::async_trait;
 use libsignal_protocol::{error::Result as SResult, ProtocolAddress, SenderKeyRecord, SenderKeyStore, SignalProtocolError};
@@ -16,9 +18,14 @@ use uuid::Uuid;
 pub const MASTER_KEY_LEN: usize = 32;
 const MAX_RECORD: usize = 192 * 1024;
 const MAX_KEYS: usize = 256;
-/// How many times the server may hand us the same sender-key message we cannot open yet before we ack and drop it
-/// (each delivery = one websocket connection; see `receive::handle_frame`).
+const MAX_PER_SENDER: usize = 8;
+const PROTECT_S: u64 = 30 * 60;
+const TOUCH_EVERY_S: u64 = 10 * 60;
+/// A group message we cannot open yet (no sender key) is acked and dropped only after BOTH: this many deliveries (one per websocket
+/// connection, so reconnect flaps count) AND `MAX_DEFER_AGE_S` since the first one. Flaps within hours therefore never lose a message,
+/// and it cannot be redelivered forever (the first delivery after the age bound ends it).
 pub const MAX_DEFERRALS: u32 = 3;
+pub const MAX_DEFER_AGE_S: u64 = 6 * 3600;
 const MAX_DEFER_ENTRIES: usize = 48;
 
 /// 32-byte group identifier of a master key (None if the key is not 32 bytes).
@@ -52,27 +59,57 @@ impl<S: Storage> SenderKeyStore for SenderKeyFiles<S> {
     async fn store_sender_key(&mut self, sender: &ProtocolAddress, id: Uuid, r: &SenderKeyRecord) -> SResult<()> {
         let (p, b) = (path(sender, id)?, r.serialize()?);
         if b.len() > MAX_RECORD { return Err(SignalProtocolError::InvalidState("store_sender_key", "record too large".into())); }
-        let have = self.0.borrow().list("sk").map_err(ioe)?;
-        if have.len() >= MAX_KEYS && !have.iter().any(|f| p.ends_with(f.as_str())) {
-            if let Some(old) = have.iter().find(|f| !f.ends_with(".tmp")) { self.0.borrow_mut().remove(&format!("sk/{old}")).map_err(ioe)?; }
+        let name = p.strip_prefix("sk/").unwrap_or(&p).to_string();
+        let have: Vec<String> = self.0.borrow().list("sk").map_err(ioe)?.into_iter().filter(|f| !f.ends_with(".tmp")).collect();
+        if !have.contains(&name) {
+            let (now, used) = (now_s(), uses(&self.0).map_err(ioe)?);
+            let stamp = |f: &String| used.get(f).copied().unwrap_or(0);
+            let mine = format!("{}.", sender.name());
+            let own: Vec<&String> = have.iter().filter(|f| f.starts_with(&mine)).collect();
+            let victim = if own.len() >= MAX_PER_SENDER { own.into_iter().min_by_key(|f| (stamp(f), (*f).clone())) }
+                else if have.len() >= MAX_KEYS { have.iter().min_by_key(|f| (stamp(f), (*f).clone())).filter(|f| now.saturating_sub(stamp(f)) >= PROTECT_S) }
+                else { None };
+            if victim.is_none() && have.len() >= MAX_KEYS { return Err(SignalProtocolError::InvalidState("store_sender_key", "sender key store full of recently used keys".into())); }
+            if let Some(v) = victim { self.0.borrow_mut().remove(&format!("sk/{v}")).map_err(ioe)?; }
         }
-        put(&self.0, &p, &b).map_err(ioe)
+        put(&self.0, &p, &b).map_err(ioe)?;
+        touch(&self.0, &name, true).map_err(ioe)
     }
     async fn load_sender_key(&mut self, sender: &ProtocolAddress, id: Uuid) -> SResult<Option<SenderKeyRecord>> {
-        get(&self.0, &path(sender, id)?).map_err(ioe)?.map(|b| SenderKeyRecord::deserialize(&b)).transpose()
+        let p = path(sender, id)?;
+        let r = get(&self.0, &p).map_err(ioe)?.map(|b| SenderKeyRecord::deserialize(&b)).transpose()?;
+        if r.is_some() { touch(&self.0, p.strip_prefix("sk/").unwrap_or(&p), false).map_err(ioe)?; }
+        Ok(r)
     }
 }
 
-/// Count one more delivery of the not-yet-decryptable message `key` (server guid) and return how many times we have seen it.
-/// Persisted in `skdefer` (`<key> <count>` lines, newest last, at most `MAX_DEFER_ENTRIES`).
-pub fn defer_bump<S: Storage>(st: &Shared<S>, key: &str) -> std::io::Result<u32> {
+fn now_s() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+fn uses<S: Storage>(st: &Shared<S>) -> std::io::Result<std::collections::HashMap<String, u64>> {
+    Ok(String::from_utf8_lossy(&get(st, "skuse")?.unwrap_or_default()).lines().filter_map(|l| { let (k, n) = l.split_once(' ')?; Some((k.to_string(), n.parse().ok()?)) }).collect())
+}
+/// Mark key file `name` as used now. A load only rewrites `skuse` when the stamp is older than `TOUCH_EVERY_S` (one SD write per 10 minutes at most).
+fn touch<S: Storage>(st: &Shared<S>, name: &str, force: bool) -> std::io::Result<()> {
+    let (now, mut u) = (now_s(), uses(st)?);
+    if !force && u.get(name).is_some_and(|t| now.saturating_sub(*t) < TOUCH_EVERY_S) { return Ok(()); }
+    u.insert(name.to_string(), now);
+    let live: std::collections::HashSet<String> = st.borrow().list("sk")?.into_iter().collect();
+    u.retain(|k, _| live.contains(k) || k == name);
+    let mut v: Vec<_> = u.into_iter().collect();
+    v.sort();
+    put(st, "skuse", v.iter().map(|(k, n)| format!("{k} {n}\n")).collect::<String>().as_bytes())
+}
+
+/// Count one more delivery of the not-yet-decryptable message `key` (server guid) at `now_s` (unix seconds) and return
+/// (deliveries so far, seconds since the first one). Persisted in `skdefer` (`<key> <count> <first seen>` lines, newest last, at most
+/// `MAX_DEFER_ENTRIES`; the old two-field format reads as "first seen now").
+pub fn defer_bump<S: Storage>(st: &Shared<S>, key: &str, now_s: u64) -> std::io::Result<(u32, u64)> {
     let key: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
     let raw = get(st, "skdefer")?.unwrap_or_default();
-    let mut v: Vec<(String, u32)> = String::from_utf8_lossy(&raw).lines().filter_map(|l| { let (k, n) = l.split_once(' ')?; Some((k.to_string(), n.parse().ok()?)) }).collect();
-    let n = match v.iter().position(|(k, _)| *k == key) { Some(i) => { let mut e = v.remove(i); e.1 += 1; let n = e.1; v.push(e); n } None => { v.push((key, 1)); 1 } };
+    let mut v: Vec<(String, u32, u64)> = String::from_utf8_lossy(&raw).lines().filter_map(|l| { let mut f = l.split(' '); Some((f.next()?.to_string(), f.next()?.parse().ok()?, f.next().and_then(|t| t.parse().ok()).unwrap_or(now_s))) }).collect();
+    let (n, first) = match v.iter().position(|(k, ..)| *k == key) { Some(i) => { let mut e = v.remove(i); e.1 += 1; let r = (e.1, e.2); v.push(e); r } None => { v.push((key, 1, now_s)); (1, now_s) } };
     let skip = v.len().saturating_sub(MAX_DEFER_ENTRIES);
-    put(st, "skdefer", v[skip..].iter().map(|(k, n)| format!("{k} {n}\n")).collect::<String>().as_bytes())?;
-    Ok(n)
+    put(st, "skdefer", v[skip..].iter().map(|(k, n, t)| format!("{k} {n} {t}\n")).collect::<String>().as_bytes())?;
+    Ok((n, now_s.saturating_sub(first)))
 }
 
 #[cfg(test)]
@@ -116,19 +153,48 @@ mod tests {
         assert_eq!(b.count("sk"), 1);
     }
 
+    fn skdm<S: Storage>(s: &mut Store<S>, name: &str, id: u128) -> SResult<SenderKeyDistributionMessage> {
+        let addr = ProtocolAddress::new(name.into(), DeviceId::new(1).unwrap());
+        block_on(create_sender_key_distribution_message(&addr, Uuid::from_u128(id), &mut s.sender, &mut rand::rng()))
+    }
+    fn who(i: usize) -> String { format!("aaaaaaaa-1111-4222-8333-{i:012}") }
+
     #[test]
-    fn store_is_bounded_and_defer_counter_persists() {
-        let mut rng = rand::rng();
+    fn store_is_bounded_lru_protects_recent_keys_and_caps_per_sender() {
         let t = Tmp::new("skcap");
-        let mut s = Store::create(t.fs(), IdentityKeyPair::generate(&mut rng), 1).unwrap();
-        for i in 0..MAX_KEYS + 10 {
-            let addr = ProtocolAddress::new(format!("aaaaaaaa-1111-4222-8333-{i:012}"), DeviceId::new(1).unwrap());
-            block_on(create_sender_key_distribution_message(&addr, Uuid::from_u128(i as u128), &mut s.sender, &mut rng)).unwrap();
-        }
+        let mut s = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
+        for i in 0..MAX_KEYS { skdm(&mut s, &who(i), i as u128).unwrap(); }
         assert_eq!(s.count("sk"), MAX_KEYS);
+        // all of them were used just now: a flood of new keys cannot flush them, the newcomer is refused
+        for i in 0..10 { assert!(skdm(&mut s, &who(1000 + i), 9).is_err()); }
+        assert_eq!(s.count("sk"), MAX_KEYS);
+        // age every stamp (key i used i seconds after epoch+1h): the least recently used (i = 0) goes, deterministically
         let st = s.shared();
-        assert_eq!([defer_bump(&st, "guid-1").unwrap(), defer_bump(&st, "guid-1").unwrap(), defer_bump(&st, "guid-2").unwrap()], [1, 2, 1]);
-        for i in 0..100 { defer_bump(&st, &format!("g{i}")).unwrap(); }
+        let old: String = (0..MAX_KEYS).map(|i| format!("{}.1.{} {}\n", who(i), Uuid::from_u128(i as u128).simple(), 3600 + i)).collect();
+        put(&st, "skuse", old.as_bytes()).unwrap();
+        skdm(&mut s, &who(2000), 1).unwrap();
+        assert_eq!(s.count("sk"), MAX_KEYS);
+        assert!(get(&st, &format!("sk/{}.1.{}", who(0), Uuid::from_u128(0).simple())).unwrap().is_none());
+        assert!(get(&st, &format!("sk/{}.1.{}", who(1), Uuid::from_u128(1).simple())).unwrap().is_some());
+        skdm(&mut s, &who(2001), 1).unwrap();
+        assert!(get(&st, &format!("sk/{}.1.{}", who(1), Uuid::from_u128(1).simple())).unwrap().is_none());
+        // one sender distributing many ids only churns its own slots
+        let t2 = Tmp::new("skper");
+        let mut s2 = Store::create(t2.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
+        skdm(&mut s2, &who(1), 1).unwrap();
+        for id in 0..40u128 { skdm(&mut s2, &who(7), 100 + id).unwrap(); }
+        assert_eq!(s2.count("sk"), MAX_PER_SENDER + 1);
+    }
+
+    #[test]
+    fn defer_counter_persists_and_has_an_age() {
+        let t = Tmp::new("skdefer");
+        let s = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap();
+        let st = s.shared();
+        assert_eq!([defer_bump(&st, "guid-1", 100).unwrap(), defer_bump(&st, "guid-1", 160).unwrap(), defer_bump(&st, "guid-2", 160).unwrap()], [(1, 0), (2, 60), (1, 0)]);
+        put(&st, "skdefer", b"old 2\n").unwrap(); // pre-age format
+        assert_eq!(defer_bump(&st, "old", 500).unwrap(), (3, 0));
+        for i in 0..100 { defer_bump(&st, &format!("g{i}"), 1).unwrap(); }
         assert!(String::from_utf8(get(&st, "skdefer").unwrap().unwrap()).unwrap().lines().count() <= MAX_DEFER_ENTRIES);
     }
 }
