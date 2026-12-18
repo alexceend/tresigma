@@ -20,6 +20,7 @@ demo = ["dep:ctru-rs"]
 [[bin]]
 name = "webp-bench"
 path = "src/webp_bench.rs"
+required-features = ["demo"]
 
 [[bin]]
 name = "media-demo"

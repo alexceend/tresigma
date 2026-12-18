@@ -72,7 +72,11 @@ struct Chat { id: u32, name: String, avatar: Option<std::rc::Rc<tresigma_media::
 
 /// (width, height) of the media row inside a bubble.
 fn media_size(a: &AttInfo) -> (i32, i32) {
-    match a.kind { Kind::Image => (64, 68), Kind::Voice | Kind::Audio => (192, 30), Kind::Other => (80, LINE + 4) }
+    match a.kind {
+        Kind::Image | Kind::Sticker => a.thumb.as_ref().map_or((64, 68), |t| (t.w as i32, t.h as i32 + 4)),
+        Kind::Voice | Kind::Audio => (192, 30),
+        Kind::Other => (80, LINE + 4),
+    }
 }
 fn bubble_h(c: &Chat, i: usize) -> i32 { c.lines[i].len() as i32 * LINE + 20 + c.msgs[i].att.as_ref().map_or(0, |a| media_size(a).1) }
 fn mmss(ms: u32) -> String { format!("{}:{:02}", ms / 60000, ms / 1000 % 60) }
@@ -479,12 +483,13 @@ impl<B: Backend> App<B> {
     fn draw_media(cv: &mut Canvas, x: i32, y: i32, a: &AttInfo, ms: u64, st: &AttStatus, mine: bool) {
         let ink = if mine { ONMINE } else { FG };
         match a.kind {
-            Kind::Image => match &a.thumb {
-                Some(t) => { cv.blit(x + (64 - t.w as i32) / 2, y + (64 - t.h as i32) / 2, t.w as i32, t.h as i32, &t.data); }
+            Kind::Image | Kind::Sticker => match &a.thumb {
+                Some(t) => { cv.blit(x, y, t.w as i32, t.h as i32, &t.data); }
                 None => {
                     cv.fill(x, y, 64, 64, PANEL);
-                    cv.text_c(x + 32, y + 14, "Foto", FG);
-                    if a.w > 0 { cv.text_c(x + 32, y + 34, &format!("{}x{}", a.w, a.h), DIM); }
+                    cv.text_c(x + 32, y + 14, if a.kind == Kind::Sticker { "Sticker" } else { "Foto" }, FG);
+                    // a preview is on its way, or the photo is over the auto-fetch budget (open it with X)
+                    cv.text_c(x + 32, y + 34, if a.pending { "..." } else { "Abrir X" }, DIM);
                 }
             },
             Kind::Voice | Kind::Audio => {
