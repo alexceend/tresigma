@@ -53,6 +53,8 @@ pub enum Event {
     ReadSync { n: usize },
     /// The phone answered our contacts request: encoded `AttachmentPointer` of the (encrypted) contacts blob.
     ContactsBlob { ptr: Vec<u8> },
+    /// The conversation's disappearing-messages timer was (re)set by a timer-update message (0 = off).
+    Timer { thread: String, secs: u32 },
     /// The phone's `SyncMessage.Configuration` was stored (`cfg` file): the settings it carried.
     Config { read_receipts: Option<bool>, typing: Option<bool> },
     /// The phone's blocked list replaced ours (`n` accounts).
@@ -188,7 +190,9 @@ fn skdm_bytes(plain: &[u8]) -> Option<Vec<u8>> {
 }
 
 enum Parsed {
-    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)> },
+    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)>, timer: Timer },
+    /// `EXPIRATION_TIMER_UPDATE`: the conversation's timer changed (no text).
+    TimerUpdate { thread: String, timer: Timer },
     Key { aci: String, key: Vec<u8> },
     Receipt { thread: String, level: u8, ts: Vec<u64> },
     ReadSync { items: Vec<(String, u64)> },
@@ -200,14 +204,22 @@ enum Parsed {
     CallSync { thread: String, id: u64, ts: u64, state: CallState },
 }
 
+/// `DataMessage.expireTimer` / `expireTimerVersion`, and for our own sent transcripts the start of the countdown.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Timer { pub secs: u32, pub version: u32, pub start: Option<u64> }
+fn timer_of(d: &crate::proto::DataMessage, start: Option<u64>) -> Timer { Timer { secs: d.expire_timer.unwrap_or(0), version: d.expire_timer_version.unwrap_or(0), start } }
+const EXPIRATION_TIMER_UPDATE: u32 = 2;
+
 /// Parsed `Content`, or why it is ignored.
 fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u8>) -> Result<Parsed, &'static str> {
     let c = Content::decode(&*unpad(plain).map_err(|_| "bad padding")?).map_err(|_| "bad Content protobuf")?;
     if let Some(d) = c.data_message {
         let thread = match &d.group_v2 { Some(g) => group_thread(g)?, None => sender.to_string() };
         let pk = d.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (sender.to_string(), k));
+        // no text to show: a timer change, a bare profile key, or nothing we know
+        if d.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0 { return Ok(Parsed::TimerUpdate { thread, timer: timer_of(&d, None) }); }
         let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("data message without text") };
-        return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk });
+        return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk, timer: timer_of(&d, None) });
     }
     if let Some(cm) = c.call_message {
         // our own account's call messages (accepted/declined elsewhere) are covered by the phone's sync CallEvent
@@ -231,12 +243,15 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         let m = sent.message.unwrap_or_default();
         // in a transcript the DataMessage.profileKey is OUR key (it is our own message)
         let pk = m.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (ctx.aci.to_string(), k));
-        let Some((body, att)) = text_and_att(&m) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("sync transcript without text") };
         let dest = match &m.group_v2 {
             Some(g) => group_thread(g)?,
             None => svc(&sent.destination_service_id, &sent.destination_service_id_binary).and_then(|s| aci_str(&s)).ok_or("sync transcript without destination ACI")?,
         };
-        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts: sent.timestamp.or(m.timestamp).unwrap_or(env_ts), att, pk });
+        let ts = sent.timestamp.or(m.timestamp).unwrap_or(env_ts);
+        if m.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0 { return Ok(Parsed::TimerUpdate { thread: dest, timer: timer_of(&m, None) }); }
+        let Some((body, att)) = text_and_att(&m) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("sync transcript without text") };
+        // our own message: the countdown starts when the phone started it (or at the send time if it did not say)
+        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts, att, pk, timer: timer_of(&m, Some(sent.expiration_start_timestamp.filter(|s| *s > 0).unwrap_or(ts))) });
     }
     if let Some(SyncMessage { call_event: Some(e), .. }) = &c.sync_message {
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
@@ -329,17 +344,28 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
             match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
             Err(_) if *skdm => done(Event::SenderKey("distribution message stored")),
             Err(why) => done(Event::Ignored(why)),
-            Ok(Parsed::Text { thread, outgoing, body, ts, att, pk }) => {
-                let from = if crate::group::is_group(&thread) && !outgoing { crate::profile::uuid_bytes(&sender) } else { None };
-                let message = Message { ts, outgoing, body, att, call: None, rcpt: 0, from };
+            Ok(Parsed::Text { thread, outgoing, body, ts, att, pk, timer }) => {
+                let group = crate::group::is_group(&thread);
+                let from = if group && !outgoing { crate::profile::uuid_bytes(&sender) } else { None };
+                // the message carries the conversation's timer: follow it (1:1 only; a group's timer lives in its group state),
+                // and keep the countdown with the message. Stored before the message, so a failing disk loses nothing.
+                if !group { db.apply_timer(&thread, timer.secs, timer.version)?; }
+                let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                let exp = (timer.secs > 0).then(|| (timer.secs, timer.start.map_or(0, |s| s.min(now.max(1)))));
+                let message = Message { ts, outgoing, body, att, call: None, rcpt: 0, from, exp };
                 let new = db.append(&thread, &message)?;
                 done(Event::Text { thread, sender, sender_device: dev, message, new }).map(|mut h| { h.key = pk; h })
+            }
+            Ok(Parsed::TimerUpdate { thread, timer }) => {
+                if !crate::group::is_group(&thread) { db.apply_timer(&thread, timer.secs, timer.version)?; }
+                done(Event::Timer { thread, secs: timer.secs })
             }
             Ok(Parsed::Key { aci, key }) => done(Event::ProfileKey { aci: aci.clone(), key: key.clone() }).map(|mut h| { h.key = Some((aci, key)); h }),
             Ok(Parsed::Receipt { thread, level, ts }) => { let n = db.set_rcpt(&thread, &ts, true, level)?; done(Event::Receipt { thread, level, n, ts }) }
             Ok(Parsed::ReadSync { items }) => {
                 let mut n = 0;
-                for (aci, ts) in items { n += db.set_rcpt(&aci, &[ts], false, 2)?; }
+                let now = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                for (aci, ts) in items { n += db.set_rcpt(&aci, &[ts], false, 2)?; db.start_expiry(&aci, Some(&[ts]), now)?; } // read on the phone: the timer runs
                 done(Event::ReadSync { n })
             }
             Ok(Parsed::Contacts { ptr }) => done(Event::ContactsBlob { ptr }),
@@ -403,7 +429,7 @@ mod tests {
             for att in [None, Some(vec![9u8; 5])] {
                 for out in [false, true] {
                     ts += 1;
-                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c, rcpt: 0, from: None }).unwrap());
+                    assert!(db.append("t", &Message { ts, outgoing: out, body: format!("b{n}"), att: att.clone(), call: c, rcpt: 0, ..Default::default() }).unwrap());
                 }
             }
         }
@@ -424,7 +450,7 @@ mod tests {
         let mut ts = 0;
         for c in [None, Some(CallState::Missed), Some(CallState::OutgoingMissed)] { for att in [None, Some(vec![1u8])] { for out in [false, true] { for r in 0..3u8 {
             ts += 1;
-            assert!(db.append("t", &Message { ts, outgoing: out, body: "b".into(), att: att.clone(), call: c, rcpt: if c.is_some() { 0 } else { r }, from: None }).unwrap());
+            assert!(db.append("t", &Message { ts, outgoing: out, body: "b".into(), att: att.clone(), call: c, rcpt: if c.is_some() { 0 } else { r }, ..Default::default() }).unwrap());
         } } } }
         let v = db.load("t").unwrap();
         let mut i = 0;
@@ -465,6 +491,93 @@ mod tests {
         assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("data message without text"));
         let c = enc(Content { data_message: Some(DataMessage { body: Some("x".into()), group_v2: Some(GroupContextV2 { master_key: Some(vec![1; 5]), revision: None }), ..Default::default() }), ..Default::default() });
         assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("group message with a bad master key"));
+    }
+    #[test]
+    fn expiry_trailer_roundtrips_beside_every_flag_and_old_records_load_unchanged() {
+        use crate::call::CallState;
+        let t = crate::e2e::Tmp::new("expbits");
+        let st = std::rc::Rc::new(std::cell::RefCell::new(t.fs()));
+        let mut db = MessageDb::new(st.clone());
+        let g = format!("g-{}", "cd".repeat(32));
+        let (mut ts, mut want) = (1_000u64, vec![]);
+        for c in [None, Some(CallState::Missed)] { for att in [None, Some(vec![7u8, 8])] { for r in 0..3u8 { for from in [None, Some([9u8; 16])] { for exp in [None, Some((60u32, 0u64)), Some((u32::MAX, u64::MAX))] {
+            ts += 1;
+            let m = Message { ts, outgoing: r == 1, body: format!("b{ts}"), att: att.clone(), call: c, rcpt: r, from, exp };
+            assert!(db.append(&g, &m).unwrap());
+            want.push(m);
+        } } } } }
+        // far-future / never-started timers never count as expired, so load() shows everything; load_all is the raw log
+        let all = db.load_all(&g).unwrap();
+        assert_eq!(all.len(), 72.min(crate::store::MAX_THREAD_MESSAGES));
+        let skip = want.len() - all.len();
+        for (a, b) in all.iter().zip(&want[skip..]) { assert_eq!(a, b); }
+        assert_eq!(db.load(&g).unwrap().len(), all.len());
+        // a record written before the trailer existed (bit 31 of len clear) loads with no expiry, also with every other trailer
+        st.borrow_mut().write("msg/old", &[&5u64.to_be_bytes()[..], &[0x01], &2u32.to_be_bytes(), b"hi"].concat()).unwrap();
+        assert_eq!(db.load_all("old").unwrap()[0].exp, None);
+        // a truncated trailer ends the log instead of reading garbage
+        let mut bad = vec![]; bad.extend_from_slice(&5u64.to_be_bytes()); bad.push(1); bad.extend_from_slice(&(2u32 | 0x8000_0000).to_be_bytes()); bad.extend_from_slice(b"hi"); bad.extend_from_slice(&[0; 5]);
+        st.borrow_mut().write("msg/cut", &bad).unwrap();
+        assert!(db.load_all("cut").unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_messages_are_hidden_swept_and_a_thread_of_only_expired_ones_leaves_the_list() {
+        let t = crate::e2e::Tmp::new("expsweep");
+        let mut db = MessageDb::new(std::rc::Rc::new(std::cell::RefCell::new(t.fs())));
+        let now = 2_000_000_000_000u64; // the sweep clock
+        let past = 1_000u64; // started in 1970: already expired by the real clock too, so load() hides it
+        db.append("a", &Message { ts: 1, body: "gone".into(), exp: Some((5, past)), ..Default::default() }).unwrap();
+        db.append("a", &Message { ts: 2, body: "unread".into(), exp: Some((5, 0)), ..Default::default() }).unwrap();
+        db.append("a", &Message { ts: 3, body: "plain".into(), ..Default::default() }).unwrap();
+        db.append("b", &Message { ts: 4, body: "only".into(), exp: Some((5, past)), ..Default::default() }).unwrap();
+        assert_eq!(db.load("a").unwrap().iter().map(|m| m.ts).collect::<Vec<_>>(), [2, 3], "hidden at once, before any sweep");
+        assert_eq!(db.load_all("a").unwrap().len(), 3);
+        assert_eq!(db.threads().unwrap().iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["a"]);
+        // redelivery of an already-expired message is still a duplicate until the sweep removes it
+        assert!(!db.append("a", &Message { ts: 1, body: "gone".into(), ..Default::default() }).unwrap());
+        assert_eq!(db.sweep("a", now).unwrap().iter().map(|m| m.ts).collect::<Vec<_>>(), [1]);
+        assert_eq!(db.sweep("a", now).unwrap().len(), 0);
+        assert_eq!(db.load_all("a").unwrap().len(), 2);
+        // start_expiry only touches incoming, not-yet-started records, optionally by timestamp
+        assert_eq!(db.start_expiry("a", Some(&[3]), 500).unwrap(), 0);
+        assert_eq!(db.start_expiry("a", None, 500).unwrap(), 1);
+        assert_eq!(db.start_expiry("a", None, 600).unwrap(), 0);
+        assert_eq!(db.load_all("a").unwrap()[0].exp, Some((5, 500)));
+        // timers: Signal-Desktop's version rule
+        assert_eq!(db.timer("a"), (0, 0));
+        assert!(!db.apply_timer("a", 30, 0).unwrap(), "no version: ignored");
+        assert!(db.apply_timer("a", 30, 2).unwrap());
+        assert!(!db.apply_timer("a", 99, 1).unwrap(), "older version: ignored");
+        assert!(db.apply_timer("a", 60, 2).unwrap(), "same version, other value: glare, follows");
+        assert!(!db.apply_timer("a", 60, 2).unwrap());
+        assert!(db.apply_timer("a", 0, 3).unwrap());
+        assert_eq!(db.timer("a"), (0, 3));
+    }
+
+    #[test]
+    fn outgoing_content_carries_timer_and_version_only_when_set() {
+        use prost::Message as _;
+        let text = |t| Content::decode(&*crate::send::text_content_t("x", 5, t)).unwrap().data_message.unwrap();
+        let d = text((604800, 7));
+        assert_eq!((d.expire_timer, d.expire_timer_version), (Some(604800), Some(7)));
+        let d = text((0, 7));
+        assert_eq!((d.expire_timer, d.expire_timer_version), (None, Some(7)), "timer off at version 7: the version still goes");
+        let d = text((0, 0));
+        assert_eq!((d.expire_timer, d.expire_timer_version), (None, None));
+        let c = Content::decode(&*crate::send::sync_sent_content_t("a", "x", 5, (30, 2))).unwrap().sync_message.unwrap().sent.unwrap();
+        assert_eq!((c.expiration_start_timestamp, c.message.unwrap().expire_timer), (Some(5), Some(30)));
+        let c = Content::decode(&*crate::send::sync_sent_content("a", "x", 5)).unwrap().sync_message.unwrap().sent.unwrap();
+        assert_eq!(c.expiration_start_timestamp, None);
+        // incoming: a timer-update flag with no body is a TimerUpdate, a sent transcript's start is kept, a missing start falls back to the send time
+        let enc = |c: Content| crate::store::pad(c.encode_to_vec());
+        let upd = enc(Content { data_message: Some(DataMessage { flags: Some(2), expire_timer: Some(60), expire_timer_version: Some(3), ..Default::default() }), ..Default::default() });
+        assert!(matches!(interpret(&ctx(), "bob", 1, 9, upd), Ok(Parsed::TimerUpdate { timer: Timer { secs: 60, version: 3, .. }, .. })));
+        let sent = |start| enc(Content { sync_message: Some(SyncMessage { sent: Some(crate::proto::sync_message::Sent { destination_service_id: Some("bbbbbbbb-2222-4222-8333-555555555555".into()), timestamp: Some(8), expiration_start_timestamp: start, message: Some(DataMessage { body: Some("m".into()), expire_timer: Some(60), ..Default::default() }), ..Default::default() }), ..Default::default() }), ..Default::default() });
+        let Parsed::Text { timer, .. } = interpret(&ctx(), "me", 1, 9, sent(Some(7))).unwrap() else { panic!() };
+        assert_eq!(timer.start, Some(7));
+        let Parsed::Text { timer, .. } = interpret(&ctx(), "me", 1, 9, sent(None)).unwrap() else { panic!() };
+        assert_eq!(timer.start, Some(8));
     }
     #[test]
     fn sender_field_survives_save_load_next_to_every_other_flag() {

@@ -52,7 +52,7 @@ pub enum Notice {
 
 /// `raw` = ready-made `Content` (call replies, receipts, sync requests): sent to `dest` only, no history line, no sync copy.
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
-struct Out { dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
+struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
 
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
@@ -140,6 +140,10 @@ pub struct Engine<S: Storage, N: Net> {
     held: Vec<Vec<u8>>,
     gstat: [u32; 3], // group msgs stored, sender keys stored, frames held for lack of a key (diagnostics only)
     replay_held: bool,
+    /// Expiry sweep: round-robin cursor over the threads, when the next one is due, and what was deleted since the app last asked.
+    sweep_at: usize,
+    next_sweep: Instant,
+    expired: Vec<(String, u64)>,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
 
@@ -157,7 +161,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(5), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], gstat: [0; 3], replay_held: false, pstat: [0; 8],
+            prof_next: now, bg: None, rq: vec![], held: vec![], gstat: [0; 3], replay_held: false, pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -217,12 +221,14 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
-        self.outbox.push_back(Out { dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None });
+        let timer = self.db.timer(dest);
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None });
     }
 
     /// A voice note whose blob is already uploaded: sent to `dest`, mirrored to our other devices and logged with its pointer.
     pub fn enqueue_att(&mut self, dest: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) {
-        self.outbox.push_back(Out { dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()) });
+        let timer = self.db.timer(dest);
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()) });
     }
     /// One REST request over the authenticated socket (used for the attachment upload form).
     pub fn rest(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { self.request(verb, path, body) }
@@ -283,7 +289,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
-                    Event::Config { .. } => "config sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
+                    Event::Timer { .. } => "timer update".into(), Event::Config { .. } => "config sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
                     Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
                     Event::Response { id, status, .. } => format!("response id={id} status={status}"),
                 };
@@ -307,12 +313,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
                     Event::ReadSync { n: c } => if c > 0 { n.push(Notice::Changed); },
                     Event::Config { .. } => self.refresh_rcpt(),
+                    Event::Timer { .. } => n.push(Notice::Changed),
                     Event::ContactsBlob { ptr } => if !self.quiet { self.ct_todo = attach::parse(&ptr); },
                     Event::QueueEmpty => { self.want_keys = true; if !self.quiet { self.request_contacts(); } }
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                            self.outbox.push_back(Out { dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None });
+                            self.outbox.push_back(Out { timer: (0, 0), dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None });
                         }
                         n.push(Notice::IncomingCall { from, call_id, video, declined });
                         n.push(Notice::Changed);
@@ -361,14 +368,46 @@ impl<S: Storage, N: Net> Engine<S, N> {
         for (dest, kind, ts) in std::mem::take(&mut self.rq) {
             let ty = if kind == RCPT_READ { proto::receipt_message::Type::Read } else { proto::receipt_message::Type::Delivery };
             let raw = proto::Content { receipt_message: Some(proto::ReceiptMessage { r#type: Some(ty as i32), timestamp: ts }), ..Default::default() }.encode_to_vec();
-            self.outbox.push_back(Out { dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None });
+            self.outbox.push_back(Out { timer: (0, 0), dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None });
             self.pstat[5] += 1;
         }
     }
 
+    /// Delete the expired messages of up to `budget` threads (round-robin; one small file read each, so a tick stays cheap) and note
+    /// them for `take_expired`. Returns how many messages were deleted.
+    pub fn sweep_expired(&mut self, now: u64, budget: usize) -> usize {
+        let mut threads = self.store.shared().borrow().list("msg").unwrap_or_default();
+        threads.sort();
+        let mut n = 0;
+        for i in 0..budget.min(threads.len()) {
+            let t = &threads[(self.sweep_at + i) % threads.len()];
+            n += self.sweep_thread(t, now);
+        }
+        self.sweep_at = self.sweep_at.wrapping_add(budget);
+        n
+    }
+    /// Sweep one thread now (chat open).
+    pub fn sweep_thread(&mut self, thread: &str, now: u64) -> usize {
+        match self.db.sweep(thread, now) {
+            Ok(gone) => {
+                if !gone.is_empty() { self.last_ev = format!("expire sweep n={}", gone.len()); }
+                let n = gone.len();
+                self.expired.extend(gone.into_iter().map(|m| (thread.to_string(), m.ts)));
+                n
+            }
+            Err(e) => { self.warn = format!("caducidad: {e}"); 0 }
+        }
+    }
+    /// (thread, message ts) of messages deleted since the last call: drop whatever is cached for them (thumbnails, decoded media).
+    pub fn take_expired(&mut self) -> Vec<(String, u64)> { std::mem::take(&mut self.expired) }
+
     /// The user is looking at `thread`: mark its unread incoming messages read and (if `receipts.read`) tell the sender.
     pub fn mark_read(&mut self, thread: &str) {
         if thread == self.acct.aci { return; }
+        // first display: the disappearing-message timers of what is on screen start now, and anything already due goes
+        let now = now_ms();
+        if let Err(e) = self.db.start_expiry(thread, None, now) { self.warn = format!("caducidad: {e}"); }
+        self.sweep_thread(thread, now);
         // groups: mark locally only (shortcut: no per-member READ receipts yet)
         let group = crate::group::is_group(thread);
         let Ok(all) = self.db.load(thread) else { return };
@@ -392,7 +431,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             for (i, t) in [proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration].into_iter().enumerate() {
                 let req = proto::sync_message::Request { r#type: Some(t as i32) };
                 let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
-                self.outbox.push_back(Out { dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None });
+                self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None });
             }
         }
     }
@@ -597,11 +636,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if let Some(a) = &o.att {
             let ptr = attach::parse(a).ok_or("adjunto invalido")?;
             if o.dest == own {
-                self.deliver(rng, &own, &send::sync_sent_att(&own, &ptr, o.ts), o.ts, true, true)?;
-            } else if self.deliver(rng, &o.dest, &send::att_content(&ptr, o.ts), o.ts, false, true)? {
-                if let Err(e) = self.deliver(rng, &own, &send::sync_sent_att(&o.dest, &ptr, o.ts), o.ts, true, true) { self.warn = format!("sync: {e}"); }
+                self.deliver(rng, &own, &send::sync_sent_att_t(&own, &ptr, o.ts, o.timer), o.ts, true, true)?;
+            } else if self.deliver(rng, &o.dest, &send::att_content_t(&ptr, o.ts, o.timer), o.ts, false, true)? {
+                if let Err(e) = self.deliver(rng, &own, &send::sync_sent_att_t(&o.dest, &ptr, o.ts, o.timer), o.ts, true, true) { self.warn = format!("sync: {e}"); }
             }
-            self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: String::new(), att: Some(a.clone()), ..Default::default() }).map_err(es)?;
+            self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: String::new(), att: Some(a.clone()), exp: (o.timer.0 > 0).then_some((o.timer.0, o.ts)), ..Default::default() }).map_err(es)?;
             return Ok(());
         }
         if let Some(raw) = &o.raw {
@@ -610,12 +649,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
             return Ok(());
         }
         if o.dest == own {
-            self.deliver(rng, &own, &send::sync_sent_content(&own, &o.text, o.ts), o.ts, true, true)?;
-        } else if self.deliver(rng, &o.dest, &send::text_content(&o.text, o.ts), o.ts, false, true)? {
+            self.deliver(rng, &own, &send::sync_sent_content_t(&own, &o.text, o.ts, o.timer), o.ts, true, true)?;
+        } else if self.deliver(rng, &o.dest, &send::text_content_t(&o.text, o.ts, o.timer), o.ts, false, true)? {
             // delivered; our other devices get a transcript (failure is only a warning)
-            if let Err(e) = self.deliver(rng, &own, &send::sync_sent_content(&o.dest, &o.text, o.ts), o.ts, true, true) { self.warn = format!("sync: {e}"); }
+            if let Err(e) = self.deliver(rng, &own, &send::sync_sent_content_t(&o.dest, &o.text, o.ts, o.timer), o.ts, true, true) { self.warn = format!("sync: {e}"); }
         }
-        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), ..Default::default() }).map_err(es)?;
+        self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), exp: (o.timer.0 > 0).then_some((o.timer.0, o.ts)), ..Default::default() }).map_err(es)?;
         Ok(())
     }
 
@@ -624,6 +663,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn tick<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, poll_ms: i32) -> Vec<Notice> {
         let mut n = vec![];
         let now = Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + Duration::from_secs(20);
+            if self.sweep_expired(now_ms(), 3) > 0 { n.push(Notice::Changed); }
+        }
         if !self.up {
             if now < self.next_try { return n; }
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake

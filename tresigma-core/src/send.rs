@@ -28,29 +28,43 @@ pub fn bundle_path(dest_aci: &str, device: u32) -> String {
     if device == 1 { format!("/v2/keys/{dest_aci}/*") } else { format!("/v2/keys/{dest_aci}/{device}") }
 }
 
+/// The conversation's disappearing-messages timer as it goes on the wire: (seconds, version), (0, 0) = never set. Every message we
+/// send must carry it, or the other side's disappearing chat stops working (Signal-Desktop sends `expireTimerVersion` always).
+pub type Timer = (u32, u32);
+fn with_timer(mut d: DataMessage, (secs, ver): Timer) -> DataMessage {
+    d.expire_timer = (secs > 0).then_some(secs);
+    d.expire_timer_version = (ver > 0).then_some(ver);
+    d
+}
+
 /// Unpadded `Content{DataMessage{body, timestamp}}`.
-pub fn text_content(body: &str, ts: u64) -> Vec<u8> {
-    Content { data_message: Some(DataMessage { body: Some(body.into()), timestamp: Some(ts), ..Default::default() }), ..Default::default() }.encode_to_vec()
+pub fn text_content(body: &str, ts: u64) -> Vec<u8> { text_content_t(body, ts, (0, 0)) }
+pub fn text_content_t(body: &str, ts: u64, t: Timer) -> Vec<u8> {
+    Content { data_message: Some(with_timer(DataMessage { body: Some(body.into()), timestamp: Some(ts), ..Default::default() }, t)), ..Default::default() }.encode_to_vec()
 }
 
 /// Unpadded `Content{SyncMessage.Sent}` transcript for our other devices.
-pub fn sync_sent_content(dest_aci: &str, body: &str, ts: u64) -> Vec<u8> {
+pub fn sync_sent_content(dest_aci: &str, body: &str, ts: u64) -> Vec<u8> { sync_sent_content_t(dest_aci, body, ts, (0, 0)) }
+pub fn sync_sent_content_t(dest_aci: &str, body: &str, ts: u64, t: Timer) -> Vec<u8> {
     let sent = Sent {
         destination_service_id: Some(dest_aci.into()),
         timestamp: Some(ts),
-        message: Some(DataMessage { body: Some(body.into()), timestamp: Some(ts), ..Default::default() }),
+        message: Some(with_timer(DataMessage { body: Some(body.into()), timestamp: Some(ts), ..Default::default() }, t)),
+        expiration_start_timestamp: (t.0 > 0).then_some(ts),
         ..Default::default()
     };
     Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
 }
 
 /// Unpadded `Content{DataMessage{attachments:[ptr]}}` (voice note: no body).
-pub fn att_content(ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> {
-    Content { data_message: Some(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }), ..Default::default() }.encode_to_vec()
+pub fn att_content(ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> { att_content_t(ptr, ts, (0, 0)) }
+pub fn att_content_t(ptr: &crate::proto::AttachmentPointer, ts: u64, t: Timer) -> Vec<u8> {
+    Content { data_message: Some(with_timer(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }, t)), ..Default::default() }.encode_to_vec()
 }
 /// Transcript of `att_content` for our other devices.
-pub fn sync_sent_att(dest_aci: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> {
-    let sent = Sent { destination_service_id: Some(dest_aci.into()), timestamp: Some(ts), message: Some(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }), ..Default::default() };
+pub fn sync_sent_att(dest_aci: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> { sync_sent_att_t(dest_aci, ptr, ts, (0, 0)) }
+pub fn sync_sent_att_t(dest_aci: &str, ptr: &crate::proto::AttachmentPointer, ts: u64, t: Timer) -> Vec<u8> {
+    let sent = Sent { destination_service_id: Some(dest_aci.into()), timestamp: Some(ts), message: Some(with_timer(DataMessage { timestamp: Some(ts), attachments: vec![ptr.clone()], ..Default::default() }, t)), expiration_start_timestamp: (t.0 > 0).then_some(ts), ..Default::default() };
     Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
 }
 

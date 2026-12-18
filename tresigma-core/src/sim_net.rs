@@ -362,6 +362,19 @@ impl FakeNet {
         self.out.push_back((Instant::now() + delay, f));
     }
 
+    /// Bob writes `text` (or, with `None`, a bare EXPIRATION_TIMER_UPDATE) in a conversation whose timer is `secs` at `version`.
+    pub fn push_peer_timed(&mut self, text: Option<&str>, ts: u64, secs: u32, version: u32) {
+        use crate::proto::{Content, DataMessage};
+        let d = DataMessage { body: text.map(Into::into), flags: text.is_none().then_some(2), timestamp: Some(ts), expire_timer: (secs > 0).then_some(secs), expire_timer_version: Some(version), ..Default::default() };
+        let f = self.frame_from(true, &Content { data_message: Some(d), ..Default::default() }.encode_to_vec(), ts);
+        self.out.push_back((Instant::now(), f));
+    }
+    /// What Bob stored of our messages (his view): (body, expiry) and the conversation timer he holds for us.
+    pub fn bob_exp(&self) -> Vec<(String, Option<(u32, u64)>)> { self.bob.db.load_all(&self.our_aci).unwrap().into_iter().map(|m| (m.body, m.exp)).collect() }
+    pub fn bob_timer(&self) -> (u32, u32) { self.bob.db.timer(&self.our_aci) }
+    /// What our other device (the phone) stored of the sent transcripts for the thread with Bob.
+    pub fn phone_exp(&self) -> Vec<(String, Option<(u32, u64)>)> { self.phone.db.load_all(BOB_ACI).unwrap().into_iter().map(|m| (m.body, m.exp)).collect() }
+
     /// Bob reinstalls Signal: a brand-new identity key and no sessions; his next message to us is a PreKey message with the new key,
     /// and his prekey bundle now carries it.
     pub fn bob_reinstall(&mut self) {
@@ -1047,6 +1060,71 @@ mod tests {
         let mut e = full_engine(&mut rng);
         e.enqueue(BOB_ACI, "hola", now_ms());
         run_until(&mut e, &mut rng, |e| e.net.bob_rcpts.iter().any(|r| r.0 == 1));
+    }
+
+    #[test]
+    fn disappearing_messages_follow_the_timer_start_at_read_expire_and_our_sends_carry_it() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        let t = now_ms();
+        // a timer-update message (no text) sets the conversation's timer; the update is not a message
+        e.net.push_peer_timed(None, t, 60, 1);
+        run_until(&mut e, &mut rng, |e| e.db.timer(BOB_ACI) == (60, 1));
+        assert_eq!(bodies(&e, BOB_ACI).len(), 1);
+        // an older or unversioned update is ignored; a newer one wins
+        e.net.push_peer_timed(None, t + 1, 5, 0);
+        e.net.push_peer_timed(None, t + 2, 5, 3);
+        e.net.push_peer_timed(None, t + 3, 99, 2);
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        assert_eq!(e.db.timer(BOB_ACI), (5, 3));
+        e.net.push_peer_timed(None, t + 4, 60, 4);
+        // a message under the timer keeps it, not started; the first message (no timer) never expires
+        e.net.push_peer_timed(Some("se borra"), t + 5, 60, 4);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 2);
+        let m = e.db.load_all(BOB_ACI).unwrap();
+        assert_eq!((m[1].exp, e.db.timer(BOB_ACI)), (Some((60, 0)), (60, 4)));
+        assert_eq!(e.sweep_expired(t + 10_000_000, 8), 0, "an unread message does not expire");
+        // reading it here starts the timer (at first display), and it goes once the time is up; its cache entry is reported
+        e.mark_read(BOB_ACI);
+        let start = e.db.load_all(BOB_ACI).unwrap()[1].exp.unwrap().1;
+        assert!(start >= t);
+        assert_eq!(e.sweep_expired(start + 59_000, 8), 0);
+        assert_eq!(bodies(&e, BOB_ACI).len(), 2);
+        assert_eq!(e.sweep_expired(start + 60_000, 8), 1);
+        assert!(e.diag().contains("expire sweep n=1") && !e.diag().contains("se borra"));
+        assert_eq!(e.take_expired(), vec![(BOB_ACI.to_string(), t + 5)]);
+        assert_eq!(e.db.load_all(BOB_ACI).unwrap().len(), 1);
+        // our message goes out with the thread's timer and version, is kept with its own countdown, and the phone's copy has the start
+        let ts = now_ms();
+        e.enqueue(BOB_ACI, "con temporizador", ts);
+        run_until(&mut e, &mut rng, |e| e.net.bob_exp().iter().any(|m| m.0 == "con temporizador"));
+        assert_eq!(e.net.bob_timer(), (60, 4), "the other side's version is kept, ours is not bumped");
+        assert_eq!(e.net.bob_exp().last().unwrap().1, Some((60, 0)));
+        assert_eq!(e.db.load_all(BOB_ACI).unwrap().iter().find(|m| m.ts == ts).unwrap().exp, Some((60, ts)));
+        run_until(&mut e, &mut rng, |e| e.net.phone_exp().iter().any(|m| m.0 == "con temporizador"));
+        assert_eq!(e.net.phone_exp().last().unwrap().1, Some((60, ts)));
+        // ours expires 60 s after sending
+        assert_eq!(e.sweep_expired(ts + 61_000, 8), 1);
+        // the timer off (Bob turns it off at a newer version): sends carry no timer any more
+        e.net.push_peer_timed(None, now_ms(), 0, 5);
+        run_until(&mut e, &mut rng, |e| e.db.timer(BOB_ACI) == (0, 5));
+        e.enqueue(BOB_ACI, "sin temporizador", now_ms());
+        run_until(&mut e, &mut rng, |e| e.net.bob_exp().iter().any(|m| m.0 == "sin temporizador"));
+        assert_eq!((e.net.bob_exp().last().unwrap().1, e.net.bob_timer()), (None, (0, 5)));
+    }
+
+    #[test]
+    fn phone_read_sync_starts_the_countdown_too() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 1);
+        let t = now_ms();
+        e.net.push_peer_timed(Some("leido en el movil"), t, 30, 1);
+        run_until(&mut e, &mut rng, |e| bodies(e, BOB_ACI).len() == 2);
+        assert_eq!(e.db.load_all(BOB_ACI).unwrap()[1].exp, Some((30, 0)));
+        e.net.push_phone_read(BOB_ACI, vec![t], Duration::ZERO);
+        run_until(&mut e, &mut rng, |e| e.db.load_all(BOB_ACI).unwrap()[1].exp.is_some_and(|x| x.1 > 0));
     }
 
     fn trust(e: &Engine<MemStorage, FakeNet>) -> crate::store::TrustState { e.store.identity.trust_state(BOB_ACI) }

@@ -72,6 +72,7 @@ message DataMessage {
   optional string body = 1;
   optional uint32 flags = 4;
   optional uint32 expireTimer = 5;
+  optional uint32 expireTimerVersion = 23;
   optional bytes profileKey = 6;
   optional uint64 timestamp = 7;
   optional GroupContextV2 groupV2 = 15;
@@ -83,6 +84,7 @@ message SyncMessage {
     optional string destinationServiceId = 7;
     optional uint64 timestamp = 2;
     optional DataMessage message = 3;
+    optional uint64 expirationStartTimestamp = 4;
     optional bytes destinationServiceIdBinary = 12;
   }
   // Field numbers verified against Signal-Android SignalService.proto (main): contacts=2, request=4, read=5.

@@ -440,13 +440,23 @@ pub struct Message {
     pub rcpt: u8,
     /// Group threads only: the sender's ACI (16 bytes); `None` in 1:1 threads and for our own messages. Flag bit 7.
     pub from: Option<[u8; 16]>,
+    /// Disappearing message: (timer in seconds, start in ms). Start 0 = the timer has not started (an incoming message starts it
+    /// when it is first read here or on the phone; our own start at send). Expired = start + timer <= now. See `expired`.
+    pub exp: Option<(u32, u64)>,
 }
+
+impl Message {
+    pub fn expired(&self, now_ms: u64) -> bool { self.exp.is_some_and(|(s, start)| start > 0 && start.saturating_add(s as u64 * 1000) <= now_ms) }
+}
+
+fn wall_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64) }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upsert { Offer, Hangup, Sync }
 
 /// Append-only log per conversation (`msg/<thread>`), trimmed to the last `MAX_THREAD_MESSAGES` on append.
-/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment; bits5-6 = receipt level; bit7 = group sender) | len u32 BE | body | [att len u16 BE | pointer] | [sender 16 bytes].
+/// Record: ts u64 BE | flags u8 (bit0 = outgoing, bits1-3 = call state, 0 = text; bit4 = attachment; bits5-6 = receipt level; bit7 = group sender) | len u32 BE | body | [att len u16 BE | pointer] | [sender 16 bytes] | [expiry: timer u32 BE | start u64 BE].
+/// All eight flag bits are taken; the expiry trailer is announced by bit 31 of `len` (bodies are capped at 8 KiB, so no old record has it set).
 pub struct MessageDb<S>(Shared<S>);
 
 impl<S: Storage> MessageDb<S> {
@@ -459,12 +469,20 @@ impl<S: Storage> MessageDb<S> {
         Ok(format!("msg/{thread}"))
     }
 
+    /// The thread's messages that have not expired (what the UI shows). The log itself keeps an expired message until `sweep`.
     pub fn load(&self, thread: &str) -> Result<Vec<Message>, Error> {
+        let now = wall_ms();
+        Ok(self.load_all(thread)?.into_iter().filter(|m| !m.expired(now)).collect())
+    }
+
+    /// Every record in the log, expired ones included (read-modify-write paths and `sweep`).
+    pub fn load_all(&self, thread: &str) -> Result<Vec<Message>, Error> {
         let b = get(&self.0, &Self::path(thread)?).map_err(|e| Error::Io(e.to_string()))?.unwrap_or_default();
         let (mut out, mut r) = (vec![], &b[..]);
         // a truncated tail (crash mid-write is impossible with tmp+rename, but be tolerant) just ends the log
         while r.len() >= 13 {
-            let n = u32::from_be_bytes(r[9..13].try_into().unwrap()) as usize;
+            let raw = u32::from_be_bytes(r[9..13].try_into().unwrap());
+            let (n, has_exp) = ((raw & 0x7fff_ffff) as usize, raw >> 31 == 1);
             if r.len() < 13 + n { break; }
             let (mut end, mut att) = (13 + n, None);
             if r[8] & 0x10 != 0 {
@@ -479,7 +497,13 @@ impl<S: Storage> MessageDb<S> {
                 from = f.try_into().ok();
                 end += 16;
             }
-            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att, rcpt: r[8] >> 5 & 3, from });
+            let mut exp = None;
+            if has_exp {
+                let Some(x) = r.get(end..end + 12) else { break };
+                exp = Some((u32::from_be_bytes(x[..4].try_into().unwrap()), u64::from_be_bytes(x[4..].try_into().unwrap())));
+                end += 12;
+            }
+            out.push(Message { ts: u64::from_be_bytes(r[..8].try_into().unwrap()), outgoing: r[8] & 1 == 1, call: crate::call::CallState::from_bits(r[8] >> 1 & 7), body: String::from_utf8_lossy(&r[13..13 + n]).into_owned(), att, rcpt: r[8] >> 5 & 3, from, exp });
             r = &r[end..];
         }
         Ok(out)
@@ -487,7 +511,7 @@ impl<S: Storage> MessageDb<S> {
 
     /// Returns false if the message was already stored (redelivery).
     pub fn append(&mut self, thread: &str, m: &Message) -> Result<bool, Error> {
-        let mut all = self.load(thread)?;
+        let mut all = self.load_all(thread)?;
         if all.iter().any(|x| x.ts == m.ts && x.outgoing == m.outgoing && x.from == m.from) { return Ok(false); }
         let mut m = m.clone();
         if m.att.as_ref().is_some_and(|a| a.len() > MAX_POINTER) { m.att = None; }
@@ -507,10 +531,11 @@ impl<S: Storage> MessageDb<S> {
         for m in &all[skip..] {
             out.extend_from_slice(&m.ts.to_be_bytes());
             out.push(m.outgoing as u8 | m.call.map_or(0, |c| (c as u8) << 1) | 0x10 * m.att.is_some() as u8 | (m.rcpt.min(2) << 5) | 0x80 * m.from.is_some() as u8);
-            out.extend_from_slice(&(m.body.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(m.body.len() as u32 | 0x8000_0000 * m.exp.is_some() as u32).to_be_bytes());
             out.extend_from_slice(m.body.as_bytes());
             if let Some(a) = &m.att { out.extend_from_slice(&(a.len() as u16).to_be_bytes()); out.extend_from_slice(a); }
             if let Some(f) = &m.from { out.extend_from_slice(f); }
+            if let Some((s, start)) = m.exp { out.extend_from_slice(&s.to_be_bytes()); out.extend_from_slice(&start.to_be_bytes()); }
         }
         put(&self.0, &Self::path(thread)?, &out).map_err(|e| Error::Io(e.to_string()))
     }
@@ -518,7 +543,7 @@ impl<S: Storage> MessageDb<S> {
     /// Insert or update the history line of call `id` (see `Upsert`). Returns whether anything changed.
     pub fn upsert_call(&mut self, thread: &str, id: u64, ts: u64, state: crate::call::CallState, how: Upsert) -> Result<bool, Error> {
         use crate::call::CallState::*;
-        let mut all = self.load(thread)?;
+        let mut all = self.load_all(thread)?;
         let key = id.to_string();
         match (all.iter_mut().find(|m| m.call.is_some() && m.body == key), how) {
             (Some(m), _) if m.call == Some(state) => return Ok(false),
@@ -535,11 +560,51 @@ impl<S: Storage> MessageDb<S> {
     /// Raise the receipt level of the messages `ts` in `thread` (never lowers it). `outgoing` selects which side of the thread
     /// the timestamps belong to. Returns how many records changed.
     pub fn set_rcpt(&mut self, thread: &str, ts: &[u64], outgoing: bool, level: u8) -> Result<usize, Error> {
-        let mut all = self.load(thread)?;
+        let mut all = self.load_all(thread)?;
         let mut n = 0;
         for m in all.iter_mut().filter(|m| m.call.is_none() && m.outgoing == outgoing && ts.contains(&m.ts) && m.rcpt < level.min(2)) { m.rcpt = level.min(2); n += 1; }
         if n > 0 { self.save(thread, &all)?; }
         Ok(n)
+    }
+
+    /// Start the timer of this thread's incoming messages that have one and have not started (`only`: just those timestamps).
+    /// Returns how many started. Called when the user reads them here (chat open) or the phone says it read them.
+    pub fn start_expiry(&mut self, thread: &str, only: Option<&[u64]>, now_ms: u64) -> Result<usize, Error> {
+        let mut all = self.load_all(thread)?;
+        let mut n = 0;
+        for m in all.iter_mut().filter(|m| !m.outgoing && only.is_none_or(|t| t.contains(&m.ts))) {
+            if let Some((_, start)) = m.exp.as_mut().filter(|e| e.1 == 0) { *start = now_ms.max(1); n += 1; }
+        }
+        if n > 0 { self.save(thread, &all)?; }
+        Ok(n)
+    }
+
+    /// Delete the expired records of `thread`; returns them (the caller drops whatever it cached for them).
+    pub fn sweep(&mut self, thread: &str, now_ms: u64) -> Result<Vec<Message>, Error> {
+        let all = self.load_all(thread)?;
+        let (gone, keep): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.expired(now_ms));
+        if !gone.is_empty() { self.save(thread, &keep)?; }
+        Ok(gone)
+    }
+
+    fn tpath(thread: &str) -> Result<String, Error> { Self::path(thread).map(|p| p.replacen("msg/", "tt/", 1)) }
+
+    /// The thread's disappearing-messages timer from the last accepted update: (seconds, version). (0, 0) = never set.
+    pub fn timer(&self, thread: &str) -> (u32, u32) {
+        Self::tpath(thread).ok().and_then(|p| get(&self.0, &p).ok().flatten()).filter(|b| b.len() == 8)
+            .map_or((0, 0), |b| (u32::from_be_bytes(b[..4].try_into().unwrap()), u32::from_be_bytes(b[4..].try_into().unwrap())))
+    }
+    pub fn set_timer(&mut self, thread: &str, secs: u32, version: u32) -> Result<(), Error> {
+        put(&self.0, &Self::tpath(thread)?, &[secs.to_be_bytes(), version.to_be_bytes()].concat()).map_err(|e| Error::Io(e.to_string()))
+    }
+    /// Apply a timer carried by a message or a timer-update message, with Signal-Desktop's rule (updateExpirationTimer, "set by other"):
+    /// a missing/zero version is ignored, an older one than ours is ignored, an equal or newer one wins (equal + different timer = "glare",
+    /// the timer still follows). Returns whether the thread's timer changed.
+    pub fn apply_timer(&mut self, thread: &str, secs: u32, version: u32) -> Result<bool, Error> {
+        let (cs, cv) = self.timer(thread);
+        if version == 0 || (cv != 0 && version < cv) || (version == cv && secs == cs) { return Ok(false); }
+        self.set_timer(thread, secs, version)?;
+        Ok(secs != cs)
     }
 
     /// Conversations, most recently active first: (thread id, last message).
