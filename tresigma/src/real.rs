@@ -193,6 +193,9 @@ pub struct RealBackend {
     status: String,
     last_diag: String,
     media: Media,
+    /// Thread whose chat is on screen: its newest images/stickers get automatic previews.
+    open_thread: Option<String>,
+    scan: bool,
     pub voice: VoiceCtl,
 }
 
@@ -236,7 +239,7 @@ fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
     let store = Store::open(fs()).or_else(|e| match e { tresigma_core::Error::BadMessage("no identity file") => Store::from_account(fs(), &a), e => Err(e) }) // an integrity failure must not be papered over by re-creating the identity
         .map_err(|e| format!("almacen: {e}"))?;
     #[cfg(feature = "sim-primary")]
-    let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.with_attachments(); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
+    let net = { let mut n = tresigma_core::sim_net::FakeNet::new(&a); n.with_attachments(); n.with_webp_avatars(); n.first_delay = Duration::from_secs(2); n.reply_delay = Duration::from_secs(1); n };
     #[cfg(not(feature = "sim-primary"))]
     let net = TlsNet::new(tresigma_core::engine::ws_path(&a).to_string(), tresigma_core::engine::ws_auth(&a).to_string()); // shortcut: TlsNet keeps this String un-zeroized (net.rs belongs to feat/hardening)
     Ok(Engine::new(store, a, net))
@@ -256,7 +259,36 @@ impl RealBackend {
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
             .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(5.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
-        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new(), voice: VoiceCtl::new() }
+        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
+    }
+
+    /// Queue automatic previews: the newest images/stickers of the open chat, and the last sticker of every thread (stickers are small).
+    fn scan_previews(&mut self) {
+        use tresigma_core::thumbs::{ThumbDb, MAX_AUTO};
+        let Phase::Run(e) = &self.phase else { return };
+        let pick = |m: &tresigma_core::store::Message, trusted: bool| -> Option<(u64, tresigma_core::proto::AttachmentPointer, bool, bool)> {
+            let p = attach::parse(m.att.as_deref()?)?;
+            matches!(attach::kind(&p), attach::Kind::Image | attach::Kind::Sticker).then_some((m.ts, p, m.outgoing, trusted))
+        };
+        let mut items: Vec<_> = vec![];
+        if let Some(t) = &self.open_thread {
+            let all = self.db.load(t).unwrap_or_default();
+            let trusted = self.trusted(t, &all);
+            items = all.iter().rev().filter_map(|m| pick(m, trusted)).take(MAX_AUTO).collect();
+        }
+        for (t, last) in self.db.threads().unwrap_or_default() {
+            if let Some(it) = pick(&last, false).filter(|(_, p, ..)| attach::kind(p) == attach::Kind::Sticker) {
+                let trusted = self.trusted(&t, &self.db.load(&t).unwrap_or_default());
+                items.push((it.0, it.1, it.2, trusted));
+            }
+        }
+        self.media.want(items, Some(ThumbDb::new(e.store.shared())));
+    }
+
+    /// A conversation we trust enough for automatic downloads: a 1:1 thread with a contact we know (saved name or profile name) or one
+    /// where we have sent a message ourselves. Groups and strangers keep the manual "Abrir X".
+    fn trusted(&self, aci: &str, msgs: &[tresigma_core::store::Message]) -> bool {
+        !group::is_group(aci) && (self.contact(aci).is_some_and(|c| c.display().is_some()) || msgs.iter().any(|m| m.outgoing && m.call.is_none()))
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }
@@ -322,6 +354,19 @@ impl RealBackend {
 
 #[cfg(feature = "sim-primary")]
 impl RealBackend {
+    /// Bob sends sticker `n` (a 512x512 WebP with alpha).
+    pub fn sim_sticker(&mut self, n: u8) {
+        let Phase::Run(e) = &mut self.phase else { return };
+        e.net.push_peer_sticker(n, now_ms(), Duration::ZERO);
+    }
+    /// How many times the fake CDN served paths containing `needle` (proves cache hits: no second download).
+    pub fn sim_cdn_gets(&self, needle: &str) -> usize {
+        let Phase::Run(e) = &self.phase else { return 0 };
+        e.net.log.iter().filter(|l| l.starts_with("CDN") && l.contains(needle)).count()
+    }
+    /// Forget the in-memory thumbnails (as after a restart): the next scan must come from the encrypted cache.
+    pub fn sim_drop_thumbs(&mut self) { self.media.thumbs.clear(); self.scan = true; }
+    pub fn sim_diag(&self) -> String { format!("{} | {}", if let Phase::Run(e) = &self.phase { e.diag() } else { String::new() }, self.media.diag()) }
     /// Scripted peers for the simulated session: 0 = Bob rings us, 1 = our phone syncs a missed call with Bob.
     pub fn sim_call(&mut self, what: u8) {
         let Phase::Run(e) = &mut self.phase else { return };
@@ -421,7 +466,10 @@ impl Backend for RealBackend {
         self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
             id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
             last: {
-                let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") } else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
+                let sticker = last.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker);
+                let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") }
+                    else if sticker { format!("{} {}", attach::label(attach::Kind::Sticker), last.body.chars().filter(|c| (*c as u32) < 0x100).collect::<String>()).trim_end().into() } // the font has no emoji: only what it can draw
+                    else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
                 match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
             }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
         }).collect()
@@ -433,10 +481,11 @@ impl Backend for RealBackend {
         all.into_iter().map(|m| {
             let att = m.att.as_deref().and_then(attach::parse).map(|p| AttInfo {
                 kind: attach::kind(&p), dur_ms: attach::dur_ms(&p), bars: attach::bars(p.audio_waveform.as_deref().unwrap_or(&[]), 40),
-                w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(),
+                w: p.width.unwrap_or(0), h: p.height.unwrap_or(0), thumb: self.media.thumbs.get(&m.ts).cloned(), pending: self.media.pending(m.ts, &p), blur: self.media.blurs.get(&m.ts).cloned(),
             });
+            let sticker = att.as_ref().is_some_and(|a| a.kind == attach::Kind::Sticker);
             let who = self.who(&m).unwrap_or_default();
-            Msg { exp: m.exp, state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: m.call.map_or(m.body, |c| c.label().into()), ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts, who }
+            Msg { exp: m.exp, state: if m.outgoing { m.rcpt.min(2) + 1 } else { 0 }, from_me: m.outgoing, text: if sticker { String::new() } else { m.call.map_or(m.body, |c| c.label().into()) }, ts: m.ts / 1000, call: m.call.is_some(), att, ms: m.ts, who }
         })
             .chain(self.pending.iter().filter(|p| p.0 == aci).map(|p| Msg { exp: None, state: 0, from_me: true, text: p.1.clone(), ts: p.2 / 1000, call: false, att: None, ms: p.2, who: String::new() }))
             .collect()
@@ -464,6 +513,7 @@ impl Backend for RealBackend {
     fn chat_opened(&mut self, id: u32) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
         e.mark_read(&aci);
+        if self.open_thread.as_deref() != Some(&aci) { self.open_thread = Some(aci); self.scan = true; }
     }
     fn me(&self) -> Option<(String, Option<Rc<tresigma_media::Rgb>>)> {
         let c = self.contact(&self.own)?;
@@ -472,13 +522,14 @@ impl Backend for RealBackend {
     fn att_open(&mut self, id: u32, ts: u64) {
         if self.voice.busy() { return; } // the CDN socket is in use by the upload
         let Some(aci) = self.aci(id) else { return };
-        let p = self.db.load(&aci).unwrap_or_default().into_iter().find(|m| m.ts == ts).and_then(|m| m.att).and_then(|a| attach::parse(&a));
-        if let Some(p) = p { self.media.open(ts, p); }
+        let m = self.db.load(&aci).unwrap_or_default().into_iter().find(|m| m.ts == ts);
+        if let Some((p, mine)) = m.and_then(|m| Some((attach::parse(&m.att?)?, m.outgoing))) { self.media.open(ts, p, mine); }
     }
     fn att_toggle(&mut self) { self.media.toggle(); }
     fn att_stop(&mut self) {
         let e = if let Phase::Run(e) = &mut self.phase { Some(&mut **e) } else { None };
         self.media.stop(e);
+        self.scan = true; // a preview that the viewer pre-empted is queued again
     }
     fn att_status(&self) -> AttStatus { self.media.status() }
     fn voice_start(&mut self) -> Result<(), String> {
@@ -514,9 +565,10 @@ impl Backend for RealBackend {
             },
             Phase::Run(e) => {
                 for (_, ts, _) in e.take_expired() { self.media.thumbs.remove(&ts); } // a deleted message must not leave its photo behind
+                self.media.hold = self.voice.busy();
                 changed |= self.media.tick(Some(&mut **e));
                 changed |= self.voice.tick(Some(&mut **e));
-                let d = e.diag();
+                let d = format!("{} | {}", e.diag(), self.media.diag());
                 if d != self.last_diag { diag_log(self.dir, &d); self.last_diag = d; }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick
                 if OsRng.try_fill_bytes(&mut [0u8; 32]).is_err() {
@@ -525,7 +577,7 @@ impl Backend for RealBackend {
                 }
                 for n in e.tick(&mut OsRng.unwrap_err(), 0) {
                     match n {
-                        Notice::Changed => changed = true,
+                        Notice::Changed => { changed = true; self.scan = true; }
                         Notice::Sent(ts) => { self.pending.retain(|p| p.2 != ts); self.err = None; }
                         Notice::IncomingCall { from, video, declined, .. } => {
                             let who = self.name(&from);
@@ -538,6 +590,7 @@ impl Backend for RealBackend {
             }
             Phase::Dead(_) | Phase::Locked | Phase::Setup(_) => {}
         }
+        if self.scan { self.scan = false; self.scan_previews(); }
         self.set_status() | changed
     }
 }

@@ -1,9 +1,10 @@
 //! Signal attachment support for the 3DS: AES-256-CBC+HMAC-SHA256 attachment cipher and
-//! bounded-RAM image decode (JPEG with DCT downscale, PNG streamed row by row) to RGB888.
+//! bounded-RAM image decode (JPEG with DCT downscale, PNG streamed row by row, WebP) to RGB888.
+pub mod blurhash;
 mod cipher;
 mod decode;
 pub use cipher::{decrypt_in_place, digest, encrypt, MAX_ATTACHMENT};
-pub use decode::{decode, Rgb, Target, MAX_PIXELS, MAX_PIXELS_BUFFERED};
+pub use decode::{decode, decode_over, dimensions, Rgb, Target, BG, MAX_PIXELS, MAX_PIXELS_BUFFERED, MAX_PIXELS_WEBP, MAX_PIXELS_WEBP_ANIM};
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
@@ -18,7 +19,7 @@ pub enum Error {
     BadSize,
     /// Image dimensions beyond the pixel caps.
     TooManyPixels(u32, u32),
-    /// GIF/WebP/CMYK/16-bit JPEG etc.
+    /// GIF/CMYK/16-bit JPEG etc.
     Unsupported(&'static str),
     Corrupt(String),
 }

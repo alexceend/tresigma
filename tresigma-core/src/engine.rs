@@ -201,11 +201,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
-    pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> {
+    pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
+    /// Same with a hard cap on the downloaded bytes (previews: the sender's `size` is a claim, this is the limit).
+    pub fn dl_start_cap(&mut self, p: &crate::proto::AttachmentPointer, cap: usize) -> Result<(), String> {
         self.dl_cancel();
         let (host, req) = attach::plan(p)?;
         self.net.dl_open(host, &req)?;
-        self.dl = Some(attach::Http::new(attach::CAP));
+        self.dl = Some(attach::Http::new(cap.min(attach::CAP)));
         self.dl_t = Instant::now();
         Ok(())
     }
@@ -303,7 +305,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Ok(h) => {
                 self.last_ev = match &h.event {
                     Event::QueueEmpty => "queue-empty".into(), Event::Text { new, thread, .. } if crate::group::is_group(thread) => format!("group msg new={new}"),
-                    Event::Text { new, .. } => format!("text new={new}"),
+                    Event::Text { new, message, .. } => format!("{} new={new}", if message.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker) { "sticker" } else { "text" }),
                     Event::SenderKey(w) => format!("senderkey: {w}"), Event::SenderKeyHeld => "senderkey: no key yet, not acked (held)".into(),
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
@@ -497,16 +499,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 Err(e) => self.last_ev = format!("contacts blob: {e}"),
             },
             Bg::AvDec(aci, key, blob) => {
+                let mut webp = false;
                 let r = profile::gcm_open(&key, &blob).ok_or("avatar: bad tag".to_string())
+                    .and_then(|img| { webp = img.starts_with(b"RIFF"); Ok(img) })
                     .and_then(|img| tresigma_media::decode(&img, tresigma_media::Target::Cover(profile::THUMB, profile::THUMB)).map_err(|e| format!("avatar: {e}")));
                 match r {
                     Ok(i) if i.w <= 255 && i.h <= 255 => {
+                        if webp { self.last_ev = "avatar: webp ok".into(); }
                         let t = Thumb { w: i.w as u8, h: i.h as u8, rgb: i.data };
                         if self.prof.update(&aci, |c| c.thumb = Some(t)).unwrap_or(false) { self.pstat[3] += 1; n.push(Notice::Changed); }
                     }
                     Ok(_) => { let _ = self.prof.update(&aci, |c| c.av_failed = true); }
-                    Err(e) => { // WebP and other formats the decoders do not handle: initials circle instead
-                        self.last_ev = e;
+                    Err(e) => { // formats the decoders do not handle: initials circle instead
+                        self.last_ev = if webp { "avatar: webp failed".into() } else { e };
                         self.pstat[4] += 1;
                         let _ = self.prof.update(&aci, |c| c.av_failed = true);
                     }

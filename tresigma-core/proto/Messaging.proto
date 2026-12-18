@@ -63,6 +63,7 @@ message AttachmentPointer {
   optional uint32 height = 10;
   optional uint64 uploadTimestamp = 13;
   optional uint32 cdnNumber = 14;
+  optional string blurHash = 12;
   optional bytes clientUuid = 20;
   optional bytes audioWaveform = 21;
   optional float audioDurationSeconds = 22;
@@ -77,6 +78,10 @@ message DataMessage {
   optional uint64 timestamp = 7;
   optional GroupContextV2 groupV2 = 15;
   repeated AttachmentPointer attachments = 2;
+  // Field numbers verified against Signal-Android SignalService.proto (main): sticker = 11, Sticker.{packId 1, packKey 2, stickerId 3, data 4, emoji 5}.
+  // `data` is an ordinary uploaded attachment (the sticker image itself, usually image/webp): we never touch the pack.
+  message Sticker { optional bytes packId = 1; optional bytes packKey = 2; optional uint32 stickerId = 3; optional AttachmentPointer data = 4; optional string emoji = 5; }
+  optional Sticker sticker = 11;
 }
 
 message SyncMessage {

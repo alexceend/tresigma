@@ -174,7 +174,8 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
 
 /// Body and the first attachment pointer (shortcut: extra attachments of a message are dropped). None = nothing to show.
 fn text_and_att(d: &crate::proto::DataMessage) -> Option<(String, Option<Vec<u8>>)> {
-    let att = d.attachments.first().map(|a| a.encode_to_vec());
+    if let Some((emoji, att)) = crate::attach::sticker(d) { return Some((emoji, Some(att))); } // a sticker: body = its emoji
+    let att = d.attachments.first().map(crate::attach::clean);
     let body = d.body.clone().unwrap_or_default();
     (!body.is_empty() || att.is_some()).then_some((body, att))
 }
@@ -218,7 +219,7 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         let pk = d.profile_key.clone().filter(|k| k.len() == crate::profile::KEY_LEN).map(|k| (sender.to_string(), k));
         // no text to show: a timer change, a bare profile key, or nothing we know
         if d.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0 { return Ok(Parsed::TimerUpdate { thread, timer: timer_of(&d, None) }); }
-        let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("data message without text") };
+        let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or(if d.sticker.is_some() { "sticker invalid" } else { "data message without text" }) };
         return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk, timer: timer_of(&d, None) });
     }
     if let Some(cm) = c.call_message {
@@ -417,6 +418,30 @@ mod tests {
         let p = crate::attach::parse(&att.unwrap()).unwrap();
         assert_eq!((p.flags, p.attachment_identifier), (Some(1), Some(AttachmentIdentifier::CdnKey("k".into()))));
         assert!(interpret(&ctx(), "bob", 1, 9, crate::store::pad(Content { data_message: Some(DataMessage::default()), ..Default::default() }.encode_to_vec())).is_err());
+    }
+    #[test]
+    fn sticker_message_is_kept_with_marked_pointer_and_emoji() {
+        use crate::proto::data_message::Sticker;
+        let data = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), content_type: Some("image/webp".into()), ..Default::default() };
+        let d = DataMessage { timestamp: Some(7), sticker: Some(Sticker { emoji: Some("\u{1F600}".into()), data: Some(data), pack_id: Some(vec![1; 16]), pack_key: Some(vec![2; 32]), sticker_id: Some(3) }), ..Default::default() };
+        let c = crate::store::pad(Content { data_message: Some(d), ..Default::default() }.encode_to_vec());
+        let Parsed::Text { body, att, ts, .. } = interpret(&ctx(), "bob", 1, 9, c).unwrap() else { panic!() };
+        assert_eq!((body.as_str(), ts), ("\u{1F600}", 7));
+        assert_eq!(crate::attach::kind(&crate::attach::parse(&att.unwrap()).unwrap()), crate::attach::Kind::Sticker);
+    }
+    #[test]
+    fn hostile_flags_and_invalid_stickers_on_the_wire() {
+        // an ordinary attachment with the local sticker bit set must NOT become a sticker
+        let a = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), content_type: Some("image/jpeg".into()), flags: Some(crate::attach::STICKER_FLAG | 1), ..Default::default() };
+        let c = crate::store::pad(Content { data_message: Some(DataMessage { timestamp: Some(5), attachments: vec![a], ..Default::default() }), ..Default::default() }.encode_to_vec());
+        let Parsed::Text { att, .. } = interpret(&ctx(), "bob", 1, 9, c).unwrap() else { panic!() };
+        let p = crate::attach::parse(&att.unwrap()).unwrap();
+        assert_eq!((p.flags, crate::attach::kind(&p)), (Some(1), crate::attach::Kind::Image)); // wire flags kept, local bit gone
+        // a sticker missing its pack fields is ignored with its own label
+        use crate::proto::data_message::Sticker;
+        let data = AttachmentPointer { attachment_identifier: Some(AttachmentIdentifier::CdnKey("k".into())), ..Default::default() };
+        let c = crate::store::pad(Content { data_message: Some(DataMessage { timestamp: Some(7), sticker: Some(Sticker { data: Some(data), ..Default::default() }), ..Default::default() }), ..Default::default() }.encode_to_vec());
+        assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("sticker invalid"));
     }
     #[test]
     fn call_state_and_attachment_bits_are_independent() {

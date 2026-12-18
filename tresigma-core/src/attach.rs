@@ -8,19 +8,50 @@ pub const CAP: usize = 4 << 20;
 const MAX_HEAD: usize = 8192;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
-pub enum Kind { Image, Voice, Audio, Other }
+pub enum Kind { Image, Voice, Audio, Sticker, Other }
 
 pub fn parse(b: &[u8]) -> Option<AttachmentPointer> { AttachmentPointer::decode(b).ok() }
 
+/// Local marker in the STORED copy of a sticker's `data` pointer (Signal defines flags 1, 2, 8 only): the message record format
+/// stays as is, the kind rides inside the pointer. Never sent anywhere.
+pub const STICKER_FLAG: u32 = 1 << 30;
+
+/// Flags that Signal defines (VOICE_MESSAGE, BORDERLESS, GIF). Everything else on the wire is dropped: the sender must not
+/// be able to set `STICKER_FLAG` (or any future local bit) on an ordinary attachment.
+const WIRE_FLAGS: u32 = 1 | 2 | 8;
+
+/// Encoded pointer of an ordinary attachment, as stored: wire flags masked.
+pub fn clean(p: &AttachmentPointer) -> Vec<u8> {
+    let mut p = p.clone();
+    p.flags = Some(p.flags.unwrap_or(0) & WIRE_FLAGS);
+    p.encode_to_vec()
+}
+
+/// Emoji of a sticker as shown/stored: no control/format characters except ZWJ and VS16, at most 8 chars (about one grapheme).
+fn clean_emoji(e: &str) -> String {
+    e.chars().filter(|c| !c.is_control() && (!matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0xFEFF) )).take(8).collect()
+}
+
+/// `(emoji, encoded pointer marked as sticker)` of a `DataMessage.sticker`. Like Signal-Android it needs packId (16 B), packKey (32 B),
+/// stickerId and `data`; anything less is not a sticker. The marker is set here only, never taken from the wire.
+pub fn sticker(d: &crate::proto::DataMessage) -> Option<(String, Vec<u8>)> {
+    let s = d.sticker.as_ref()?;
+    if s.pack_id.as_ref().map(Vec::len) != Some(16) || s.pack_key.as_ref().map(Vec::len) != Some(32) || s.sticker_id.is_none() { return None; }
+    let mut p = s.data.clone()?;
+    p.flags = Some((p.flags.unwrap_or(0) & WIRE_FLAGS) | STICKER_FLAG);
+    Some((clean_emoji(s.emoji.as_deref().unwrap_or("")), p.encode_to_vec()))
+}
+
 pub fn kind(p: &AttachmentPointer) -> Kind {
     let ct = p.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
-    if p.flags.unwrap_or(0) & 1 != 0 && !ct.starts_with("image/") { Kind::Voice }
+    if p.flags.unwrap_or(0) & STICKER_FLAG != 0 { Kind::Sticker }
+    else if p.flags.unwrap_or(0) & 1 != 0 && !ct.starts_with("image/") { Kind::Voice }
     else if ct.starts_with("image/") { Kind::Image }
     else if ct.starts_with("audio/") { Kind::Audio }
     else { Kind::Other }
 }
 pub fn label(k: Kind) -> &'static str {
-    match k { Kind::Image => "[Foto]", Kind::Voice => "[Nota de voz]", Kind::Audio => "[Audio]", Kind::Other => "[Adjunto]" }
+    match k { Kind::Image => "[Foto]", Kind::Voice => "[Nota de voz]", Kind::Audio => "[Audio]", Kind::Sticker => "[Sticker]", Kind::Other => "[Adjunto]" }
 }
 pub fn dur_ms(p: &AttachmentPointer) -> u32 { (p.audio_duration_seconds.unwrap_or(0.0).clamp(0.0, 3600.0) * 1000.0) as u32 }
 

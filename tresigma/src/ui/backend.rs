@@ -14,7 +14,7 @@ pub struct Thread { pub id: u32, pub name: String, pub last: String, pub ts: u64
 pub struct Msg { /** disappearing message: (timer in s, start in ms; 0 = not started yet) */ pub exp: Option<(u32, u64)>, pub state: u8, pub from_me: bool, pub text: String, pub ts: u64, pub call: bool, pub att: Option<AttInfo>, /** exact ms timestamp: message key */ pub ms: u64, pub who: String }
 /// Attachment metadata for a bubble (no blob). `thumb` is filled once the user has opened it in this session.
 #[derive(Clone)]
-pub struct AttInfo { pub kind: Kind, pub dur_ms: u32, pub bars: Vec<u8>, pub w: u32, pub h: u32, pub thumb: Option<Rc<Rgb>> }
+pub struct AttInfo { pub kind: Kind, pub dur_ms: u32, pub bars: Vec<u8>, pub w: u32, pub h: u32, pub thumb: Option<Rc<Rgb>>, /** an automatic preview is queued or running */ pub pending: bool, /** BlurHash placeholder (64x64) until the preview arrives */ pub blur: Option<Rc<Rgb>> }
 #[derive(Clone)]
 pub enum AttStatus {
     Idle,

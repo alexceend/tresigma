@@ -190,33 +190,53 @@ mod simdemo {
                 51 if sf == 40 => { tap = Some((60, 104)); } // Enviar: ignored too
                 51 if sf == 60 => { snap = Some("groups_3_readonly"); for t in threads.iter().filter(|t| t.group) { log(&format!("groups: thread '{}' last '{}'", t.name, t.last)); for m in app.be.messages(t.id) { log(&format!("  who='{}' me={} '{}'", m.who, m.from_me, m.text)); } } }
                 51 if sf == 70 => { tap = Some((160, 210)); } // Atras
-                51 if sf == 90 => { stage = 60; sf = 0; }
+                51 if sf == 90 => { stage = 90; sf = 0; }
                 // key change: Bob reinstalls Signal; his message is kept, the contact is flagged, sending is blocked until approved
-                60 if sf == 2 || sf == 6 => { press = Some(KeyPad::B); } // leave the group chat
-                60 if sf == 10 => { app.be.sim_key_change(); }
-                60 if sf > 40 && threads.iter().any(|t| t.trust == tresigma_core::store::TrustState::Changed) => { snap = Some("correctness_1_list"); stage = 61; sf = 0; }
-                61 if sf == 5 => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); }
-                61 if sf == 30 => { snap = Some("correctness_2_chat_changed"); }
-                61 if sf == 34 => { tap = Some((260, 104)); } // Seguridad
-                61 if sf > 40 && app.safety_ready() => { snap = Some("correctness_3_safety"); log(&format!("safety number: {} digits", app.be.safety_number(1).map_or(0, |n| n.len()))); stage = 62; sf = 0; }
-                62 if sf == 10 => { tap = Some((160, 50)); } // Aprobar clave nueva
-                62 if sf == 20 => { snap = Some("correctness_4_approved"); }
-                62 if sf == 24 => { tap = Some((160, 50)); } // Marcar como verificado
-                62 if sf == 34 => { snap = Some("correctness_5_verified"); }
-                62 if sf == 38 => { tap = Some((60, 210)); } // Atras (to the chat)
-                62 if sf == 50 => { snap = Some("correctness_6_chat_verified"); }
-                62 if sf == 54 => { tap = Some((60, 210)); } // Atras (to the list)
-                62 if sf == 80 => { stage = 80; sf = 0; }
+                90 if sf == 2 || sf == 6 => { press = Some(KeyPad::B); } // leave the group chat
+                90 if sf == 10 => { app.be.sim_key_change(); }
+                90 if sf > 40 && threads.iter().any(|t| t.trust == tresigma_core::store::TrustState::Changed) => { snap = Some("correctness_1_list"); stage = 91; sf = 0; }
+                91 if sf == 5 => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); }
+                91 if sf == 30 => { snap = Some("correctness_2_chat_changed"); }
+                91 if sf == 34 => { tap = Some((260, 104)); } // Seguridad
+                91 if sf > 40 && app.safety_ready() => { snap = Some("correctness_3_safety"); log(&format!("safety number: {} digits", app.be.safety_number(1).map_or(0, |n| n.len()))); stage = 92; sf = 0; }
+                92 if sf == 10 => { tap = Some((160, 50)); } // Aprobar clave nueva
+                92 if sf == 20 => { snap = Some("correctness_4_approved"); }
+                92 if sf == 24 => { tap = Some((160, 50)); } // Marcar como verificado
+                92 if sf == 34 => { snap = Some("correctness_5_verified"); }
+                92 if sf == 38 => { tap = Some((60, 210)); } // Atras (to the chat)
+                92 if sf == 50 => { snap = Some("correctness_6_chat_verified"); }
+                92 if sf == 54 => { tap = Some((60, 210)); } // Atras (to the list)
+                92 if sf == 80 => { stage = 93; sf = 0; }
                 // disappearing messages: Bob sets a 60 s timer (the emulator runs ~4 frames/s, so frame counts are not seconds) and writes; reading starts the countdown, then the message is gone
-                80 if sf == 5 => { app.be.sim_timer(60); }
-                80 if sf > 30 && app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); stage = 81; sf = 0; }
-                81 if sf == 12 => { snap = Some("correctness_7_timer_chat"); log(&format!("timer: {:?}", app.be.messages(1).last().map(|m| m.exp))); }
-                81 if sf > 60 && !app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { stage = 82; sf = 0; }
-                82 if sf == 30 => { snap = Some("correctness_8_expired"); }
-                82 if sf == 36 => { press = Some(KeyPad::B); stage = 30; sf = 0; }
-                80..=82 if sf > 60 * 90 => { log(&format!("timer stage {stage} timeout; msgs {}", app.be.messages(1).len())); break; }
-                60..=62 if sf > 60 * 60 => { log(&format!("correctness stage {stage} timeout; status {}", app.be.status())); break; }
+                93 if sf == 5 => { app.be.sim_timer(60); }
+                93 if sf > 30 && app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { let i = threads.iter().position(|t| t.id == 1).unwrap_or(0) as i32; tap = Some((100, i * 46 + 20)); stage = 94; sf = 0; }
+                94 if sf == 12 => { snap = Some("correctness_7_timer_chat"); log(&format!("timer: {:?}", app.be.messages(1).last().map(|m| m.exp))); }
+                94 if sf > 60 && !app.be.messages(1).iter().any(|m| m.text.starts_with("Este mensaje")) => { stage = 95; sf = 0; }
+                95 if sf == 30 => { snap = Some("correctness_8_expired"); }
+                95 if sf == 36 => { press = Some(KeyPad::B); stage = 60; sf = 0; }
+                93..=95 if sf > 60 * 90 => { log(&format!("timer stage {stage} timeout; msgs {}", app.be.messages(1).len())); break; }
+                90..=92 if sf > 60 * 60 => { log(&format!("correctness stage {stage} timeout; status {}", app.be.status())); break; }
                 50..=51 if sf > 60 * 60 => { log(&format!("groups stage {stage} timeout; status {}", app.be.status())); break; }
+                // stickers + previews: Bob sends a sticker while we sit on the list (pre-fetched), open the chat, photo preview, cache after a "restart"
+                60 if matches!(sf, 2 | 8 | 14) => { if app.scr == ui::Scr::Chat { press = Some(KeyPad::B); } } // B closes the keyboard, then leaves the chat
+                60 if sf == 22 => { app.be.sim_sticker(1); log(&format!("sticker 1 sent by Bob (screen {:?})", app.scr as u8)); }
+                60 if sf > 30 && app.scr == ui::Scr::List && app.be.list_threads().first().is_some_and(|t| t.last.starts_with("[Sticker]")) && app.be.messages(1).last().and_then(|m| m.att.as_ref()).is_some_and(|a| a.thumb.is_some()) => { log(&format!("sticker pre-fetched from the list screen: {}", app.be.sim_diag())); snap = Some("stickers_1_list"); stage = 61; sf = 0; }
+                60 if sf > 60 * 40 => { log(&format!("sticker timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
+                61 if (1..=3).contains(&sf) => { press = Some(KeyPad::DPAD_UP); } // Bob's row is the newest, the selection may still sit on the group
+                61 if sf == 5 => { press = Some(KeyPad::A); } // open the first row (a held touch would land on the draft box and raise the keyboard)
+                61 if sf == 30 => { snap = Some("stickers_2_chat"); }
+                61 if sf == 36 => { press = Some(KeyPad::Y); } // previous attachment: sticker -> our voice note -> Bob's voice note -> the photo
+                61 if sf == 40 => { press = Some(KeyPad::Y); }
+                61 if sf == 44 => { press = Some(KeyPad::Y); }
+                61 if sf == 60 && app.be.messages(1).iter().any(|m| m.att.as_ref().is_some_and(|a| a.kind == tresigma_core::attach::Kind::Image && a.thumb.is_some())) => { log(&format!("photo preview present: {}", app.be.sim_diag())); snap = Some("previews_1_chat_photo"); stage = 62; sf = 0; }
+                61 if sf > 60 * 40 => { log(&format!("photo preview timeout: {}", app.be.sim_diag())); stage = 30; sf = 0; }
+                62 if sf == 5 => { press = Some(KeyPad::X); } // the viewer still shows the full-size photo
+                62 if app.scr == ui::Scr::Viewer && sf > 10 => { snap = Some("previews_2_viewer"); stage = 63; sf = 0; }
+                63 if sf == 10 => { press = Some(KeyPad::B); }
+                63 if sf == 20 => { tap = Some((160, 210)); } // Atras to the list
+                63 if (30..=33).contains(&sf) => { press = Some(KeyPad::DPAD_UP); }
+                63 if sf == 40 => { app.be.sim_drop_thumbs(); log(&format!("thumbs dropped; CDN gets sticker={} photo={}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"))); press = Some(KeyPad::A); }
+                63 if sf == 80 => { log(&format!("after reopen: CDN gets sticker={} photo={}; {}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"), app.be.sim_diag())); snap = Some("previews_3_from_cache"); stage = 30; sf = 0; }
                 40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
                 _ => {}
             }

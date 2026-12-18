@@ -25,6 +25,7 @@ pub mod profile;
 pub mod receive;
 pub mod send;
 pub mod store;
+pub mod thumbs;
 pub mod upload;
 pub mod wire;
 
