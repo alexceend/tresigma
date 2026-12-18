@@ -413,6 +413,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Ok(gone) => {
                 if !gone.is_empty() { self.last_ev = format!("expire sweep n={}", gone.len()); }
                 let n = gone.len();
+                let tdb = crate::thumbs::ThumbDb::new(self.store.shared());
+                for id in gone.iter().filter_map(|m| m.att.as_deref().and_then(crate::attach::parse)).filter_map(|p| crate::thumbs::id(&p)) { tdb.remove(&id); }
                 self.expired.extend(gone.into_iter().map(|m| (thread.to_string(), m.ts, m.att)));
                 n
             }

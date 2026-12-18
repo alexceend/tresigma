@@ -81,6 +81,14 @@ impl<S: Storage> ThumbDb<S> {
         while idx.len() > MAX_ENTRIES { let old = idx.remove(0); let _ = self.0.borrow_mut().remove(&format!("thumb/{old}")); }
         self.set_index(&idx);
     }
+    /// Delete one cached thumbnail (an expired/deleted message must not leave its photo on the SD).
+    pub fn remove(&self, id: &str) {
+        if id.len() != ID * 2 || !id.bytes().all(|c| c.is_ascii_hexdigit()) { return; }
+        let _ = self.0.borrow_mut().remove(&format!("thumb/{id}"));
+        let mut idx = self.index();
+        idx.retain(|x| x != id);
+        self.set_index(&idx);
+    }
     pub fn len(&self) -> usize { self.index().len() }
 }
 
@@ -126,6 +134,9 @@ mod tests {
         db.put(&ids[30], 300, 1, &[0; 900]);
         db.put("zz", 1, 1, &[0; 3]);
         assert_eq!(db.len(), MAX_ENTRIES);
+        let last = &ids[MAX_ENTRIES + 4];
+        db.remove(last);
+        assert!(db.get(last).is_none() && db.len() == MAX_ENTRIES - 1, "remove drops file and index entry");
     }
     #[test]
     fn sticker_pointer_is_marked_and_other_bits_kept() {
