@@ -141,6 +141,13 @@ pub struct FakeNet {
     pub bob_webp: bool,
     /// Base for the simulated message timestamps (recent, so that read receipts fall inside the engine's window).
     pub t0: u64,
+    /// Carla's group messages sent without her key (ts, body): the "message log" her phone consults on a retry request.
+    carla_log: Vec<(u64, String)>,
+    /// PLAINTEXT_CONTENT PUTs received per destination (any shape) and the well-formed sender-key retry requests Carla's phone accepted (ts).
+    pub plain_puts: Vec<String>,
+    pub retry_reqs: Vec<u64>,
+    /// Carla's phone ignores retry requests (offline / log pruned).
+    pub retry_deaf: bool,
 }
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64 }
 /// `Content{DataMessage{body, timestamp, profileKey}}` as a real client sends it.
@@ -178,7 +185,7 @@ impl FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, carla, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
-            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000,
+            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000, carla_log: vec![], plain_puts: vec![], retry_reqs: vec![], retry_deaf: false,
         };
         static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
         static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
@@ -327,6 +334,46 @@ impl FakeNet {
         crate::proto::Content { sender_key_distribution_message: Some(m.serialized().to_vec()), ..Default::default() }.encode_to_vec()
     }
 
+    fn sealed_skdm_frame(&mut self, content: Vec<u8>, ts: u64) -> Vec<u8> {
+        let (root, server) = (sim_root(), KeyPair::generate(&mut self.rng));
+        let pk = *block_on(self.carla.store.identity.get_identity_key_pair()).unwrap().public_key();
+        let cert = SenderCertificate::new(CARLA_ACI.into(), None, pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms() + 3_600_000),
+            ServerCertificate::new(1, server.public_key, &root.private_key, &mut self.rng).unwrap(), &server.private_key, &mut self.rng).unwrap();
+        let ours = ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap());
+        let ct = block_on(sealed_sender_encrypt(&ours, &cert, &crate::store::pad(content), &mut self.carla.store.session, &mut self.carla.store.identity, SystemTime::now(), &mut self.rng)).unwrap();
+        self.next_id += 1;
+        msg_frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(self.our_aci.clone()), client_timestamp: Some(ts), server_guid: Some(format!("sim-guid-{}", self.next_id)), content: Some(ct), ..Default::default() }, self.next_id)
+    }
+
+    /// `n` sealed Sender Key messages from Carla (timestamps `t0 + 30_000 + i`) whose key was never distributed: only her phone's answer
+    /// to a retry request (a fresh distribution message, then the message again) can open them.
+    pub fn push_carla_without_key(&mut self, n: usize) {
+        let dc = uuid::Uuid::from_u128(0xca21a);
+        let _ = self.skdm_content(2, dc); // creates her sender key state; the distribution message is NOT sent
+        for i in 0..n {
+            let (ts, body) = (self.t0 + 30_000 + i as u64, format!("Mensaje {i} de Carla"));
+            let f = self.group_msg_frame(2, dc, &body, ts);
+            self.carla_log.push((ts, body));
+            self.out.push_back((Instant::now(), f));
+        }
+    }
+
+    /// Carla's phone receives a PLAINTEXT_CONTENT: a well-formed sender-key DecryptionErrorMessage for one of her logged messages (right
+    /// device, no ratchet key, known timestamp) makes it distribute her key again and resend the message (as Signal-Android does).
+    fn carla_on_plaintext(&mut self, bytes: &[u8]) {
+        let dm = PlaintextContent::try_from(bytes).ok().and_then(|p| extract_decryption_error_message_from_serialized_content(p.body()).ok());
+        let Some(dm) = dm else { return };
+        let ts = dm.timestamp().epoch_millis();
+        let Some((_, body)) = self.carla_log.iter().find(|(t, _)| *t == ts).cloned() else { return };
+        if dm.device_id() != 1 || dm.ratchet_key().is_some() { return; }
+        self.retry_reqs.push(ts);
+        if self.retry_deaf { return; }
+        let dc = uuid::Uuid::from_u128(0xca21a);
+        let c = self.skdm_content(2, dc);
+        let (skdm, again) = (self.sealed_skdm_frame(c, ts + 500), self.group_msg_frame(2, dc, &body, ts));
+        for f in [skdm, again] { self.out.push_back((Instant::now(), f)); }
+    }
+
     /// A simulated group conversation (master key `GROUP_MASTER`): Bob distributes his sender key in an identified 1:1 message, then writes;
     /// Carla distributes hers sealed (1:1 sealed sender), then writes; our phone's sent-transcript closes it. Timestamps: `t0 + 20_000 + n`.
     /// With `carla_first` her message is queued BEFORE her distribution message (a retry-less delivery race).
@@ -338,17 +385,7 @@ impl FakeNet {
         let skdm_bob = self.frame_from_peer(1, &c, t);
         let bob_msg = self.group_msg_frame(1, db, "Hola grupo, soy Bob", t + 1);
         let c = self.skdm_content(2, dc);
-        // Carla's distribution message goes sealed (1:1 sealed sender)
-        let skdm_carla = {
-            let (root, server) = (sim_root(), KeyPair::generate(&mut self.rng));
-            let pk = *block_on(self.carla.store.identity.get_identity_key_pair()).unwrap().public_key();
-            let cert = SenderCertificate::new(CARLA_ACI.into(), None, pk, DeviceId::new(1).unwrap(), Timestamp::from_epoch_millis(now_ms() + 3_600_000),
-                ServerCertificate::new(1, server.public_key, &root.private_key, &mut self.rng).unwrap(), &server.private_key, &mut self.rng).unwrap();
-            let ours = ProtocolAddress::new(self.our_aci.clone(), DeviceId::new(self.our_dev as u8).unwrap());
-            let ct = block_on(sealed_sender_encrypt(&ours, &cert, &crate::store::pad(c), &mut self.carla.store.session, &mut self.carla.store.identity, SystemTime::now(), &mut self.rng)).unwrap();
-            self.next_id += 1;
-            msg_frame(&Envelope { r#type: Some(envelope::Type::UnidentifiedSender as i32), destination_service_id: Some(self.our_aci.clone()), client_timestamp: Some(t + 2), server_guid: Some(format!("sim-guid-{}", self.next_id)), content: Some(ct), ..Default::default() }, self.next_id)
-        };
+        let skdm_carla = self.sealed_skdm_frame(c, t + 2); // Carla's distribution message goes sealed (1:1 sealed sender)
         let carla_msg = self.group_msg_frame(2, dc, "Yo llevo las bebidas", t + 3);
         self.ensure_phone_session();
         let sent = Sent { timestamp: Some(t + 4), message: Some(DataMessage { body: Some("Voy en 10 minutos".into()), timestamp: Some(t + 4), profile_key: Some(self.our_key.to_vec()),
@@ -481,6 +518,11 @@ impl FakeNet {
             let dev = m["destinationDeviceId"].as_u64().unwrap() as u32;
             let (reg, ty) = (m["destinationRegistrationId"].as_u64().unwrap() as u32, m["type"].as_u64().unwrap());
             if reg != 1000 + dev { return (410, json!({"staleDevices": [dev]}).to_string().into_bytes()); }
+            if ty == 8 {
+                self.plain_puts.push(aci.to_string());
+                if aci == CARLA_ACI { self.carla_on_plaintext(&B64.decode(m["content"].as_str().unwrap()).unwrap()); }
+                continue;
+            }
             let env = Envelope {
                 r#type: Some(if ty == 3 { envelope::Type::PrekeyMessage } else { envelope::Type::DoubleRatchet } as i32),
                 source_service_id: Some(our.clone()), source_device_id: Some(our_dev), destination_service_id: Some(aci.into()), client_timestamp: Some(ts),
@@ -1569,5 +1611,52 @@ mod tests {
         a.sort();
         a.dedup();
         assert_eq!((a.len(), e.net.acks.len() >= 6), (e.net.acks.iter().filter(|i| **i > 2).count(), true), "{:?}", e.net.acks);
+    }
+
+    fn carla_rows(e: &Engine<MemStorage, FakeNet>) -> Vec<String> { group_rows(e).into_iter().map(|r| r.0).collect() }
+
+    /// A group frame without its sender key: one retry request (unencrypted PLAINTEXT_CONTENT, type 8) goes to Carla's phone, which
+    /// distributes her key again and resends; the message is stored exactly once and nothing is requested twice.
+    #[test]
+    fn retry_request_makes_the_phone_resend_and_the_held_message_opens_once() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.push_carla_without_key(1);
+        let ts = e.net.t0 + 30_000;
+        run_until(&mut e, &mut rng, |e| carla_rows(e).len() == 1);
+        for _ in 0..40 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(carla_rows(&e), ["Mensaje 0 de Carla"], "{}", e.diag());
+        assert_eq!((e.net.retry_reqs.clone(), e.net.plain_puts.len()), (vec![ts], 1), "{}", e.diag());
+        assert!(e.diag().contains("retry=1"), "{}", e.diag());
+    }
+
+    /// Redeliveries of the same frame (reconnects) never produce a second request, and the frame stays un-acked while the phone is silent.
+    #[test]
+    fn redelivery_does_not_request_again_and_an_answerless_frame_stays_unacked() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.retry_deaf = true;
+        e.net.push_carla_without_key(1);
+        let frame = e.net.out.front().unwrap().1.clone();
+        run_until(&mut e, &mut rng, |e| e.net.plain_puts.len() == 1);
+        let acks = e.net.acks.len();
+        for _ in 0..3 { e.net.out.push_back((Instant::now(), frame.clone())); }
+        for _ in 0..40 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!((e.net.plain_puts.len(), e.net.acks.len(), carla_rows(&e).len()), (1, acks, 0), "{}", e.diag());
+    }
+
+    /// Per run at most 5 requests, whatever arrives; a busy UI delays them instead of dropping them.
+    #[test]
+    fn retry_requests_are_capped_and_wait_for_an_idle_ui() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.retry_deaf = true;
+        e.busy = true;
+        e.net.push_carla_without_key(7);
+        for _ in 0..60 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(e.net.plain_puts.len(), 0, "busy UI: nothing sent yet");
+        e.busy = false;
+        for _ in 0..80 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(e.net.plain_puts.len(), 5, "{}", e.diag());
     }
 }

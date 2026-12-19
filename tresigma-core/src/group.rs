@@ -27,6 +27,7 @@ const TOUCH_EVERY_S: u64 = 10 * 60;
 pub const MAX_DEFERRALS: u32 = 3;
 pub const MAX_DEFER_AGE_S: u64 = 6 * 3600;
 const MAX_DEFER_ENTRIES: usize = 48;
+const MAX_RETRY_ENTRIES: usize = 64;
 
 /// 32-byte group identifier of a master key (None if the key is not 32 bytes).
 pub fn group_id(master_key: &[u8]) -> Option<[u8; 32]> {
@@ -110,6 +111,19 @@ pub fn defer_bump<S: Storage>(st: &Shared<S>, key: &str, now_s: u64) -> std::io:
     let skip = v.len().saturating_sub(MAX_DEFER_ENTRIES);
     put(st, "skdefer", v[skip..].iter().map(|(k, n, t)| format!("{k} {n} {t}\n")).collect::<String>().as_bytes())?;
     Ok((n, now_s.saturating_sub(first)))
+}
+
+/// True the first time `(sender, device, ts)` is asked for, and records it (persisted in `skretry`, newest last, at most
+/// `MAX_RETRY_ENTRIES` lines): one retry request per original message, ever, so reconnects and restarts never repeat it.
+pub fn retry_once<S: Storage>(st: &Shared<S>, sender: &str, dev: u32, ts: u64) -> std::io::Result<bool> {
+    let key = format!("{} {dev} {ts}", sender.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(40).collect::<String>());
+    let raw = get(st, "skretry")?.unwrap_or_default();
+    let mut v: Vec<String> = String::from_utf8_lossy(&raw).lines().map(String::from).collect();
+    if v.contains(&key) { return Ok(false); }
+    v.push(key);
+    let skip = v.len().saturating_sub(MAX_RETRY_ENTRIES);
+    put(st, "skretry", v[skip..].iter().map(|l| format!("{l}\n")).collect::<String>().as_bytes())?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -196,5 +210,14 @@ mod tests {
         assert_eq!(defer_bump(&st, "old", 500).unwrap(), (3, 0));
         for i in 0..100 { defer_bump(&st, &format!("g{i}"), 1).unwrap(); }
         assert!(String::from_utf8(get(&st, "skdefer").unwrap().unwrap()).unwrap().lines().count() <= MAX_DEFER_ENTRIES);
+    }
+
+    #[test]
+    fn retry_requests_are_recorded_once_and_bounded() {
+        let t = Tmp::new("skretry");
+        let st = Store::create(t.fs(), IdentityKeyPair::generate(&mut rand::rng()), 1).unwrap().shared();
+        assert!([retry_once(&st, "a", 1, 5).unwrap(), retry_once(&st, "a", 1, 5).unwrap(), retry_once(&st, "a", 2, 5).unwrap(), retry_once(&st, "a", 1, 6).unwrap()] == [true, false, true, true]);
+        for i in 0..100 { retry_once(&st, "b", 1, i).unwrap(); }
+        assert_eq!(String::from_utf8(get(&st, "skretry").unwrap().unwrap()).unwrap().lines().count(), MAX_RETRY_ENTRIES);
     }
 }

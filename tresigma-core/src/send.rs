@@ -71,7 +71,7 @@ pub fn sync_sent_att_t(dest_aci: &str, ptr: &crate::proto::AttachmentPointer, ts
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct OutgoingMessage {
-    /// 1 = CIPHERTEXT (double ratchet), 3 = PREKEY_BUNDLE (legacy REST numbering).
+    /// 1 = CIPHERTEXT (double ratchet), 3 = PREKEY_BUNDLE (legacy REST numbering), 8 = PLAINTEXT_CONTENT (retry request).
     pub r#type: u32,
     pub destination_device_id: u32,
     pub destination_registration_id: u32,
@@ -170,6 +170,18 @@ pub fn encrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
         messages.push(OutgoingMessage { r#type: ty, destination_device_id: u32::from(*d), destination_registration_id: reg, content: B64.encode(m.serialize()) });
     }
     Ok(OutgoingBody { messages, timestamp: ts, online: false, urgent: true })
+}
+
+/// Identified PUT body carrying a `PlaintextContent` (retry request) to every device in `devices` (like Signal-Android's retry receipt;
+/// only the device named inside the DecryptionErrorMessage acts on it): envelope type PLAINTEXT_CONTENT = 8, not encrypted, no padding
+/// (the content carries its own 0x80 boundary), `urgent=false`. A session is needed only for each device's registration id.
+pub fn plaintext_body<S: Storage>(store: &Store<S>, dest_aci: &str, devices: &[DeviceId], content: &[u8], ts: u64) -> Result<OutgoingBody, Error> {
+    let mut messages = vec![];
+    for d in devices {
+        let reg = block_on(store.session.load_session(&addr(dest_aci, *d)))?.ok_or(Error::BadMessage("session vanished"))?.remote_registration_id()?;
+        messages.push(OutgoingMessage { r#type: 8, destination_device_id: u32::from(*d), destination_registration_id: reg, content: B64.encode(content) });
+    }
+    Ok(OutgoingBody { messages, timestamp: ts, online: false, urgent: false })
 }
 
 #[derive(Debug, PartialEq)]
