@@ -16,13 +16,13 @@ Steps, each one bounded and run by ONE idle `tick` at most (`Engine::gt_step`, `
 | step | what | where | cost (Azahar guest time, bench) |
 |---|---|---|---|
 | 0 | `GET /v1/certificate/auth/group?redemptionStartSeconds=D&redemptionEndSeconds=D+7d&v101=true&zkcCredential=true` | authenticated websocket (`Engine::request`), once a day | one REST round trip |
-| A | `AuthCredentialWithPniResponse::receive(params, aci, pni, D)`, serialized and stored in `gcred` | CPU | 99 ms (bench), 606 ms measured in the engine path (includes parsing the server params) |
+| A | `AuthCredentialWithPniResponse::receive(params, aci, pni, D)`, serialized and stored in `gcred` | CPU | 99 ms, plus 12 ms once to parse the production params (bench; the 606 ms the sim engine logs also contains the sim-only generation of the fake server's key pair) |
 | B | `AuthCredentialWithPni::present` -> `Authorization: Basic base64(hex(GroupPublicParams) ":" hex(presentation))` | CPU, once per group | 407 ms |
 | C | `GET /v2/groups/` HTTP/1.0 on `storage.signal.org` via `dl_open`/`dl_step` (`Bg::Gt`), body cap 1 MiB | second TLS slot, same as avatars | network |
-| D | protobuf `GroupResponse` -> `Group.title` -> `GroupSecretParams::decrypt_blob_with_padding` -> `GroupAttributeBlob.title` -> sanitise | CPU | 28 ms (bench), 122 ms measured |
+| D | protobuf `GroupResponse` -> `Group.title` -> `GroupSecretParams::decrypt_blob_with_padding` -> `GroupAttributeBlob.title` -> sanitise | CPU | 28 ms (bench), 122 ms in the sim engine path |
 
 All numbers are Azahar guest time (about one tick per instruction, no cache model): a lower bound for the ARM11, real hardware probably 1.1-2x worse, NOT measured.
-Even at 3x nothing is above 2 s, so the "run in small steps" fallback is just the split above; `present()` itself cannot be split further without forking zkgroup.
+Even at 3x every CPU step stays around or under 1.3 s (presentation 407 ms), so the "run in small steps" fallback is just the split above; `present()` itself cannot be split further without forking zkgroup.
 
 Gating (`Engine::gt_idle`): connected, the server said "queue empty" on this connection (initial sync done), clock sane, no touch for 4 s (`GT_QUIET`),
 no other background job (profiles, avatars, contacts blob), empty outbox, nothing held or replaying, at least `gt_gap` (1 s) since the last step.
@@ -31,6 +31,16 @@ Failures are never retried in a loop: every group is tried at most once per sess
 403/404 is stored (state 2) and retried only after a message announces a newer revision. `dl_cancel` (the user starts an attachment download) re-queues the group.
 
 The title is attacker-controlled (any member sets it): control, bidi, zero-width characters are dropped, trimmed, at most 60 characters (`gtitle::clean_title`).
+
+## Behaviour you should know about
+
+* Existing groups keep `Grupo xxxx` until their NEXT text message after this build: no master key was stored before, and a backfill would need the Storage Service manifest
+  (account entropy pool, which `flow.rs` deliberately does not persist). Group messages still in the server backlog fill records in as that backlog syncs.
+* A rename shows up only at the next text message of the group: group-update DataMessages without text are rejected in `receive::interpret` before `note()` runs
+  (every text message carries the current revision, so it self-heals). Calling `note` for them would need the `group_thread_allowed` cap to stay in force.
+* The once-a-day credential `GET` goes through the synchronous `Engine::request` (like profile fetches): a slow chat server can hold one tick for up to 20 s (`REQ_TIMEOUT`), then the connection is dropped and rebuilt.
+  Only the storage download is asynchronous (tested with a server that never answers); the credential request is not covered by such a test.
+* A 401 from storage drops the cached credential (`gcred`), so a bad one is not reused for its 2 days. The PNI used for `receive` is the one the credential response carries, our linked `Account.pni` is the fallback.
 
 ## Sources (public only)
 

@@ -94,8 +94,8 @@ mod simdemo {
             let sig = (0..10).map(|_| a.calculate_signature(&[7u8; 64], &mut rng).unwrap()).last().unwrap();
             let ok = (0..10).all(|_| a.public_key.verify_signature(&[7u8; 64], &sig));
             log(&format!("bench xeddsa sign+verify x10: {} ms guest ({ok})", t0.elapsed().as_millis()));
-            let [r, p, d] = tresigma_core::gtitle::bench();
-            log(&format!("bench zkgroup group title: credential receive {r} ms, presentation {p} ms, blob decrypt {d} ms guest"));
+            let [pp, r, p, d] = tresigma_core::gtitle::bench();
+            log(&format!("bench zkgroup group title: parse production params {pp} ms, credential receive {r} ms, presentation {p} ms, blob decrypt {d} ms guest"));
         }
         let mut pw_t0 = std::time::Instant::now();
         let mut n_msgs = 0;

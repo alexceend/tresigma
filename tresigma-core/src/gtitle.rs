@@ -85,11 +85,15 @@ pub fn parse_group(body: &[u8], mk: &[u8; 32]) -> Result<(String, u32), String> 
     Ok((title, g.version))
 }
 
-/// Timing of the three crypto steps on whatever machine runs it (the 3DS simulation logs it): (receive, present, decrypt) in ms. Generated server params
+/// Timing of the three crypto steps on whatever machine runs it (the 3DS simulation logs it): (parse production params, receive, present, decrypt) in ms. Generated server params
 /// are as expensive as production's (the cost does not depend on the key values).
 #[cfg(feature = "sim-primary")]
-pub fn bench() -> [u128; 3] {
+pub fn bench() -> [u128; 4] {
     use std::time::Instant;
+    let t = Instant::now();
+    let prod = params_from_b64(PROD_PARAMS_B64).is_ok(); // first-use cost of the production params in the real build
+    let p0 = t.elapsed().as_millis();
+    assert!(prod);
     let secret = zkgroup::ServerSecretParams::generate([4; 32]);
     let public = secret.get_public_params();
     let (aci, pni, day) = ("aaaaaaaa-1111-4222-8333-444444444444", "bbbbbbbb-1111-4222-8333-555555555555", day_of(1_800_000_000));
@@ -108,7 +112,7 @@ pub fn bench() -> [u128; 3] {
     let ok = parse_group(&body, &[0x21; 32]).is_ok() && auth.len() > 10;
     let c = t.elapsed().as_millis();
     assert!(ok);
-    [a, b, c]
+    [p0, a, b, c]
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

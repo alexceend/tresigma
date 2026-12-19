@@ -623,6 +623,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 Ok(Dl::Done(b)) => self.gt_done(&t, &mk, &b, n),
                 // 403: no longer a member; 404: gone. Remembered until a message announces a newer revision.
                 Err(e) if e.contains(" 403") || e.contains(" 404") => { self.gt_ev = format!("refused {}", if e.contains(" 403") { 403 } else { 404 }); if let Some(mut r) = crate::gtitle::load(&self.store.shared(), &t) { r.state = 2; r.got = r.seen; let _ = crate::gtitle::save(&self.store.shared(), &t, &r); } }
+                Err(e) if e.contains(" 401") => { self.gt_ev = "storage 401: credential dropped".into(); self.gt_cred = None; let _ = self.store.shared().borrow_mut().remove("gcred"); }
                 Err(e) => self.gt_ev = format!("download: {}", e.chars().take(40).collect::<String>()),
             },
             Bg::Ct(p) => match self.dl_step(0) {
@@ -756,7 +757,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let ms = |t: Instant| t.elapsed().as_millis().min(u32::MAX as u128) as u32;
         match self.gt_job.take() {
             Some(GtJob::Recv(day, resp)) => {
-                let pni = if self.acct.pni.is_empty() { self.gt_pni.clone().unwrap_or_default() } else { self.acct.pni.clone() };
+                // the PNI the server just told us (it issued the credential for it), our linked one as fallback
+                let pni = self.gt_pni.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| self.acct.pni.clone());
                 let r = self.gt_params().and_then(|p| crate::gtitle::receive(&p, &self.acct.aci, &pni, day, &resp));
                 self.gt_ms[0] = ms(t0);
                 match r {
