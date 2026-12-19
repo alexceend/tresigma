@@ -198,6 +198,7 @@ pub struct Engine<S: Storage, N: Net> {
     held: Vec<Vec<u8>>,
     gstat: [u32; 3], // group msgs stored, sender keys stored, frames held for lack of a key (diagnostics only)
     replay_held: bool,
+    replay_q: VecDeque<Vec<u8>>, // held frames waiting to be retried, one per tick (each retry is a full sealed-sender decrypt: seconds on the ARM11)
     /// Expiry sweep: round-robin cursor over the threads, when the next one is due, and what was deleted since the app last asked.
     sweep_at: usize,
     next_sweep: Instant,
@@ -219,7 +220,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -299,6 +300,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         self.net.close();
         // frames of the dead socket: their request ids mean nothing on the next one (an ack would hit another message); the server redelivers
         self.held.clear();
+        self.replay_q.clear();
         self.backlog.clear();
         self.fails += 1;
         self.last_err = why;
@@ -758,6 +760,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
             return n;
         }
         for i in 0..4 {
+            // each frame is a sealed-sender decrypt (seconds on the ARM11): stop after ~300 ms, or after one while the user is touching the console
+            if i > 0 && (self.busy || now.elapsed() > Duration::from_millis(300)) { break; }
             let f = match self.backlog.pop_front() {
                 Some(f) => Some(f),
                 None => match self.net.poll(if i == 0 { poll_ms } else { 0 }) { Ok(f) => f, Err(e) => { self.drop_conn(e); n.push(Notice::Changed); return n; } },
@@ -771,12 +775,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.next_id += 1;
             if let Err(e) = self.net.send(&receive::keepalive(self.next_id)) { self.drop_conn(e); n.push(Notice::Changed); return n; }
         }
-        if self.replay_held {
-            self.replay_held = false;
-            for f in std::mem::take(&mut self.held) {
-                if !self.up { break; }
-                self.handle_ex(rng, &f, &mut n, true);
-            }
+        if self.replay_held { self.replay_held = false; self.replay_q.extend(std::mem::take(&mut self.held)); }
+        if !self.busy && self.up {
+            if let Some(f) = self.replay_q.pop_front() { self.handle_ex(rng, &f, &mut n, true); }
         }
         if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }
         if self.bg.is_some() && !self.busy { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
