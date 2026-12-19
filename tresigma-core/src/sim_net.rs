@@ -29,6 +29,11 @@ pub fn sim_root() -> KeyPair {
     KeyPair::new(sk.public_key().expect("public"), sk)
 }
 
+/// The simulated Groups v2 / certificate server's zkgroup parameters (deterministic; the engine of a `sim-primary` build checks credentials against these, never against production's).
+pub fn sim_server_secret() -> zkgroup::ServerSecretParams { zkgroup::ServerSecretParams::generate([0x77; 32]) }
+/// Title the simulated group has on the "storage service".
+pub const SIM_GROUP_TITLE: &str = "Cena del viernes";
+
 /// 16-byte binary form of an ACI string (what `CallEvent.conversationId` carries for a 1:1 conversation).
 pub fn uuid_bytes(aci: &str) -> Vec<u8> { (0..32).step_by(2).map(|i| u8::from_str_radix(&aci.replace('-', "")[i..i + 2], 16).unwrap()).collect() }
 
@@ -139,6 +144,11 @@ pub struct FakeNet {
     /// Answer 404 to Bob's profile fetch (a contact without a profile) / serve a WebP avatar nobody can decode.
     pub bob_no_profile: bool,
     pub bob_webp: bool,
+    /// Simulated storage service: HTTP status of `GET /v2/groups/` (403 = not a member), never answer it, answer the credential request with a status.
+    pub groups_status: u16,
+    pub groups_hang: bool,
+    hang_now: bool,
+    pub cred_status: u16,
     /// Base for the simulated message timestamps (recent, so that read receipts fall inside the engine's window).
     pub t0: u64,
 }
@@ -178,7 +188,7 @@ impl FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, carla, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
-            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000,
+            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, groups_status: 200, groups_hang: false, hang_now: false, cred_status: 200, t0: now_ms() - 600_000,
         };
         static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
         static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
@@ -538,6 +548,55 @@ impl FakeNet {
         (200, j.to_string().into_bytes())
     }
 
+    /// `GET /v1/certificate/auth/group?redemptionStartSeconds=..&redemptionEndSeconds=..`: real zkgroup credentials, one per day (3 of them), plus our PNI.
+    fn group_credentials(&mut self, path: &str) -> (u16, Vec<u8>) {
+        use zkgroup::{auth::AuthCredentialWithPniZkcResponse, Timestamp};
+        if self.cred_status != 200 { return (self.cred_status, vec![]); }
+        let q = |k: &str| path.split(['?', '&']).find_map(|p| p.strip_prefix(&format!("{k}="))).and_then(|v| v.parse::<u64>().ok());
+        let (Some(a), Some(b)) = (q("redemptionStartSeconds"), q("redemptionEndSeconds")) else { return (400, vec![]) };
+        if !path.contains("v101=true") || !path.contains("zkcCredential=true") || a % 86_400 != 0 || b < a { return (400, vec![]); }
+        let secret = sim_server_secret();
+        let (aci, pni) = (uuid::Uuid::parse_str(&self.our_aci).unwrap(), uuid::Uuid::parse_str(crate::sim::FAKE_PNI).unwrap());
+        let creds: Vec<Value> = (0..3u64).map(|i| a + i * 86_400).filter(|d| *d <= b).map(|d| {
+            let r = AuthCredentialWithPniZkcResponse::issue_credential(aci.into(), pni.into(), Timestamp::from_epoch_seconds(d), &secret, [((d - a) / 86_400) as u8; 32]);
+            json!({"credential": B64.encode(zkgroup::serialize(&r)), "redemptionTime": d})
+        }).collect();
+        (200, json!({"credentials": creds, "callLinkAuthCredentials": [], "pni": crate::sim::FAKE_PNI}).to_string().into_bytes())
+    }
+
+    /// `GET /v2/groups/` on storage.signal.org: the Authorization header is checked like the real server does (zkgroup presentation for the
+    /// group's public params, valid today), and the answer is a `GroupResponse` whose title is encrypted with the group's own key.
+    fn storage_open(&mut self, req: &str) -> Result<(), String> {
+        use zkgroup::{auth::AnyAuthCredentialPresentation, groups::{GroupMasterKey, GroupPublicParams, GroupSecretParams}, Timestamp};
+        self.log.push(format!("STORAGE {}", req.lines().next().unwrap_or("")));
+        let status = |s: &str| format!("HTTP/1.0 {s}\r\n\r\n").into_bytes();
+        let unhex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect::<Option<Vec<u8>>>();
+        let auth = req.lines().find_map(|l| l.strip_prefix("Authorization: Basic ")).and_then(|b| B64.decode(b).ok()).and_then(|b| String::from_utf8(b).ok());
+        let verified = auth.as_deref().and_then(|a| a.split_once(':')).and_then(|(u, p)| {
+            let gpp: GroupPublicParams = zkgroup::deserialize(&unhex(u)?).ok()?;
+            let pres = AnyAuthCredentialPresentation::new(&unhex(p)?).ok()?;
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+            sim_server_secret().verify_auth_credential_presentation(gpp, &pres, Timestamp::from_epoch_seconds(now)).ok()?;
+            Some(gpp.get_group_identifier())
+        });
+        let gp = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(GROUP_MASTER));
+        let body = match verified {
+            _ if !req.starts_with("GET /v2/groups/ HTTP/1.0\r\n") => status("400 Bad Request"),
+            None => status("401 Unauthorized"),
+            Some(id) if id != gp.get_group_identifier() || self.groups_status != 200 => status(if self.groups_status == 404 { "404 Not Found" } else { "403 Forbidden" }),
+            Some(_) => {
+                let blob = crate::groups_pb::GroupAttributeBlob { content: Some(crate::groups_pb::group_attribute_blob::Content::Title(SIM_GROUP_TITLE.into())) }.encode_to_vec();
+                let g = crate::groups_pb::GroupResponse { group: Some(crate::groups_pb::Group { title: gp.encrypt_blob_with_padding([9; 32], &blob, 0), version: 3, ..Default::default() }) }.encode_to_vec();
+                // the real answer also carries group_send_endorsements_response (field 2): the engine must not care
+                let mut g = g; g.extend([0x12, 4, 1, 2, 3, 4]);
+                format!("HTTP/1.0 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n", g.len()).into_bytes().into_iter().chain(g).collect()
+            }
+        };
+        self.hang_now = self.groups_hang;
+        self.dl = Some((body, 0));
+        Ok(())
+    }
+
     fn handle_request(&mut self, r: WebSocketRequestMessage) -> (u16, Vec<u8>) {
         let (verb, path) = (r.verb.unwrap_or_default(), r.path.unwrap_or_default());
         self.log.push(format!("{verb} {path}"));
@@ -565,6 +624,7 @@ impl FakeNet {
                 (200, json!({"cdn": self.up_cdn, "key": key, "headers": {"Host": "storage.sim.example", "x-sim-token": "t0k"},
                     "signedUploadLocation": format!("https://storage.sim.example/upload/{key}?sig=1")}).to_string().into_bytes())
             }
+            ("GET", p) if p.starts_with("/v1/certificate/auth/group?") => self.group_credentials(p),
             ("GET", p) if p.starts_with("/v1/profile/") => self.profile(&p["/v1/profile/".len()..]),
             ("PUT", p) if p.starts_with("/v1/messages/") => self.put_messages(&p["/v1/messages/".len()..].to_string(), &body),
             _ => (404, vec![]),
@@ -601,6 +661,7 @@ impl Net for FakeNet {
     fn close(&mut self) { self.connected = false; }
     fn dl_open(&mut self, host: &str, request: &[u8]) -> Result<(), String> {
         let req = String::from_utf8_lossy(request);
+        if host == crate::gtitle::HOST { return self.storage_open(&req); }
         if ["POST ", "PATCH ", "PUT "].iter().any(|m| req.starts_with(m)) { return self.up_open(host, &req); }
         let path = req.split(' ').nth(1).unwrap_or("").to_string();
         self.log.push(format!("CDN {host} {path}"));
@@ -629,13 +690,14 @@ impl Net for FakeNet {
     }
     fn dl_read(&mut self, _ms: i32) -> Result<Option<Vec<u8>>, String> {
         if let Some(u) = &mut self.up { return Ok(u.resp.take()); }
+        if self.hang_now && self.dl.is_some() { return Ok(None); }
         let (b, o) = self.dl.as_mut().ok_or("connection closed")?;
         let n = (b.len() - *o).min(16384);
         let c = b[*o..*o + n].to_vec();
         *o += n;
         Ok(Some(c))
     }
-    fn dl_close(&mut self) { self.dl = None; self.up = None; }
+    fn dl_close(&mut self) { self.dl = None; self.up = None; self.hang_now = false; }
 }
 
 #[cfg(test)]
@@ -1569,5 +1631,115 @@ mod tests {
         a.sort();
         a.dedup();
         assert_eq!((a.len(), e.net.acks.len() >= 6), (e.net.acks.iter().filter(|i| **i > 2).count(), true), "{:?}", e.net.acks);
+    }
+
+    fn gthread() -> String { crate::group::thread_key(&crate::group::group_id(&GROUP_MASTER).unwrap()) }
+    fn titled_engine(rng: &mut StdRng) -> Engine<MemStorage, FakeNet> {
+        let mut e = full_engine(rng);
+        e.gt_gap = Duration::ZERO;
+        e.net.push_group_chat(Duration::ZERO, false);
+        e
+    }
+    fn storage_gets(e: &Engine<MemStorage, FakeNet>) -> usize { e.net.log.iter().filter(|l| l.starts_with("STORAGE GET /v2/groups/")).count() }
+
+    /// The whole path against the simulated servers: credential over the websocket, zkgroup receive + presentation, the Basic-auth GET verified by
+    /// the fake like the real server would, title decrypted, cached, survives a restart without any traffic.
+    #[test]
+    fn group_title_is_fetched_decrypted_cached_and_not_fetched_again() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        assert_eq!(e.group_title(&gthread()), None);
+        run_until(&mut e, &mut rng, |e| e.group_title(&gthread()).is_some());
+        assert_eq!(e.group_title(&gthread()), Some(SIM_GROUP_TITLE), "{}", e.diag());
+        assert_eq!(storage_gets(&e), 1);
+        assert_eq!(e.net.log.iter().filter(|l| l.contains("/v1/certificate/auth/group?")).count(), 1);
+        assert!(e.diag().contains("title ok rev=3"), "{}", e.diag());
+        // more traffic in the group: no refetch at the same revision
+        for _ in 0..80 { e.tick(&mut rng, 0); }
+        assert_eq!(storage_gets(&e), 1);
+        // restart on the same storage: title known at once, no storage request, credential reused
+        let st = e.store.shared().borrow().0.clone();
+        let (a, a2) = (Account::from_json(&e.acct.to_json()).unwrap(), Account::from_json(&e.acct.to_json()).unwrap());
+        let e2 = Engine::new(Store::open(MemStorage(st)).unwrap(), a, FakeNet::new(&a2));
+        assert_eq!(e2.group_title(&gthread()), Some(SIM_GROUP_TITLE));
+    }
+
+    /// A newer revision announced by a message queues exactly one more fetch.
+    #[test]
+    fn newer_group_revision_refetches_once() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| e.group_title(&gthread()).is_some());
+        crate::gtitle::note(&e.store.shared(), &GROUP_MASTER, 9).unwrap();
+        e.gt_consider(&gthread());
+        run_until(&mut e, &mut rng, |e| storage_gets(e) == 2);
+        for _ in 0..60 { e.tick(&mut rng, 0); }
+        assert_eq!(storage_gets(&e), 2, "tried once per session");
+        assert_eq!(e.net.log.iter().filter(|l| l.contains("/v1/certificate/auth/group?")).count(), 1, "credential kept for the day");
+    }
+
+    /// 403 (not a member): remembered, no retry in this session nor on the next one unless a newer revision shows up; the UI keeps the short label.
+    #[test]
+    fn refused_group_is_remembered_and_not_retried() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        e.net.groups_status = 403;
+        run_until(&mut e, &mut rng, |e| e.diag().contains("refused 403"));
+        for _ in 0..60 { e.tick(&mut rng, 0); }
+        assert_eq!((storage_gets(&e), e.group_title(&gthread())), (1, None));
+        assert!(!crate::gtitle::load(&e.store.shared(), &gthread()).unwrap().wants_fetch());
+        let st = e.store.shared().borrow().0.clone();
+        let (a, a2) = (Account::from_json(&e.acct.to_json()).unwrap(), Account::from_json(&e.acct.to_json()).unwrap());
+        let mut e2 = Engine::new(Store::open(MemStorage(st)).unwrap(), a, FakeNet::new(&a2));
+        e2.quiet = false;
+        for _ in 0..80 { e2.tick(&mut rng, 0); }
+        assert_eq!(storage_gets(&e2), 0);
+    }
+
+    /// Failures of the credential endpoint stop the whole feature for the session (no loop) and cost nothing else.
+    #[test]
+    fn credential_failure_is_not_retried_in_a_loop() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        e.net.cred_status = 500;
+        run_until(&mut e, &mut rng, |e| e.diag().contains("dead=true"));
+        for _ in 0..100 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.log.iter().filter(|l| l.contains("/v1/certificate/auth/group?")).count(), 1);
+        assert_eq!(storage_gets(&e), 0);
+    }
+
+    /// An unreachable / hanging storage server must not hold up the engine: ticks stay fast and new messages keep arriving.
+    #[test]
+    fn hanging_storage_never_blocks_receiving() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        e.net.groups_hang = true;
+        run_until(&mut e, &mut rng, |e| storage_gets(e) == 1);
+        let mut worst = Duration::ZERO;
+        for i in 0..30u64 {
+            if i == 10 { e.net.push_peer_text("sigues ahi?", e.net.t0 + 90_000); }
+            let t = Instant::now();
+            e.tick(&mut rng, 0);
+            worst = worst.max(t.elapsed());
+        }
+        assert!(bodies(&e, BOB_ACI).iter().any(|(_, b)| b == "sigues ahi?"), "message arrived while the title download hangs");
+        assert!(worst < Duration::from_millis(1500), "slowest tick {worst:?}");
+        assert_eq!(e.group_title(&gthread()), None);
+        // the user touching the console cancels nothing and a new attachment download takes the channel back, re-queueing the title
+        e.dl_cancel();
+        assert!(e.diag().contains("todo=1"), "{}", e.diag());
+    }
+
+    /// While the user is touching the console no group-title step runs.
+    #[test]
+    fn no_title_work_while_busy() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        e.busy = true;
+        for _ in 0..120 { e.tick(&mut rng, 0); }
+        assert!(e.net.log.iter().all(|l| !l.contains("/v1/certificate/auth/group?")) && storage_gets(&e) == 0);
+        e.busy = false;
+        for _ in 0..5 { e.tick(&mut rng, 0); }
+        assert_eq!(storage_gets(&e), 0, "quiet period after the last touch");
     }
 }

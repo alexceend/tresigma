@@ -20,7 +20,9 @@
 * diag.txt: `group msg new=..`, `senderkey: <reason>` in `last=`, and `group=[stored, keys stored, held]`. Never content.
 * Also: the E.164 of a sealed-sender certificate is kept encrypted in the contact record (`pc/<aci>`, flag bit 4) as the last-resort name; never logged.
 
-## Stage 2 (NOT done): title / members / avatar
+## Stage 2: title DONE (docs/group-titles.md, sim-verified only); members / avatar NOT done
+
+The production `ServerPublicParams` were later taken from Signal-Android's build config (see docs/group-titles.md); the text below is the original reasoning.
 
 Stopped here on purpose, it cannot be verified offline:
 * The production `ServerPublicParams` are NOT in the vendored libsignal (only the generic types and test params); they ship in Signal-Android's

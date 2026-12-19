@@ -347,7 +347,7 @@ impl RealBackend {
         Some(self.name(&format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])))
     }
     fn name(&self, aci: &str) -> String {
-        if group::is_group(aci) { return group::short_label(aci); }
+        if group::is_group(aci) { return match &self.phase { Phase::Run(e) => e.group_title(aci).map(String::from), _ => None }.unwrap_or_else(|| group::short_label(aci)); }
         if aci == self.own { return "Notas (yo)".into(); }
         self.contact(aci).and_then(|c| c.display().map(String::from)).unwrap_or_else(|| short_name(&self.own, aci))
     }

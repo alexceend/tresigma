@@ -5,6 +5,9 @@
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/signalservice.rs"));
 }
+pub mod groups_pb {
+    include!(concat!(env!("OUT_DIR"), "/signal.rs"));
+}
 pub mod attach;
 pub mod call;
 pub mod crypt;
@@ -14,6 +17,7 @@ pub mod engine;
 mod e2e;
 pub mod flow;
 pub mod group;
+pub mod gtitle;
 #[cfg(feature = "sim-primary")]
 pub mod sim;
 #[cfg(feature = "sim-primary")]

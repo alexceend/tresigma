@@ -209,7 +209,7 @@ fn skdm_bytes(plain: &[u8]) -> Option<Vec<u8>> {
 }
 
 enum Parsed {
-    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)>, timer: Timer },
+    Text { thread: String, outgoing: bool, body: String, ts: u64, att: Option<Vec<u8>>, pk: Option<(String, Vec<u8>)>, timer: Timer, /** group master key + revision announced by the message */ gk: Option<(Vec<u8>, u32)> },
     /// `EXPIRATION_TIMER_UPDATE`: the conversation's timer changed (no text).
     TimerUpdate { thread: String, timer: Timer },
     Key { aci: String, key: Vec<u8> },
@@ -222,6 +222,8 @@ enum Parsed {
     Hangup { thread: String, id: u64, ts: u64, ty: call::hangup::Type },
     CallSync { thread: String, id: u64, ts: u64, state: CallState },
 }
+
+fn gk_of(d: &crate::proto::DataMessage) -> Option<(Vec<u8>, u32)> { d.group_v2.as_ref().map(|g| (g.master_key.clone().unwrap_or_default(), g.revision.unwrap_or(0))) }
 
 /// `DataMessage.expireTimer` / `expireTimerVersion`, and for our own sent transcripts the start of the countdown.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -238,7 +240,7 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         // no text to show: a timer change, a bare profile key, or nothing we know
         if d.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0 { return Ok(Parsed::TimerUpdate { thread, timer: timer_of(&d, None) }); }
         let Some((body, att)) = text_and_att(&d) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or(if d.sticker.is_some() { "sticker invalid" } else { "data message without text" }) };
-        return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk, timer: timer_of(&d, None) });
+        return Ok(Parsed::Text { thread, outgoing: false, body, ts: d.timestamp.unwrap_or(env_ts), att, pk, timer: timer_of(&d, None), gk: gk_of(&d) });
     }
     if let Some(cm) = c.call_message {
         // our own account's call messages (accepted/declined elsewhere) are covered by the phone's sync CallEvent
@@ -270,7 +272,7 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
         if m.flags.unwrap_or(0) & EXPIRATION_TIMER_UPDATE != 0 { return Ok(Parsed::TimerUpdate { thread: dest, timer: timer_of(&m, None) }); }
         let Some((body, att)) = text_and_att(&m) else { return pk.map(|(aci, key)| Parsed::Key { aci, key }).ok_or("sync transcript without text") };
         // our own message: the countdown starts when the phone started it (or at the send time if it did not say)
-        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts, att, pk, timer: timer_of(&m, Some(sent.expiration_start_timestamp.filter(|s| *s > 0).unwrap_or(ts))) });
+        return Ok(Parsed::Text { thread: dest, outgoing: true, body, ts, att, pk, timer: timer_of(&m, Some(sent.expiration_start_timestamp.filter(|s| *s > 0).unwrap_or(ts))), gk: gk_of(&m) });
     }
     if let Some(SyncMessage { call_event: Some(e), .. }) = &c.sync_message {
         if sender != ctx.aci || sender_dev == ctx.device_id { return Err("sync message from a non-own device"); }
@@ -371,7 +373,7 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
             match interpret(ctx, &sender, dev, env.client_timestamp.unwrap_or(0), plain) {
             Err(_) if *skdm => done(Event::SenderKey("distribution message stored")),
             Err(why) => done(Event::Ignored(why)),
-            Ok(Parsed::Text { thread, outgoing, body, ts, att, pk, timer }) => {
+            Ok(Parsed::Text { thread, outgoing, body, ts, att, pk, timer, gk }) => {
                 let group = crate::group::is_group(&thread);
                 let from = if group && !outgoing { crate::profile::uuid_bytes(&sender) } else { None };
                 // a stranger can invent group master keys: bound the number of group threads they can make us create
@@ -380,6 +382,7 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
                 let exp = (timer.secs > 0).then(|| (timer.secs, timer.start.map_or(0, |s| s.min(now.max(1)))));
                 let message = Message { ts, outgoing, body, att, call: None, rcpt: 0, from, exp };
                 let new = db.append(&thread, &message)?;
+                if let (true, Some((mk, rev))) = (group, &gk) { let _ = crate::gtitle::note(&store.shared(), mk, *rev); } // best effort: the title is cosmetic
                 // the message carries the conversation's timer: follow it (1:1 only; a group's timer lives in its group state). Strictly
                 // AFTER the append and best-effort: the ratchet is already advanced, so a failure here must not leave the frame un-acked
                 // (its redelivery would be a duplicate and the message, already stored, would only be acked as Undecryptable).
