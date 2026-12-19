@@ -277,7 +277,7 @@ mod simdemo {
                 63 if (30..=33).contains(&sf) => { press = Some(KeyPad::DPAD_UP); }
                 63 if sf == 40 => { app.be.sim_drop_thumbs(); log(&format!("thumbs dropped; CDN gets sticker={} photo={}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"))); press = Some(KeyPad::A); }
                 63 if sf == 80 => { log(&format!("after reopen: CDN gets sticker={} photo={}; {}", app.be.sim_cdn_gets("sim-sticker"), app.be.sim_cdn_gets("sim-attachment-0"), app.be.sim_diag())); snap = Some("previews_3_from_cache"); stage = 30; sf = 0; }
-                40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}", app.be.status())); break; }
+                40..=46 if sf > 60 * 90 => { log(&format!("profiles stage {stage} timeout; status {}; threads {:?}; me {:?}; {}", app.be.status(), threads.iter().map(|t| (t.name.clone(), t.avatar.is_some())).collect::<Vec<_>>(), app.be.me().map(|m| m.1.is_some()), app.be.sim_diag())); break; }
                 _ => {}
             }
             if let Some(k) = press { inp.down |= k; }
