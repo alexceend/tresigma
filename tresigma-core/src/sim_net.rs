@@ -549,8 +549,8 @@ impl FakeNet {
                 let j: Value = serde_json::from_slice(&body).unwrap();
                 let (ec, pq) = (j["preKeys"].as_array().unwrap().len(), j["pqPreKeys"].as_array().unwrap().len());
                 assert!(j["identityKey"].is_string() && j["pqPreKeys"][0]["signature"].is_string());
-                self.uploaded = (ec, pq);
-                self.count = ec as u32;
+                self.uploaded = (self.uploaded.0 + ec, self.uploaded.1 + pq); // the engine uploads a quarter of the batch per tick
+                self.count = self.uploaded.0 as u32;
                 (200, vec![])
             }
             ("GET", p) if p.starts_with("/v2/keys/") => {
@@ -1298,7 +1298,7 @@ mod tests {
         e.quiet = true;
         e.net.push_peer_text("primero", 10);
         while e.db.load(BOB_ACI).unwrap().is_empty() { e.tick(&mut rng, 0); }
-        for _ in 0..3 { e.tick(&mut rng, 0); }
+        for _ in 0..8 { e.tick(&mut rng, 0); } // prekey upload chunks finish before the disk breaks
         e.net.bob_reinstall();
         let f = e.net.peer_frame("tras reinstalar", 20);
         e.net.out.push_back((Instant::now(), f.clone()));
@@ -1349,7 +1349,7 @@ mod tests {
         e.min_backoff = Duration::ZERO;
         e.quiet = true;
         while !e.online() { e.tick(&mut rng, 0); }
-        for _ in 0..3 { e.tick(&mut rng, 0); } // queue-empty + prekey check
+        for _ in 0..8 { e.tick(&mut rng, 0); } // queue-empty + prekey check + the four upload chunks
         let acks = e.net.acks.len();
         broken.set(true);
         e.net.push_peer_text("no se guarda", 77);

@@ -57,6 +57,8 @@ pub trait Backend {
     fn lock(&mut self) {}
     /// Idle time after which the UI locks (`lock.idle_minutes`); None = never (mock).
     fn idle_limit(&self) -> Option<std::time::Duration> { None }
+    /// True while the user is pressing/touching: the backend should postpone background work.
+    fn ui_busy(&mut self, _busy: bool) {}
     fn list_threads(&self) -> Vec<Thread>;
     fn messages(&self, thread: u32) -> Vec<Msg>;
     fn send_text(&mut self, thread: u32, text: &str);

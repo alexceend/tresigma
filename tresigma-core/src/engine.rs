@@ -164,6 +164,7 @@ pub struct Engine<S: Storage, N: Net> {
     last_err: String,
     probe_pending: bool,
     probe: String, // auth probe result: status codes and prekey counters only
+    av_ev: String, // last avatar download/decode outcome (last_ev is overwritten by the next frame)
     last_ev: String, // label of the last received event, never message content
     stat: [u32; 5], // frames, queue-empty, new texts, calls/logs, other (diagnostics only)
     last_ka: Instant,
@@ -176,6 +177,10 @@ pub struct Engine<S: Storage, N: Net> {
     dl_t: Instant,
     /// Test switch: no background profile / receipt / contacts-sync traffic (keeps the older scripted tests deterministic).
     pub quiet: bool,
+    /// The user is touching the console: postpone profile/avatar/receipt work (queued, not dropped) so the UI answers first.
+    pub busy: bool,
+    /// One-time-key chunks still to upload (a quarter of the batch per tick: one tick must not freeze the UI for seconds).
+    key_chunks: u8,
     /// `receipts.delivery` / `receipts.read` settings (default true).
     pub rcpt_delivery: bool,
     pub rcpt_read: bool,
@@ -213,10 +218,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if prof.update(&acct.aci, |c| if c.key.is_none() { c.key = Some(k); }).unwrap_or(false) { prof_todo.push_back(acct.aci.clone()); }
         }
         Engine {
-            quiet: false, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(5), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
+            quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
             prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
-            roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], last_ev: String::new(), probe_pending: false, probe: String::new(),
+            roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         }
     }
@@ -233,7 +238,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// Messages still waiting to be sent (tests, UI "sending" state).
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -648,12 +653,21 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     fn keys<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R) -> Result<(), String> {
-        let (st, body) = self.request("GET", prekeys::STATUS_PATH, None)?;
-        if st != 200 { return Err(format!("claves: HTTP {st}")); }
-        if !prekeys::needs_replenish(&body).map_err(es)? { return Ok(()); }
-        let up = prekeys::build_upload(&mut self.store, rng, prekeys::SMALL_BATCH, prekeys::SMALL_BATCH).map_err(es)?;
-        let (st, _) = self.request("PUT", prekeys::UPLOAD_PATH, Some(&up))?;
-        if (200..300).contains(&st) { Ok(()) } else { Err(format!("subida de claves: HTTP {st}")) }
+        if self.key_chunks == 0 {
+            let (st, body) = self.request("GET", prekeys::STATUS_PATH, None)?;
+            if st != 200 { return Err(format!("claves: HTTP {st}")); }
+            if !prekeys::needs_replenish(&body).map_err(es)? { return Ok(()); }
+            self.key_chunks = 4;
+        }
+        // a quarter of the batch per tick, always both kinds (the server contract is one non-empty list of each); Kyber keygen + SD writes are the slow part on the ARM11
+        let (ec, pq) = (prekeys::SMALL_BATCH / 4, prekeys::SMALL_BATCH / 4);
+        let up = prekeys::build_upload(&mut self.store, rng, ec, pq).map_err(es)?;
+        let r = self.request("PUT", prekeys::UPLOAD_PATH, Some(&up));
+        match r {
+            Ok((st, _)) if (200..300).contains(&st) => { self.key_chunks -= 1; if self.key_chunks > 0 { self.want_keys = true; } Ok(()) }
+            Ok((st, _)) => { self.key_chunks = 0; Err(format!("subida de claves: HTTP {st}")) }
+            Err(e) => { self.key_chunks = 0; Err(e) }
+        }
     }
 
     /// Encrypt `content` for `dest`'s devices (fetching bundles / retrying on 409 and 410) and PUT it. Returns the server's needsSync.
@@ -737,7 +751,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
             self.connecting = false;
             match self.net.connect() {
-                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.probe_pending = true; }
+                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
@@ -764,8 +778,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 self.handle_ex(rng, &f, &mut n, true);
             }
         }
-        if !self.quiet { self.rcpt_flush(); self.bg_start(); }
-        if self.bg.is_some() { self.bg_step(&mut n); }
+        if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }
+        if self.bg.is_some() && !self.busy { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
         if self.probe_pending {
             self.probe_pending = false;
             let d = match self.request("GET", "/v1/devices", None) { Ok((st, b)) => format!("devices {st} len={}", b.len()), Err(e) => format!("devices err={e}") };
@@ -775,7 +789,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             };
             self.probe = format!("{d}; {k}");
             n.push(Notice::Changed);
-        } else if self.want_keys {
+        } else if self.want_keys && !self.busy {
             self.want_keys = false;
             if let Err(e) = self.keys(rng) { self.warn = e; }
         } else if let Some(mut o) = self.outbox.pop_front() {
@@ -793,7 +807,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     n.push(Notice::Changed);
                 }
             }
-        } else if !self.quiet && Instant::now() >= self.prof_next && self.prof_step() { n.push(Notice::Changed); }
+        } else if !self.quiet && !self.busy && Instant::now() >= self.prof_next && self.prof_step() { n.push(Notice::Changed); }
         n
     }
 }

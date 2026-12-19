@@ -181,6 +181,8 @@ pub struct RealBackend {
     fails: u32,
     wait_until: Instant,
     idle: Duration,
+    last_diag_at: Instant,
+    ui_busy: bool,
     /// Thread ids are indexes (+1) into this append-only list, so they survive re-sorting.
     ids: RefCell<Vec<String>>,
     /// Newest incoming ts the user has seen per thread (shortcut: unread counts are per session, not persisted).
@@ -224,6 +226,11 @@ pub fn save_account(st: &mut Enc, a: &Account) -> std::io::Result<()> {
 
 /// Append one state line to `<dir>/diag.txt`. The file is PLAINTEXT on the SD, so the line is redacted first (ids, numbers, secrets) and the
 /// file restarts when it passes 48 KiB (no unbounded growth, no long activity history).
+/// Slowest call (ms) of each kind since the last diag line: engine tick, media tick, thread list. The app is single-threaded, so every ms here is a frozen UI.
+static SLOW: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+fn slow(i: usize, t0: Instant) { SLOW[i].fetch_max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed); }
+fn slow_take() -> String { let g = |i: usize| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed); format!("slow_ms eng={} media={} list={}", g(0), g(1), g(2)) }
+
 fn diag_log(dir: &str, line: &str) {
     use std::io::Write;
     let path = format!("{dir}/diag.txt");
@@ -259,9 +266,21 @@ impl RealBackend {
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
             .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(5.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
-        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
+        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), last_diag_at: Instant::now() - Duration::from_secs(5), ui_busy: false, toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
     }
 
+    fn list_threads_inner(&self) -> Vec<Thread> {
+        self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
+            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), blocked: if let Phase::Run(e) = &self.phase { e.store.is_blocked(&aci) } else { false }, timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
+            last: {
+                let sticker = last.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker);
+                let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") }
+                    else if sticker { format!("{} {}", attach::label(attach::Kind::Sticker), last.body.chars().filter(|c| (*c as u32) < 0x100).collect::<String>()).trim_end().into() } // the font has no emoji: only what it can draw
+                    else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
+                match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
+            }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
+        }).collect()
+    }
     /// Queue automatic previews: the newest images/stickers of the open chat, and the last sticker of every thread (stickers are small).
     fn scan_previews(&mut self) {
         use tresigma_core::thumbs::{ThumbDb, MAX_AUTO};
@@ -439,6 +458,7 @@ impl Backend for RealBackend {
     }
     fn lock_wait(&self) -> u32 { self.wait_until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32 }
     fn idle_limit(&self) -> Option<Duration> { Some(self.idle) }
+    fn ui_busy(&mut self, b: bool) { self.ui_busy = b; if let Phase::Run(e) = &mut self.phase { e.busy = b; } }
     fn unlock(&mut self, pass: &str) -> Result<(), String> {
         if !matches!(self.phase, Phase::Locked) { return Ok(()); }
         if self.lock_wait() > 0 { return Err(format!("Espera {} s", self.lock_wait())); }
@@ -469,16 +489,10 @@ impl Backend for RealBackend {
         self.wait_until = Instant::now();
     }
     fn list_threads(&self) -> Vec<Thread> {
-        self.db.threads().unwrap_or_default().into_iter().map(|(aci, last)| Thread {
-            id: self.id(&aci), name: self.name(&aci), avatar: self.contact(&aci).and_then(|c| c.thumb.as_ref().map(rgb)), group: group::is_group(&aci), trust: self.trust(&aci), blocked: if let Phase::Run(e) = &self.phase { e.store.is_blocked(&aci) } else { false }, timer: if let Phase::Run(e) = &self.phase { e.db.timer(&aci).0 } else { 0 },
-            last: {
-                let sticker = last.att.as_deref().and_then(attach::parse).is_some_and(|p| attach::kind(&p) == attach::Kind::Sticker);
-                let t: String = if let Some(c) = last.call { c.label().replace('\n', " ") }
-                    else if sticker { format!("{} {}", attach::label(attach::Kind::Sticker), last.body.chars().filter(|c| (*c as u32) < 0x100).collect::<String>()).trim_end().into() } // the font has no emoji: only what it can draw
-                    else if last.body.is_empty() { last.att.as_deref().and_then(attach::parse).map_or(String::new(), |p| attach::label(attach::kind(&p)).into()) } else { last.body.replace('\n', " ") };
-                match self.who(&last) { Some(w) => format!("{w}: {t}"), None => t }
-            }, ts: last.ts / 1000, unread: self.unread(&aci, last.ts),
-        }).collect()
+        let t0 = Instant::now();
+        let r = RealBackend::list_threads_inner(self);
+        slow(2, t0);
+        r
     }
     fn messages(&self, id: u32) -> Vec<Msg> {
         let Some(aci) = self.aci(id) else { return vec![] };
@@ -576,17 +590,26 @@ impl Backend for RealBackend {
             },
             Phase::Run(e) => {
                 for (_, ts, _) in e.take_expired() { self.media.thumbs.remove(&ts); } // a deleted message must not leave its photo behind
-                self.media.hold = self.voice.busy();
+                self.media.hold = self.voice.busy() || self.ui_busy;
+                let t0 = Instant::now();
                 changed |= self.media.tick(Some(&mut **e));
                 changed |= self.voice.tick(Some(&mut **e));
-                let d = format!("{} | {}", e.diag(), self.media.diag());
-                if d != self.last_diag { diag_log(self.dir, &d); self.last_diag = d; }
+                slow(1, t0);
+                // at most one diag line per 2 s: a FAT open+append per received frame was itself a stall
+                if self.last_diag_at.elapsed() >= Duration::from_secs(2) {
+                    let d = format!("{} | {}", e.diag(), self.media.diag());
+                    if d != self.last_diag { diag_log(self.dir, &format!("{d} | {}", slow_take())); self.last_diag = d; }
+                    self.last_diag_at = Instant::now();
+                }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick
                 if OsRng.try_fill_bytes(&mut [0u8; 32]).is_err() {
                     if self.err.is_none() { self.err = Some("RNG no disponible".into()); changed = true; }
                     return self.set_status() | changed;
                 }
-                for n in e.tick(&mut OsRng.unwrap_err(), 0) {
+                let t0 = Instant::now();
+                let notes = e.tick(&mut OsRng.unwrap_err(), 0);
+                slow(0, t0);
+                for n in notes {
                     match n {
                         Notice::Changed => { changed = true; self.scan = true; }
                         Notice::Sent(ts) => { self.pending.retain(|p| p.2 != ts); self.err = None; }

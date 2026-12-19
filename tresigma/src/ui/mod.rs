@@ -356,6 +356,7 @@ impl<B: Backend> App<B> {
         let st = self.be.lock_state();
         if st != LockState::Open { self.update_lock(inp, st); return true; }
         self.touch = inp.touch;
+        self.be.ui_busy(self.last_input.elapsed() < Duration::from_millis(700));
         if let Some(t) = self.be.take_toast() { self.toast = Some((t, TOAST_FRAMES)); self.dirty = 2; }
         if let Some((_, n)) = &mut self.toast { *n -= 1; if *n == 0 { self.toast = None; self.dirty = 2; } }
         if self.be.tick() {

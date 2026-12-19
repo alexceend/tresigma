@@ -17,11 +17,29 @@ use zeroize::{Zeroize, Zeroizing};
 pub type DataKey = Zeroizing<[u8; 32]>;
 /// Shared holder of the unlocked data key. Every `EncStorage` clone of one session shares it, so locking = `lock()` once.
 #[derive(Clone, Default)]
-pub struct KeySlot(Rc<RefCell<Option<DataKey>>>);
+pub struct KeySlot(Rc<RefCell<Option<DataKey>>>, Rc<RefCell<ReadCache>>);
+
+/// Decrypted file contents (and known-absent paths), shared by every `EncStorage` of the session. Without it each UI refresh decrypted and parsed
+/// every conversation from the SD again (seconds on the ARM11). Cleared (zeroized) on lock; capped so it cannot eat the heap.
+#[derive(Default)]
+struct ReadCache { m: std::collections::HashMap<String, Zeroizing<Vec<u8>>>, none: std::collections::HashSet<String>, bytes: usize }
+const CACHE_CAP: usize = 1 << 20;
+fn cacheable(p: &str) -> bool { !p.ends_with(".tmp") && !p.starts_with("thumb") }
+impl ReadCache {
+    fn drop_path(&mut self, p: &str) { self.none.remove(p); if let Some(v) = self.m.remove(p) { self.bytes -= v.len(); } }
+    fn clear(&mut self) { self.m.clear(); self.none.clear(); self.bytes = 0; }
+    fn put(&mut self, p: &str, d: &[u8]) {
+        self.drop_path(p);
+        if d.len() > CACHE_CAP / 4 { return; }
+        if self.bytes + d.len() > CACHE_CAP { self.clear(); }
+        self.bytes += d.len();
+        self.m.insert(p.into(), Zeroizing::new(d.to_vec()));
+    }
+}
 impl KeySlot {
-    pub fn set(&self, k: DataKey) { *self.0.borrow_mut() = Some(k); }
-    /// Zeroizes the key (Zeroizing drops it).
-    pub fn lock(&self) { *self.0.borrow_mut() = None; }
+    pub fn set(&self, k: DataKey) { self.1.borrow_mut().clear(); *self.0.borrow_mut() = Some(k); }
+    /// Zeroizes the key (Zeroizing drops it) and the cached plaintext.
+    pub fn lock(&self) { *self.0.borrow_mut() = None; self.1.borrow_mut().clear(); }
     pub fn is_open(&self) -> bool { self.0.borrow().is_some() }
 }
 
@@ -178,15 +196,24 @@ impl<S: Storage> Storage for EncStorage<S> {
     fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> {
         if PLAIN.contains(&canon(p)) { return self.inner.read(p); }
         let k = self.k()?;
-        self.inner.read(p)?.map(|b| open(&k, p, &b).map_err(bad)).transpose()
+        let c = cacheable(p);
+        if c {
+            let cache = self.key.1.borrow();
+            if let Some(v) = cache.m.get(p) { return Ok(Some(v.to_vec())); }
+            if cache.none.contains(p) { return Ok(None); } // absent files (blocked, trust, timers...) were a SD lookup per thread per refresh
+        }
+        let r = self.inner.read(p)?.map(|b| open(&k, p, &b).map_err(bad)).transpose()?;
+        if c { match &r { Some(d) => self.key.1.borrow_mut().put(p, d), None => { self.key.1.borrow_mut().none.insert(p.into()); } } }
+        Ok(r)
     }
     fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> {
         if PLAIN.contains(&canon(p)) { return self.inner.write(p, d); }
         let b = seal(&self.k()?, p, d);
+        self.key.1.borrow_mut().drop_path(p);
         self.inner.write(p, &b)
     }
-    fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { self.inner.rename(a, b) }
-    fn remove(&mut self, p: &str) -> io::Result<()> { self.inner.remove(p) }
+    fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { self.key.1.borrow_mut().drop_path(b); self.inner.rename(a, b) }
+    fn remove(&mut self, p: &str) -> io::Result<()> { self.key.1.borrow_mut().drop_path(p); self.inner.remove(p) }
     fn list(&self, d: &str) -> io::Result<Vec<String>> { self.inner.list(d) }
 }
 
@@ -291,17 +318,22 @@ mod tests {
         let (a, b) = (e.inner.0["ses/a.1"].clone(), e.inner.0["ses/b.1"].clone());
         e.inner.0.insert("ses/a.1".into(), b);
         e.inner.0.insert("ses/b.1".into(), a.clone());
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert_eq!(e.read("ses/a.1").unwrap_err().kind(), io::ErrorKind::InvalidData);
         // bit flip, truncation, plaintext planted
         let mut f = a.clone(); f[20] ^= 1;
         e.inner.0.insert("ses/b.1".into(), f);
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert!(e.read("ses/b.1").is_err());
         e.inner.0.insert("ses/b.1".into(), a[..a.len() - 1].to_vec());
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert!(e.read("ses/b.1").is_err());
         e.inner.0.insert("rid/x.1".into(), b"planted identity".to_vec());
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert!(e.read("rid/x.1").is_err());
         // locked: nothing readable or writable
         slot.lock();
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert_eq!(e.read("ses/a.1").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert!(e.write("ses/c.1", b"x").is_err());
     }
@@ -332,6 +364,24 @@ mod tests {
         let k = unlock(&mut e.inner, "new passphrase").unwrap();
         assert_eq!(*k, **slot.0.borrow().as_ref().unwrap());
         assert_eq!(change_passphrase(&mut e.inner, "bad passphrase", "other one 123", P).unwrap_err(), CryptError::WrongPassphrase);
+    }
+
+    #[test]
+    fn read_cache_follows_writes_and_dies_with_the_lock() {
+        let slot = KeySlot::default();
+        slot.set(Zeroizing::new([3u8; 32]));
+        let mut e = enc(MemStorage(HashMap::new()), &slot);
+        for v in [&b"one"[..], b"two"] { e.write("msg/t.tmp", v).unwrap(); e.rename("msg/t.tmp", "msg/t").unwrap(); assert_eq!(e.read("msg/t").unwrap().unwrap(), v); assert_eq!(e.read("msg/t").unwrap().unwrap(), v); }
+        assert_eq!(slot.1.borrow().m.len(), 1);
+        e.remove("msg/t").unwrap();
+        assert_eq!(e.read("msg/t").unwrap(), None);
+        e.write("msg/u", b"x").unwrap(); // direct write: the cached copy must not survive it
+        assert_eq!(e.read("msg/u").unwrap().unwrap(), b"x");
+        e.write("msg/u", b"y").unwrap();
+        assert_eq!(e.read("msg/u").unwrap().unwrap(), b"y");
+        slot.lock();
+        assert!(slot.1.borrow().m.is_empty());
+        assert!(e.read("msg/u").is_err(), "locked: no plaintext from the cache");
     }
 
     fn legacy() -> MemStorage {
@@ -400,6 +450,7 @@ mod tests {
         std::fs::rename(dir.join("ses/a.1"), dir.join("ses/a.1.tmp")).unwrap();
         let t = std::fs::read(dir.join("ses/a.1.tmp")).unwrap();
         std::fs::write(dir.join("ses/a.1.tmp"), &t[..t.len() - 5]).unwrap();
+        e.key.1.borrow_mut().clear(); // the test edits the files behind the cache
         assert!(e.read("ses/a.1").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
