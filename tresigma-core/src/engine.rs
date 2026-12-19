@@ -52,7 +52,7 @@ pub enum Notice {
 
 /// `raw` = ready-made `Content` (call replies, receipts, sync requests): sent to `dest` only, no history line, no sync copy.
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
-struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>> }
+struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>>, /** retry request: send `raw` unencrypted as PLAINTEXT_CONTENT to every device */ plain: bool }
 
 /// Parse the contacts-sync stream (varint length | ContactDetails | avatar bytes)*. Returns (records seen, named contacts,
 /// `(aci, name)` of every named contact). Peer-controlled input (decrypted from the primary device): every length is checked.
@@ -105,6 +105,8 @@ pub fn redact_diag(s: &str) -> String {
 
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
 enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
+/// Retry requests sent per run (Signal-Android also caps them per recipient).
+const MAX_RETRY_REQ: u8 = 5;
 const MAX_HELD: usize = 16;
 const AV_CAP: usize = 1024 * 1024; // iOS uploads 1024 px q0.95 JPEGs (docs/media-protocols.md A)
 /// 2025-01-01: no sane console clock is earlier than the build.
@@ -201,6 +203,9 @@ pub struct Engine<S: Storage, N: Net> {
     /// Server guids of group frames we already unsealed and found no sender key for: a redelivery is not unsealed again (about 3 s each on the ARM11).
     held_guids: std::collections::HashSet<String>,
     pub unseals: u32,
+    /// Retry requests waiting for a quiet moment, and how many this run has sent (cap `MAX_RETRY_REQ`).
+    retry_q: Vec<receive::Retry>,
+    retry_n: u8,
     /// Slowest connect / frame handling / blocking request (ms) since `take_slow`: where a frozen tick went.
     slow: [u32; 3],
     replay_q: VecDeque<Vec<u8>>, // held frames waiting to be retried, one per tick (each retry is a full sealed-sender decrypt: seconds on the ARM11)
@@ -225,7 +230,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -246,7 +251,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -291,13 +296,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
         let timer = self.db.timer(dest);
-        self.outbox.push_back(Out { timer, dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None });
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None, plain: false });
     }
 
     /// A voice note whose blob is already uploaded: sent to `dest`, mirrored to our other devices and logged with its pointer.
     pub fn enqueue_att(&mut self, dest: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) {
         let timer = self.db.timer(dest);
-        self.outbox.push_back(Out { timer, dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()) });
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()), plain: false });
     }
     /// One REST request over the authenticated socket (used for the attachment upload form).
     pub fn rest(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { self.request(verb, path, body) }
@@ -405,6 +410,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 // a replay that still has no key stays held (an unrelated distribution message must not empty the list)
                 if h.event == Event::SenderKeyHeld && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
                 if h.event == Event::SenderKeyHeld { if let Some((_, g)) = receive::peek_guid(f) { if self.held_guids.len() < 256 { self.held_guids.insert(g); } } }
+                if let Some(r) = h.retry { if self.retry_q.len() < MAX_RETRY_REQ as usize && !self.store.is_blocked(&r.to) { self.retry_q.push(r); } }
                 if h.skdm { self.held_guids.clear(); } // a new sender key: every held frame is worth one more try
                 if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
                 if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }
@@ -426,7 +432,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                            self.outbox.push_back(Out { timer: (0, 0), dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None });
+                            self.outbox.push_back(Out { timer: (0, 0), dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None, plain: false });
                         }
                         n.push(Notice::IncomingCall { from, call_id, video, declined });
                         n.push(Notice::Changed);
@@ -472,11 +478,24 @@ impl<S: Storage, N: Net> Engine<S, N> {
             None => self.rq.push((dest.into(), kind, vec![ts])),
         }
     }
+    /// Queue the pending retry requests (a sender key we lack: ask the sender's device to distribute it again and resend). At most once
+    /// per (sender, device, timestamp) ever (persisted), at most `MAX_RETRY_REQ` per run; only called while up and not busy.
+    fn retry_flush(&mut self) {
+        for r in std::mem::take(&mut self.retry_q) {
+            if self.retry_n >= MAX_RETRY_REQ { break; }
+            match crate::group::retry_once(&self.store.shared(), &r.to, r.device, r.ts) {
+                Ok(true) => { self.retry_n += 1; self.outbox.push_back(Out { timer: (0, 0), dest: r.to, text: String::new(), ts: now_ms(), tries: 0, raw: Some(r.content), urgent: false, label: "reintento", att: None, plain: true }); }
+                Ok(false) => {}
+                Err(e) => self.warn = format!("reintento: {e}"),
+            }
+        }
+    }
+
     fn rcpt_flush(&mut self) {
         for (dest, kind, ts) in std::mem::take(&mut self.rq) {
             let ty = if kind == RCPT_READ { proto::receipt_message::Type::Read } else { proto::receipt_message::Type::Delivery };
             let raw = proto::Content { receipt_message: Some(proto::ReceiptMessage { r#type: Some(ty as i32), timestamp: ts }), ..Default::default() }.encode_to_vec();
-            self.outbox.push_back(Out { timer: (0, 0), dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None });
+            self.outbox.push_back(Out { timer: (0, 0), dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None, plain: false });
             self.pstat[5] += 1;
         }
     }
@@ -545,7 +564,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             for (i, t) in [proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration].into_iter().enumerate() {
                 let req = proto::sync_message::Request { r#type: Some(t as i32) };
                 let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
-                self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None });
+                self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None, plain: false });
             }
         }
     }
@@ -715,6 +734,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     /// Encrypt `content` for `dest`'s devices (fetching bundles / retrying on 409 and 410) and PUT it. Returns the server's needsSync.
     fn deliver<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, dest: &str, content: &[u8], ts: u64, skip_own: bool, urgent: bool) -> Result<bool, String> {
+        self.deliver_ex(rng, dest, content, ts, skip_own, urgent, false)
+    }
+
+    /// `plain`: `content` is a serialized `PlaintextContent` (retry request), sent as is to every device.
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_ex<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, dest: &str, content: &[u8], ts: u64, skip_own: bool, urgent: bool, plain: bool) -> Result<bool, String> {
         let skip = skip_own.then_some(self.acct.device_id);
         let local = ProtocolAddress::new(self.acct.aci.clone(), crate::device_id(self.acct.device_id)?);
         let mut devs = send::target_devices(&self.store, dest, skip).map_err(es)?;
@@ -730,7 +755,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 for x in send::target_devices(&self.store, dest, skip).map_err(es)? { if !devs.contains(&x) { devs.push(x); } }
             }
             if !send::missing_sessions(&self.store, dest, &devs).map_err(es)?.is_empty() { return Err("sin sesion con el contacto".into()); }
-            let mut body = send::encrypt(&mut self.store, rng, &local, dest, &devs, content, ts, SystemTime::now()).map_err(es)?;
+            let mut body = match plain { true => send::plaintext_body(&self.store, dest, &devs, content, ts), false => send::encrypt(&mut self.store, rng, &local, dest, &devs, content, ts, SystemTime::now()) }.map_err(es)?;
             body.urgent = urgent;
             let (st, resp) = self.request("PUT", &send::put_path(dest), Some(&body.to_json()))?;
             let o = send::parse_outcome(st, &resp);
@@ -767,7 +792,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         if let Some(raw) = &o.raw {
             let own = o.dest == self.acct.aci;
-            self.deliver(rng, &o.dest, raw, o.ts, own, o.urgent)?;
+            self.deliver_ex(rng, &o.dest, raw, o.ts, own, o.urgent, o.plain)?;
             return Ok(());
         }
         if o.dest == own {
@@ -823,6 +848,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if !self.busy && self.up {
             if let Some(f) = self.replay_q.pop_front() { self.handle_ex(rng, &f, &mut n, true); }
         }
+        if !self.busy { self.retry_flush(); }
         if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }
         if self.bg.is_some() { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
         if self.probe_pending {

@@ -8,7 +8,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use libsignal_protocol::{
-    group_decrypt, message_decrypt_prekey, message_decrypt_signal, process_sender_key_distribution_message, SenderKeyDistributionMessage, sealed_sender_decrypt_to_usmc, CiphertextMessageType, PreKeySignalMessage,
+    group_decrypt, DecryptionErrorMessage, PlaintextContent, message_decrypt_prekey, message_decrypt_signal, process_sender_key_distribution_message, SenderKeyDistributionMessage, sealed_sender_decrypt_to_usmc, CiphertextMessageType, PreKeySignalMessage,
     ProtocolAddress, PublicKey, ServiceId, SignalMessage, SignalProtocolError, Timestamp,
 };
 use prost::Message as _;
@@ -87,7 +87,12 @@ pub struct Handled {
     pub number: Option<(String, String)>,
     /// A contact's identity key differs from the approved one (recorded before the ack; the message itself was accepted and stored).
     pub key_changed: bool,
+    /// A group frame we hold for lack of a sender key: the retry request (a serialized `PlaintextContent` carrying a
+    /// `DecryptionErrorMessage`) to send to the original sender's device. docs/retry-requests.md.
+    pub retry: Option<Retry>,
 }
+
+pub struct Retry { pub to: String, pub device: u32, pub ts: u64, pub content: Vec<u8> }
 
 /// Cheap look at a websocket frame: (request id, envelope server guid) of a pushed message. No decryption.
 pub fn peek_guid(frame: &[u8]) -> Option<(u64, String)> {
@@ -132,7 +137,7 @@ const CLOCK_OFF: &str = "sender certificate expired by the local clock";
 
 /// Decrypt one envelope. `Ok(None)` = not for us / nothing to decrypt.
 fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
-    store: &mut Store<S>, ctx: &Ctx, env: &Envelope, rng: &mut R,
+    store: &mut Store<S>, ctx: &Ctx, env: &Envelope, rng: &mut R, orig: &mut Option<(String, u32, Vec<u8>)>,
 ) -> Result<Result<(String, u32, Vec<u8>, Option<String>), &'static str>, SignalProtocolError> {
     let local = ProtocolAddress::new(ctx.aci.to_string(), crate::device_id(ctx.device_id).map_err(SignalProtocolError::InvalidArgument)?);
     let content = env.content.as_deref().unwrap_or_default();
@@ -178,7 +183,7 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
                     let m = PreKeySignalMessage::try_from(usmc.contents()?)?;
                     block_on(message_decrypt_prekey(&m, &a, &local, &mut store.session, &mut store.identity, &mut store.pre_key, &store.signed, &mut store.kyber, rng))?.plaintext
                 }
-                CiphertextMessageType::SenderKey => block_on(group_decrypt(usmc.contents()?, &mut store.sender, &a))?,
+                CiphertextMessageType::SenderKey => { *orig = Some((a.name().to_string(), u32::from(dev), usmc.contents()?.to_vec())); block_on(group_decrypt(usmc.contents()?, &mut store.sender, &a))? }
                 _ => return Ok(Err("sealed sender: unsupported inner type (plaintext)")),
             };
             (a, p)
@@ -323,11 +328,11 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
 ) -> Result<Handled, Error> {
     let m = WebSocketMessage::decode(frame).map_err(|_| Error::Protobuf)?;
     if let Some(r) = m.response.filter(|_| m.r#type == Some(web_socket_message::Type::Response as i32)) {
-        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false, number: None, key_changed: false });
+        return Ok(Handled { event: Event::Response { id: r.id.unwrap_or(0), status: r.status.unwrap_or(0), body: r.body.unwrap_or_default() }, response: None, key: None, skdm: false, number: None, key_changed: false, retry: None });
     }
     let req = m.request.ok_or(Error::BadMessage("websocket frame without request"))?;
     let id = req.id.unwrap_or(0);
-    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false, number: None, key_changed: false });
+    let done = |event| Ok(Handled { event, response: Some(ack(id, 200)), key: None, skdm: false, number: None, key_changed: false, retry: None });
     match (req.verb.as_deref(), req.path.as_deref()) {
         (Some("PUT"), Some("/api/v1/queue/empty")) => return done(Event::QueueEmpty),
         (Some("PUT"), Some("/api/v1/message")) => {}
@@ -337,20 +342,29 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
     if let Some(d) = svc(&env.destination_service_id, &env.destination_service_id_binary) {
         if aci_str(&d).as_deref() != Some(ctx.aci) { return done(Event::Ignored("not addressed to our ACI")); }
     }
-    match decrypt(store, ctx, &env, rng) {
+    let mut orig = None;
+    match decrypt(store, ctx, &env, rng, &mut orig) {
         Err(e) if is_storage_error(&e) => Err(Error::Io(e.to_string())),
         // Signal's own clients ack everything and send a retry request; we cannot send one, so a group message we have no key for
         // is NOT acked: the server keeps it and redelivers on the next connection, when the distribution message may have arrived.
         // After MAX_DEFERRALS deliveries AND MAX_DEFER_AGE_S since the first (so reconnect flaps never lose it) we ack and drop it.
         Err(SignalProtocolError::NoSenderKeyState { .. }) => {
-            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }); }
+            if ctx.replay { return Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false, retry: None }); }
             let guid: String = env.server_guid.clone().filter(|g| !g.is_empty()).unwrap_or_else(|| format!("{}-{}", env.source_service_id.as_deref().unwrap_or("x"), env.client_timestamp.unwrap_or(0)));
             let now_s = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let (n, age) = crate::group::defer_bump(&store.shared(), &guid, now_s).map_err(|e| Error::Io(e.to_string()))?;
             if n >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S { done(Event::SenderKey("no key for a group message after 3 deliveries over hours: acked and dropped")) }
-            else { Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false }) }
+            else {
+                // what an official client would answer: a DecryptionErrorMessage for the original (no ratchet key: it is a sender key message)
+                let retry = orig.filter(|(who, ..)| *who != ctx.aci).and_then(|(to, device, bytes)| {
+                    let ts = env.client_timestamp.filter(|t| *t > 0)?;
+                    let m = DecryptionErrorMessage::for_original(&bytes, CiphertextMessageType::SenderKey, Timestamp::from_epoch_millis(ts), device).ok()?;
+                    Some(Retry { to, device, ts, content: PlaintextContent::from(m).serialized().to_vec() })
+                });
+                Ok(Handled { event: Event::SenderKeyHeld, response: None, key: None, skdm: false, number: None, key_changed: false, retry })
+            }
         }
-        Err(SignalProtocolError::InvalidSealedSenderMessage(m)) if m == CLOCK_OFF => Ok(Handled { event: Event::ClockOff, response: None, key: None, skdm: false, number: None, key_changed: false }),
+        Err(SignalProtocolError::InvalidSealedSenderMessage(m)) if m == CLOCK_OFF => Ok(Handled { event: Event::ClockOff, response: None, key: None, skdm: false, number: None, key_changed: false, retry: None }),
         Err(e) => done(Event::Undecryptable(e.to_string())),
         Ok(Err(why)) => done(Event::Ignored(why)),
         Ok(Ok((sender, dev, plain, number))) => {
