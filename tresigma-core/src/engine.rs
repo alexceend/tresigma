@@ -104,7 +104,11 @@ pub fn redact_diag(s: &str) -> String {
 }
 
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
-enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>) }
+enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>), /** group title download: thread, master key */ Gt(String, [u8; 32]) }
+/// Group-title work that is split in ticks (each piece is one bounded step, see gtitle.rs): verify the day credential / open the storage connection.
+enum GtJob { Recv(u64, Vec<u8>), Open(String, [u8; 32], Vec<u8>) }
+/// Quiet time after the last touch before group-title crypto may run, and the gap between two of its steps.
+const GT_QUIET: Duration = Duration::from_secs(4);
 /// Retry requests sent per run (Signal-Android also caps them per recipient).
 const MAX_RETRY_REQ: u8 = 5;
 const MAX_HELD: usize = 16;
@@ -213,6 +217,23 @@ pub struct Engine<S: Storage, N: Net> {
     sweep_at: usize,
     next_sweep: Instant,
     expired: Vec<(String, u64, Option<Vec<u8>>)>,
+    /// Group titles: decrypted titles by thread (what the UI reads, no store access per frame), the groups still to fetch, the ones already
+    /// tried this session (a failure is retried next session, never in a loop), the step in flight, the day credential and diagnostics.
+    titles: std::collections::HashMap<String, String>,
+    gt_todo: VecDeque<String>,
+    gt_tried: std::collections::HashSet<String>,
+    gt_job: Option<GtJob>,
+    gt_cred: Option<(u64, Vec<u8>)>,
+    gt_params: Option<zkgroup::ServerPublicParams>,
+    gt_pni: Option<String>,
+    gt_dead: bool,
+    gt_next: Instant,
+    /// Minimum gap between two group-title steps.
+    pub gt_gap: Duration,
+    gt_ev: String,
+    gt_ms: [u32; 3], // last credential verification / presentation / whole download+decode (ms), diagnostics only
+    synced: bool,    // the server said "queue empty" on this connection: the initial backlog is through
+    busy_at: Instant,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
 
@@ -228,14 +249,22 @@ impl<S: Storage, N: Net> Engine<S, N> {
             // our own key from the link: seed it (the record may already hold a newer one learned from a sync transcript)
             if prof.update(&acct.aci, |c| if c.key.is_none() { c.key = Some(k); }).unwrap_or(false) { prof_todo.push_back(acct.aci.clone()); }
         }
-        Engine {
+        let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
+        };
+        for (t, r) in crate::gtitle::all(&e.store.shared()) {
+            if !r.title.is_empty() { e.titles.insert(t.clone(), r.title.clone()); }
+            if r.wants_fetch() { e.gt_todo.push_back(t); }
         }
+        e
     }
+
+    /// The real title of group thread `g-...` once known (decrypted from the Groups v2 server), else None (the UI shows "Grupo xxxx").
+    pub fn group_title(&self, thread: &str) -> Option<&str> { self.titles.get(thread).map(String::as_str) }
 
     pub fn status_text(&self) -> &'static str {
         if self.clock_bad { "Reloj de la consola incorrecto" }
@@ -251,7 +280,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} clock={} gt={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }, format!("titles={} todo={} tried={} cred={} dead={} ms={:?} {}", self.titles.len(), self.gt_todo.len(), self.gt_tried.len(), self.gt_cred.is_some(), self.gt_dead, self.gt_ms, self.gt_ev)) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -289,6 +318,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         match self.bg.take() {
             Some(Bg::Av(a, _)) | Some(Bg::AvDec(a, ..)) => self.av_todo.push_front(a),
             Some(Bg::Ct(p)) | Some(Bg::CtDec(p, _)) => self.ct_todo = Some(p),
+            Some(Bg::Gt(t, _)) => { self.gt_tried.remove(&t); self.gt_todo.push_front(t); }
             None => {}
         }
         if self.dl.take().is_some() { self.net.dl_close(); }
@@ -420,6 +450,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                         n.push(Notice::Changed); self.unseen += 1; if self.unseen >= 10 { self.want_keys = true; self.unseen = 0; }
                         // in a group the delivery receipt goes to the member who wrote it, never to the group thread
                         let peer = if crate::group::is_group(&thread) { sender.clone() } else { thread.clone() };
+                        if crate::group::is_group(&thread) { self.gt_consider(&thread); }
                         self.name_from_contacts(&peer);
                         if !message.outgoing && self.rcpt_delivery && !self.quiet && self.rcpt_allowed(&peer) { self.rcpt_queue(&peer, RCPT_DELIVERY, message.ts); }
                     }
@@ -428,7 +459,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::Config { .. } => self.refresh_rcpt(),
                     Event::Timer { .. } => n.push(Notice::Changed),
                     Event::ContactsBlob { ptr } => if !self.quiet { self.ct_todo = attach::parse(&ptr); },
-                    Event::QueueEmpty => { self.want_keys = true; if !self.quiet { self.request_contacts(); } }
+                    Event::QueueEmpty => { self.want_keys = true; self.synced = true; if !self.quiet { self.request_contacts(); } }
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -606,6 +637,14 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 Ok(Dl::Done(b)) => self.bg = Some(Bg::AvDec(aci, key, b)),
                 Err(e) => { self.last_ev = format!("avatar: {e}"); self.av_fail(&aci); }
             },
+            Bg::Gt(t, mk) => match self.dl_step(0) {
+                Ok(Dl::Progress(..)) => self.bg = Some(Bg::Gt(t, mk)),
+                Ok(Dl::Done(b)) => self.gt_done(&t, &mk, &b, n),
+                // 403: no longer a member; 404: gone. Remembered until a message announces a newer revision.
+                Err(e) if e.contains(" 403") || e.contains(" 404") => { self.gt_ev = format!("refused {}", if e.contains(" 403") { 403 } else { 404 }); if let Some(mut r) = crate::gtitle::load(&self.store.shared(), &t) { r.state = 2; r.got = r.seen; let _ = crate::gtitle::save(&self.store.shared(), &t, &r); } }
+                Err(e) if e.contains(" 401") => { self.gt_ev = "storage 401: credential dropped".into(); self.gt_cred = None; let _ = self.store.shared().borrow_mut().remove("gcred"); }
+                Err(e) => self.gt_ev = format!("download: {}", e.chars().take(40).collect::<String>()),
+            },
             Bg::Ct(p) => match self.dl_step(0) {
                 Ok(Dl::Progress(..)) => self.bg = Some(Bg::Ct(p)),
                 Ok(Dl::Done(b)) => self.bg = Some(Bg::CtDec(p, b)),
@@ -714,6 +753,95 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
     }
 
+    /// A group message announced `thread`: queue its title unless we have it at that revision or already tried this session.
+    pub fn gt_consider(&mut self, thread: &str) {
+        if self.gt_tried.contains(thread) || self.gt_todo.iter().any(|t| t == thread) { return; }
+        if crate::gtitle::load(&self.store.shared(), thread).is_some_and(|r| r.wants_fetch()) { self.gt_todo.push_back(thread.into()); }
+    }
+
+    /// Nothing else wants the CPU or the sockets: initial backlog through, no touch for `GT_QUIET`, no other background job, outbox empty.
+    fn gt_idle(&self) -> bool {
+        self.up && self.synced && !self.clock_bad && !self.gt_dead && Instant::now() >= self.gt_next && self.busy_at.elapsed() >= GT_QUIET
+            && self.bg.is_none() && self.dl.is_none() && (self.gt_job.is_some() || !self.gt_todo.is_empty())
+            && self.outbox.is_empty() && self.backlog.is_empty() && self.replay_q.is_empty() && self.rq.is_empty() && self.av_todo.is_empty() && self.ct_todo.is_none() && self.prof_todo.is_empty()
+    }
+
+    fn gt_fail(&mut self, why: &str) { self.gt_ev = why.chars().take(60).collect(); }
+
+    /// ONE bounded piece of group-title work (see gtitle.rs). Returns whether something visible changed.
+    fn gt_step<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R) -> bool {
+        self.gt_next = Instant::now() + self.gt_gap;
+        let now_s = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let t0 = Instant::now();
+        let ms = |t: Instant| t.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        match self.gt_job.take() {
+            Some(GtJob::Recv(day, resp)) => {
+                // the PNI the server just told us (it issued the credential for it), our linked one as fallback
+                let pni = self.gt_pni.clone().filter(|p| !p.is_empty()).unwrap_or_else(|| self.acct.pni.clone());
+                let r = self.gt_params().and_then(|p| crate::gtitle::receive(&p, &self.acct.aci, &pni, day, &resp));
+                self.gt_ms[0] = ms(t0);
+                match r {
+                    Ok(c) => { let mut b = day.to_be_bytes().to_vec(); b.extend(&c); let _ = crate::store::put(&self.store.shared(), "gcred", &b); self.gt_cred = Some((day, c)); self.gt_ev = "credential ok".into(); }
+                    Err(e) => { self.gt_dead = true; self.gt_fail(&format!("credential: {e}")); }
+                }
+                return false;
+            }
+            Some(GtJob::Open(t, mk, req)) => {
+                if self.net.dl_open(crate::gtitle::HOST, &req).is_ok() {
+                    self.dl = Some(attach::Http::new(crate::gtitle::MAX_BODY)); self.dl_t = Instant::now(); self.bg = Some(Bg::Gt(t, mk));
+                } else { self.gt_fail("connect to storage failed"); }
+                return false;
+            }
+            None => {}
+        }
+        let Some(thread) = self.gt_todo.front().cloned() else { return false };
+        if self.gt_cred.is_none() {
+            self.gt_cred = crate::store::get(&self.store.shared(), "gcred").ok().flatten().and_then(|b| Some((u64::from_be_bytes(b.get(..8)?.try_into().ok()?), b.get(8..)?.to_vec())));
+        }
+        if !self.gt_cred.as_ref().is_some_and(|(d, _)| crate::gtitle::cred_usable(*d, now_s)) {
+            let day = crate::gtitle::day_of(now_s);
+            match self.request("GET", &crate::gtitle::cred_path(day), None) {
+                Ok((200, b)) => match crate::gtitle::parse_credentials(&b, day) {
+                    Ok((resp, pni)) => { self.gt_pni = pni; self.gt_job = Some(GtJob::Recv(day, resp)); }
+                    Err(e) => { self.gt_dead = true; self.gt_fail(&e); }
+                },
+                Ok((st, _)) => { self.gt_dead = true; self.gt_fail(&format!("credentials: HTTP {st}")); }
+                Err(e) => { self.gt_dead = true; self.gt_fail(&format!("credentials: {e}")); }
+            }
+            return false;
+        }
+        self.gt_todo.pop_front();
+        self.gt_tried.insert(thread.clone());
+        let (Some(rec), Some((_, cred))) = (crate::gtitle::load(&self.store.shared(), &thread), self.gt_cred.clone()) else { return false };
+        let mut rnd = [0u8; 32];
+        rng.fill_bytes(&mut rnd);
+        match self.gt_params().and_then(|p| crate::gtitle::authorization(&p, &cred, &rec.mk, rnd)) {
+            Ok(auth) => { self.gt_ms[1] = ms(t0); self.gt_job = Some(GtJob::Open(thread, rec.mk, crate::gtitle::request(&auth))); }
+            Err(e) => self.gt_fail(&e),
+        }
+        false
+    }
+    fn gt_params(&mut self) -> Result<zkgroup::ServerPublicParams, String> {
+        if self.gt_params.is_none() { self.gt_params = Some(crate::gtitle::server_params()?); }
+        self.gt_params.clone().ok_or_else(|| "params".to_string())
+    }
+    /// The storage answer arrived: decrypt, sanitise, cache (record + in-memory map).
+    fn gt_done(&mut self, thread: &str, mk: &[u8; 32], body: &[u8], n: &mut Vec<Notice>) {
+        let t0 = Instant::now();
+        match crate::gtitle::parse_group(body, mk) {
+            Ok((title, ver)) => {
+                let mut r = crate::gtitle::load(&self.store.shared(), thread).unwrap_or(crate::gtitle::Rec { mk: *mk, ..Default::default() });
+                r.state = 1; r.got = ver; r.seen = r.seen.min(ver); r.title = title.clone(); // the server is authoritative: a message claiming a higher revision does not make us loop
+                self.gt_tried.remove(thread); // success: a later, newer revision may fetch again
+                if let Err(e) = crate::gtitle::save(&self.store.shared(), thread, &r) { self.warn = format!("grupo: {e}"); return; }
+                self.gt_ev = format!("title ok rev={ver} len={}", title.chars().count());
+                if !title.is_empty() && self.titles.insert(thread.to_string(), title.clone()) != Some(title) { n.push(Notice::Changed); }
+            }
+            Err(e) => self.gt_fail(&e),
+        }
+        self.gt_ms[2] = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    }
+
     fn keys<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R) -> Result<(), String> {
         if self.key_chunks == 0 {
             let (st, body) = self.request("GET", prekeys::STATUS_PATH, None)?;
@@ -810,6 +938,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     pub fn tick<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, poll_ms: i32) -> Vec<Notice> {
         let mut n = vec![];
         let now = Instant::now();
+        if self.busy { self.busy_at = now; }
         if now >= self.next_sweep {
             self.next_sweep = now + Duration::from_secs(20);
             if self.sweep_expired(now_ms(), 3) > 0 { n.push(Notice::Changed); }
@@ -822,7 +951,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             let cr = self.net.connect();
             self.lap(0, tc);
             match cr {
-                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; }
+                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
@@ -878,7 +1007,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     n.push(Notice::Changed);
                 }
             }
-        } else if !self.quiet && !self.busy && Instant::now() >= self.prof_next && self.prof_step() { n.push(Notice::Changed); }
+        } else if !self.quiet && !self.busy && Instant::now() >= self.prof_next {
+            if !(self.prof_scanned && self.prof_todo.is_empty()) { if self.prof_step() { n.push(Notice::Changed); } }
+            else if self.gt_idle() && self.gt_step(rng) { n.push(Notice::Changed); }
+        }
         n
     }
 }

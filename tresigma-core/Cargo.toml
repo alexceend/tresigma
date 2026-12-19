@@ -9,6 +9,9 @@ libsignal-protocol = { path = "../vendor/libsignal/rust/protocol" }
 # AES-256-GCM (profile name/avatar cipher) and the zkgroup profile-key-version hash (Sho/HMAC-SHA256), straight from libsignal.
 signal-crypto = { path = "../vendor/libsignal/rust/crypto" }
 poksho = { path = "../vendor/libsignal/rust/poksho" }
+# Groups v2 title: auth-credential receive + presentation + blob decrypt (docs/group-titles.md)
+zkgroup = { path = "../vendor/libsignal/rust/zkgroup" }
+libsignal-core = { path = "../vendor/libsignal/rust/core" }
 aes = "0.9"
 cbc = "0.2"
 ctr = "0.10"

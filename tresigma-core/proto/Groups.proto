@@ -1,0 +1,23 @@
+// Subset of Signal's Groups.proto (storage service), only what the group title needs. Field numbers copied from
+// https://github.com/signalapp/Signal-Android/blob/main/lib/libsignal-service/src/main/protowire/Groups.proto
+// Everything else (members, group_send_endorsements_response, ...) is deliberately NOT declared: prost skips unknown fields,
+// so the endorsement blob (zkgroup code that spawns a rayon pool) is never parsed.
+syntax = "proto3";
+package signal;
+
+message GroupResponse {
+  Group group = 1;
+}
+
+message Group {
+  bytes publicKey = 1;
+  bytes title = 2;
+  string avatarUrl = 3;
+  uint32 version = 6;
+}
+
+message GroupAttributeBlob {
+  oneof content {
+    string title = 1;
+  }
+}
