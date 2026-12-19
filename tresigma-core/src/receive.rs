@@ -89,6 +89,14 @@ pub struct Handled {
     pub key_changed: bool,
 }
 
+/// Cheap look at a websocket frame: (request id, envelope server guid) of a pushed message. No decryption.
+pub fn peek_guid(frame: &[u8]) -> Option<(u64, String)> {
+    let req = WebSocketMessage::decode(frame).ok()?.request?;
+    if (req.verb.as_deref(), req.path.as_deref()) != (Some("PUT"), Some("/api/v1/message")) { return None; }
+    let env = Envelope::decode(req.body.as_deref()?).ok()?;
+    Some((req.id.unwrap_or(0), env.server_guid.filter(|g| !g.is_empty())?))
+}
+
 pub fn ack(id: u64, status: u32) -> Vec<u8> {
     WebSocketMessage {
         r#type: Some(web_socket_message::Type::Response as i32),

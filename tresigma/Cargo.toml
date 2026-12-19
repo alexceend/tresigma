@@ -41,5 +41,63 @@ lto = true
 overflow-checks = false # explicit: symphonia isomp4 can overflow on crafted input, wrapping is harmless
 panic = "abort" # a panic is a crash either way on 3DS; abort drops the unwinding tables and never runs code in a corrupt state
 
+# The ARM11 spends seconds per sealed-sender decrypt: only the crypto and the image decoders are built for speed (opt-level 3), everything else stays "s".
+[profile.release.package.curve25519-dalek]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.hmac]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.aes-gcm-siv]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.libcrux-ml-kem]
+opt-level = 3
+
+[profile.release.package.libcrux-sha3]
+opt-level = 3
+
+[profile.release.package.libcrux-hacl-rs]
+opt-level = 3
+
+[profile.release.package.libcrux-sha2]
+opt-level = 3
+
+[profile.release.package.libcrux-hmac]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.blake2]
+opt-level = 3
+
+[profile.release.package.jpeg-decoder]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.libsignal-protocol]
+opt-level = 3
+
+[profile.release.package.signal-crypto]
+opt-level = 3
+
 [package.metadata.cargo-3ds]
 icon = "icon.png"

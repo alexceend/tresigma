@@ -81,6 +81,20 @@ mod simdemo {
             let ok = tresigma_core::crypt::derive(b"calibration", &[7u8; 16], tresigma_core::crypt::KdfParams { m_kib: m, t }).is_ok();
             log(&format!("argon2id m={m}KiB t={t} ok={ok}: {} ms guest", t0.elapsed().as_millis()));
         }
+        {
+            // crypto hot-path timing in guest time (the opt-level experiment): X25519 agreements, an AEAD-ish pass, SHA-256 over 1 MiB
+            use libsignal_protocol::KeyPair;
+            use rand_core::TryRngCore; let mut rng = rand::rngs::OsRng.unwrap_err();
+            let (a, b) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
+            let t0 = std::time::Instant::now();
+            let mut acc = 0u8;
+            for _ in 0..30 { acc ^= a.private_key.calculate_agreement(&b.public_key).unwrap()[0]; }
+            log(&format!("bench x25519 agreement x30: {} ms guest ({acc})", t0.elapsed().as_millis()));
+            let t0 = std::time::Instant::now();
+            let sig = (0..10).map(|_| a.calculate_signature(&[7u8; 64], &mut rng).unwrap()).last().unwrap();
+            let ok = (0..10).all(|_| a.public_key.verify_signature(&[7u8; 64], &sig));
+            log(&format!("bench xeddsa sign+verify x10: {} ms guest ({ok})", t0.elapsed().as_millis()));
+        }
         let mut pw_t0 = std::time::Instant::now();
         let mut n_msgs = 0;
         // passphrase keys: "qwertyuiop" and the wrong one "asdfghjkl" (key centres of the touch keyboard); Enter = (280, 219)

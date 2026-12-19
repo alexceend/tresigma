@@ -598,7 +598,7 @@ impl Backend for RealBackend {
                 // at most one diag line per 2 s: a FAT open+append per received frame was itself a stall
                 if self.last_diag_at.elapsed() >= Duration::from_secs(2) {
                     let d = format!("{} | {}", e.diag(), self.media.diag());
-                    if d != self.last_diag { diag_log(self.dir, &format!("{d} | {}", slow_take())); self.last_diag = d; }
+                    if d != self.last_diag { diag_log(self.dir, &format!("{d} | {} {}", slow_take(), e.take_slow())); self.last_diag = d; }
                     self.last_diag_at = Instant::now();
                 }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick

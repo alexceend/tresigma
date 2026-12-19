@@ -1407,6 +1407,27 @@ mod tests {
         assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag());
     }
 
+    /// A frame that lacks its sender key is unsealed once; its redeliveries (reconnects) cost no decrypt and are not acked,
+    /// and it still opens after the distribution message arrives.
+    #[test]
+    fn redelivered_held_frames_are_not_unsealed_again() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        e.net.push_group_chat(Duration::ZERO, true); // out: skdm_bob, bob_msg, carla_msg, skdm_carla, phone
+        let (carla_msg, skdm_carla) = (e.net.out.remove(2).unwrap(), e.net.out.remove(2).unwrap());
+        e.net.out.clear();
+        e.net.out.push_back(carla_msg.clone());
+        let t0 = Instant::now();
+        while !e.diag().contains("group=[0, 0, 1]") { assert!(t0.elapsed() < Duration::from_secs(5), "{}", e.diag()); e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(5)); }
+        let (base, acks) = (e.unseals, e.net.acks.len());
+        for _ in 0..3 { e.net.out.push_back((Instant::now(), carla_msg.1.clone())); } // three redeliveries
+        for _ in 0..30 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
+        assert_eq!(e.unseals, base, "no extra unseal: {}", e.diag());
+        assert_eq!(e.net.acks.len(), acks, "not acked");
+        e.net.out.push_back((Instant::now(), skdm_carla.1));
+        run_until(&mut e, &mut rng, |e| group_rows(e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
+    }
+
     /// The console clock is a day ahead: sealed-sender certificates look expired. Not acked, flagged in the status line and diag.
     #[test]
     fn expired_by_local_clock_is_not_acked_and_is_flagged() {

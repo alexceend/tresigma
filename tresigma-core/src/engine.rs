@@ -198,6 +198,11 @@ pub struct Engine<S: Storage, N: Net> {
     held: Vec<Vec<u8>>,
     gstat: [u32; 3], // group msgs stored, sender keys stored, frames held for lack of a key (diagnostics only)
     replay_held: bool,
+    /// Server guids of group frames we already unsealed and found no sender key for: a redelivery is not unsealed again (about 3 s each on the ARM11).
+    held_guids: std::collections::HashSet<String>,
+    pub unseals: u32,
+    /// Slowest connect / frame handling / blocking request (ms) since `take_slow`: where a frozen tick went.
+    slow: [u32; 3],
     replay_q: VecDeque<Vec<u8>>, // held frames waiting to be retried, one per tick (each retry is a full sealed-sender decrypt: seconds on the ARM11)
     /// Expiry sweep: round-robin cursor over the threads, when the next one is due, and what was deleted since the app last asked.
     sweep_at: usize,
@@ -220,7 +225,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -237,9 +242,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// Messages still waiting to be sent (tests, UI "sending" state).
+    pub fn take_slow(&mut self) -> String { let t = std::mem::take(&mut self.slow); format!("conn={} frame={} req={}", t[0], t[1], t[2]) }
+    fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} clock={}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -300,7 +307,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         self.net.close();
         // frames of the dead socket: their request ids mean nothing on the next one (an ack would hit another message); the server redelivers
         self.held.clear();
-        self.replay_q.clear();
+        self.replay_q.clear(); // held_guids survive on purpose: the redelivery after reconnect is what they are for
         self.backlog.clear();
         self.fails += 1;
         self.last_err = why;
@@ -309,6 +316,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     /// One REST request over the socket; frames that are not its response are kept for `tick`.
     fn request(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+        let t0 = Instant::now();
+        let r = self.request_inner(verb, path, body);
+        self.lap(2, t0);
+        r
+    }
+    fn request_inner(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
         if !self.up { return Err("sin conexion".into()); }
         self.next_id += 1;
         let id = self.next_id;
@@ -342,6 +355,30 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) { self.handle_ex(rng, f, n, false) }
 
     fn handle_ex<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>, replay: bool) {
+        let t0 = Instant::now();
+        self.handle_ex_inner(rng, f, n, replay);
+        self.lap(1, t0);
+    }
+    fn handle_ex_inner<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>, replay: bool) {
+        let peek = if self.held_guids.is_empty() && !replay { None } else { receive::peek_guid(f) };
+        if let (false, Some((id, guid))) = (replay, &peek) {
+            if self.held_guids.contains(guid) {
+                // known to lack its sender key: count the delivery (the age/count rule still ends it) but do not pay for another unseal
+                self.stat[0] += 1; self.stat[4] += 1;
+                let now_s = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                match crate::group::defer_bump(&self.store.shared(), guid, now_s) {
+                    Ok((c, age)) if c >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S => {
+                        self.held_guids.remove(guid);
+                        self.last_ev = "senderkey: no key after 3 deliveries over hours: acked and dropped".into();
+                        if let Err(e) = self.net.send(&receive::ack(*id, 200)) { self.drop_conn(e); }
+                    }
+                    Ok(_) => { self.last_ev = "senderkey: still held (not unsealed again)".into(); if self.held.len() < MAX_HELD { self.held.push(f.to_vec()); } }
+                    Err(e) => self.warn = format!("recepcion: {e}"),
+                }
+                return;
+            }
+        }
+        self.unseals += 1;
         let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline, replay };
         self.stat[0] += 1;
         match receive::handle_frame(&mut self.store, &mut self.db, &ctx, rng, f) {
@@ -367,6 +404,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 if let Some((aci, num)) = &h.number { if self.prof.update(aci, |c| if c.number != *num { c.number = num.clone(); }).unwrap_or(false) { n.push(Notice::Changed); } }
                 // a replay that still has no key stays held (an unrelated distribution message must not empty the list)
                 if h.event == Event::SenderKeyHeld && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
+                if h.event == Event::SenderKeyHeld { if let Some((_, g)) = receive::peek_guid(f) { if self.held_guids.len() < 256 { self.held_guids.insert(g); } } }
+                if h.skdm { self.held_guids.clear(); } // a new sender key: every held frame is worth one more try
                 if h.skdm { self.replay_held = true; self.gstat[1] += 1; }
                 if h.event == Event::SenderKeyHeld && !replay { self.gstat[2] += 1; }
                 if matches!(&h.event, Event::Text { thread, new: true, .. } if crate::group::is_group(thread)) { self.gstat[0] += 1; }
@@ -539,6 +578,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     fn bg_step(&mut self, n: &mut Vec<Notice>) {
+        // a download in flight keeps being read whatever the UI does (a starved socket times out); only the CPU-heavy decode waits
+        if self.busy && matches!(self.bg, Some(Bg::AvDec(..) | Bg::CtDec(..))) { return; }
         let Some(job) = self.bg.take() else { return };
         match job {
             Bg::Av(aci, key) => match self.dl_step(0) {
@@ -752,7 +793,10 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if now < self.next_try { return n; }
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
             self.connecting = false;
-            match self.net.connect() {
+            let tc = Instant::now();
+            let cr = self.net.connect();
+            self.lap(0, tc);
+            match cr {
                 Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; }
                 Err(e) => self.drop_conn(e),
             }
@@ -780,7 +824,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if let Some(f) = self.replay_q.pop_front() { self.handle_ex(rng, &f, &mut n, true); }
         }
         if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }
-        if self.bg.is_some() && !self.busy { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
+        if self.bg.is_some() { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
         if self.probe_pending {
             self.probe_pending = false;
             let d = match self.request("GET", "/v1/devices", None) { Ok((st, b)) => format!("devices {st} len={}", b.len()), Err(e) => format!("devices err={e}") };
