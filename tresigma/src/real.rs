@@ -231,6 +231,25 @@ static SLOW: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::Ato
 fn slow(i: usize, t0: Instant) { SLOW[i].fetch_max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed); }
 fn slow_take() -> String { let g = |i: usize| SLOW[i].swap(0, std::sync::atomic::Ordering::Relaxed); format!("slow_ms eng={} media={} list={}", g(0), g(1), g(2)) }
 
+
+/// One-off timing of the crypto hot path on THIS console (file `bench` marks it done): the numbers decide what is worth optimising.
+fn bench_once(dir: &str) {
+    use libsignal_protocol::KeyPair;
+    let mark = format!("{dir}/bench");
+    if std::path::Path::new(&mark).exists() { return; }
+    let _ = std::fs::write(&mark, b"1"); // first: a crash inside must not repeat on every launch
+    let mut rng = OsRng.unwrap_err();
+    let (a, b) = (KeyPair::generate(&mut rng), KeyPair::generate(&mut rng));
+    let t = Instant::now();
+    for _ in 0..4 { let _ = a.private_key.calculate_agreement(&b.public_key); }
+    let dh = t.elapsed().as_millis() / 4;
+    let sig = a.calculate_signature(&[7u8; 64], &mut rng).unwrap();
+    let t = Instant::now();
+    for _ in 0..4 { let _ = a.public_key.verify_signature(&[7u8; 64], &sig); }
+    let ver = t.elapsed().as_millis() / 4;
+    diag_log(dir, &format!("bench x25519_ms={dh} xeddsa_verify_ms={ver}"));
+}
+
 fn diag_log(dir: &str, line: &str) {
     use std::io::Write;
     let path = format!("{dir}/diag.txt");
@@ -330,6 +349,7 @@ impl RealBackend {
             Err(e) => Phase::Dead(format!("account.json no pasa la verificacion ({e})")),
         };
         for (aci, last) in self.db.threads().unwrap_or_default() { self.read.borrow_mut().insert(aci, last.ts); }
+        if matches!(self.phase, Phase::Run(_)) { bench_once(self.dir); }
     }
 
     fn id(&self, aci: &str) -> u32 {

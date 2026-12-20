@@ -207,11 +207,13 @@ pub struct Engine<S: Storage, N: Net> {
     /// Server guids of group frames we already unsealed and found no sender key for: a redelivery is not unsealed again (about 3 s each on the ARM11).
     held_guids: std::collections::HashSet<String>,
     pub unseals: u32,
+    dl_seen: Instant, // last time dl_step looked at the socket: time spent frozen elsewhere is not the server's silence
     /// Retry requests waiting for a quiet moment, and how many this run has sent (cap `MAX_RETRY_REQ`).
     retry_q: Vec<receive::Retry>,
     retry_n: u8,
     /// Slowest connect / frame handling / blocking request (ms) since `take_slow`: where a frozen tick went.
     slow: [u32; 3],
+    slow_path: (u32, String), // slowest blocking request since take_slow: (ms, verb + path without ids)
     replay_q: VecDeque<Vec<u8>>, // held frames waiting to be retried, one per tick (each retry is a full sealed-sender decrypt: seconds on the ARM11)
     /// Expiry sweep: round-robin cursor over the threads, when the next one is due, and what was deleted since the app last asked.
     sweep_at: usize,
@@ -251,7 +253,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -276,7 +278,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     pub fn online(&self) -> bool { self.up }
     /// Messages still waiting to be sent (tests, UI "sending" state).
-    pub fn take_slow(&mut self) -> String { let t = std::mem::take(&mut self.slow); format!("conn={} frame={} req={}", t[0], t[1], t[2]) }
+    pub fn take_slow(&mut self) -> String { let t = std::mem::take(&mut self.slow); { let p = std::mem::take(&mut self.slow_path); format!("conn={} frame={} req={} ({})", t[0], t[1], t[2], p.1) } }
     fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
@@ -296,6 +298,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// Pull what has arrived, for at most ~`budget_ms` of wall time. Errors close the download.
     pub fn dl_step(&mut self, budget_ms: u64) -> Result<Dl, String> {
         let t0 = Instant::now();
+        if self.dl_seen.elapsed() > Duration::from_secs(2) { self.dl_t = t0; } // we were busy (ticks of seconds on the ARM11), not the server silent
+        self.dl_seen = t0;
         loop {
             let r = self.net.dl_read(if t0.elapsed().as_millis() == 0 { 5 } else { 0 });
             let Some(h) = self.dl.as_mut() else { return Err("sin descarga".into()) };
@@ -354,6 +358,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         let t0 = Instant::now();
         let r = self.request_inner(verb, path, body);
         self.lap(2, t0);
+        let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if ms >= self.slow_path.0 { self.slow_path = (ms, format!("{verb} {}", path.split('?').next().unwrap_or(""))); }
         r
     }
     fn request_inner(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {

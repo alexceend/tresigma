@@ -94,6 +94,8 @@ pub struct Handled {
 
 pub struct Retry { pub to: String, pub device: u32, pub ts: u64, pub content: Vec<u8> }
 
+thread_local! { static CERT_OK: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
 /// Cheap look at a websocket frame: (request id, envelope server guid) of a pushed message. No decryption.
 pub fn peek_guid(frame: &[u8]) -> Option<(u64, String)> {
     let req = WebSocketMessage::decode(frame).ok()?.request?;
@@ -167,9 +169,17 @@ fn decrypt<S: Storage, R: rand::Rng + rand::CryptoRng>(
             // message that waited days in the queue) cannot make a valid certificate look expired. Without it we fall back to our clock.
             let local_ms = ctx.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             let (at, by_server) = match env.server_timestamp.filter(|t| *t > 0) { Some(t) => (t, true), None => (local_ms, false) };
-            if !usmc.sender()?.validate_with_trust_roots(ctx.trust_roots, Timestamp::from_epoch_millis(at))? {
-                if !by_server && usmc.sender()?.expiration()?.epoch_millis() <= at { return Err(SignalProtocolError::InvalidSealedSenderMessage(CLOCK_OFF.into())); }
-                return Err(SignalProtocolError::InvalidSealedSenderMessage("trust root validation failed".into()));
+            // The two signature checks (server certificate under the trust roots, sender certificate under the server key) cost about a
+            // second on the ARM11 and a sender reuses one certificate for a day: a certificate that verified once, byte for byte under the
+            // same roots, is not verified again. Only the expiry (cheap) is judged per message.
+            let key: Vec<u8> = [usmc.sender()?.serialized()?.to_vec(), ctx.trust_roots.iter().flat_map(|r| r.serialize().to_vec()).collect()].concat();
+            let known = CERT_OK.with(|c| c.borrow().iter().any(|k| *k == key)) && at <= usmc.sender()?.expiration()?.epoch_millis();
+            if !known {
+                if !usmc.sender()?.validate_with_trust_roots(ctx.trust_roots, Timestamp::from_epoch_millis(at))? {
+                    if !by_server && usmc.sender()?.expiration()?.epoch_millis() <= at { return Err(SignalProtocolError::InvalidSealedSenderMessage(CLOCK_OFF.into())); }
+                    return Err(SignalProtocolError::InvalidSealedSenderMessage("trust root validation failed".into()));
+                }
+                CERT_OK.with(|c| { let mut c = c.borrow_mut(); if c.len() >= 32 { c.remove(0); } c.push(key); });
             }
             let (uuid, dev) = (usmc.sender()?.sender_uuid()?.to_lowercase(), usmc.sender()?.sender_device_id()?);
             if uuid == ctx.aci && u32::from(dev) == ctx.device_id {
