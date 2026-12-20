@@ -259,6 +259,14 @@ impl<B: Backend> App<B> {
         c.sel = Some(match c.sel.and_then(|s| idx.iter().position(|&i| i == s)) { Some(0) | None => *idx.last().unwrap(), Some(k) => idx[k - 1] });
         self.show_sel();
     }
+    /// D-pad left/right: move the selection over EVERY message (Y still jumps between attachments only).
+    fn step_sel(&mut self, back: bool) {
+        let Some(c) = &mut self.chat else { return };
+        if c.msgs.is_empty() { return; }
+        let last = c.msgs.len() - 1;
+        c.sel = Some(match c.sel { None => last, Some(i) => if back { i.saturating_sub(1) } else { (i + 1).min(last) } });
+        self.show_sel();
+    }
     fn show_sel(&mut self) {
         let Some(c) = &mut self.chat else { return };
         let Some(i) = c.sel else { return };
@@ -269,6 +277,10 @@ impl<B: Backend> App<B> {
     fn open_sel(&mut self) {
         let Some(c) = &self.chat else { return };
         let Some(m) = c.sel.and_then(|i| c.msgs.get(i)) else { return };
+        if m.att.is_none() { // a text message: copy it into the draft to edit or resend it
+            if !c.blocked && c.trust != TrustState::Changed && !m.text.is_empty() { self.draft = m.text.clone(); self.typing = true; }
+            return;
+        }
         let (id, ms) = (c.id, m.ms);
         if matches!(self.be.att_status(), AttStatus::Audio { ts, .. } if ts == ms) { self.be.att_toggle(); } else { self.be.att_open(id, ms); }
     }
@@ -413,6 +425,8 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
                 if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
+                if d.contains(KeyPad::DPAD_LEFT) { self.step_sel(true); }
+                if d.contains(KeyPad::DPAD_RIGHT) { self.step_sel(false); }
                 let nv = self.chat.as_ref().is_some_and(|c| c.group); // voice notes are 1:1 only
                 if !nv && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
                 let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
@@ -712,7 +726,7 @@ impl<B: Backend> App<B> {
         let ok = !changed && !blocked && !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, FG), (R_SEC, "Seguridad", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if nv { DIM } else { FG })] {
+        for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, FG), (R_SEC, "Seguridad", FG), (R_ATT, if self.chat.as_ref().and_then(|c| c.sel.and_then(|i| c.msgs.get(i))).is_some_and(|m| m.att.is_none()) { "Copiar X" } else { "Abrir X" }, ad), (R_NXT, "Otro Y  pad < >", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if nv { DIM } else { FG })] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }
