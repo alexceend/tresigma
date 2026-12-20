@@ -146,6 +146,8 @@ pub struct FakeNet {
     pub bob_webp: bool,
     /// Simulated storage service: HTTP status of `GET /v2/groups/` (403 = not a member), never answer it, answer the credential request with a status.
     pub groups_status: u16,
+    /// Group texts that reached a member (receiver ACI, body): one per member and message of a pairwise fan-out.
+    pub member_group: Vec<(String, String)>,
     pub groups_hang: bool,
     hang_now: bool,
     pub cred_status: u16,
@@ -195,7 +197,7 @@ impl FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, carla, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
-            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000, carla_log: vec![], plain_puts: vec![], retry_reqs: vec![], retry_deaf: false, groups_status: 200, groups_hang: false, hang_now: false, cred_status: 200,
+            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000, carla_log: vec![], plain_puts: vec![], retry_reqs: vec![], retry_deaf: false, groups_status: 200, member_group: vec![], groups_hang: false, hang_now: false, cred_status: 200,
         };
         static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
         static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
@@ -544,6 +546,7 @@ impl FakeNet {
             let ctx = Ctx { aci: &p.aci, device_id: p.dev, trust_roots: &[], now: SystemTime::now(), auto_decline: true, replay: false };
             match receive::handle_frame(&mut p.store, &mut p.db, &ctx, rng, &frame) {
                 Ok(h) => match h.event {
+                    Event::Text { thread, message, new: true, .. } if crate::group::is_group(&thread) && aci != self.our_aci => self.member_group.push((aci.to_string(), message.body)),
                     Event::Text { message, new: true, .. } if aci == BOB_ACI => replies.push(message.body),
                     Event::CallLog { call_id, .. } if aci == BOB_ACI => self.bob_calls.push(format!("hangup {call_id}")),
                     Event::Receipt { level, ts, .. } if aci == BOB_ACI => self.bob_rcpts.push((level, ts)),
@@ -628,7 +631,7 @@ impl FakeNet {
             Some(id) if id != gp.get_group_identifier() || self.groups_status != 200 => status(if self.groups_status == 404 { "404 Not Found" } else { "403 Forbidden" }),
             Some(_) => {
                 let blob = crate::groups_pb::GroupAttributeBlob { content: Some(crate::groups_pb::group_attribute_blob::Content::Title(SIM_GROUP_TITLE.into())) }.encode_to_vec();
-                let g = crate::groups_pb::GroupResponse { group: Some(crate::groups_pb::Group { title: gp.encrypt_blob_with_padding([9; 32], &blob, 0), version: 3, ..Default::default() }) }.encode_to_vec();
+                let g = crate::groups_pb::GroupResponse { group: Some(crate::groups_pb::Group { title: gp.encrypt_blob_with_padding([9; 32], &blob, 0), version: 3, members: [BOB_ACI, CARLA_ACI, self.our_aci.as_str()].iter().map(|a| crate::groups_pb::Member { user_id: zkgroup::serialize(&gp.encrypt_service_id(libsignal_core::Aci::from(uuid::Uuid::parse_str(a).unwrap()).into())) }).collect(), ..Default::default() }) }.encode_to_vec();
                 // the real answer also carries group_send_endorsements_response (field 2): the engine must not care
                 let mut g = g; g.extend([0x12, 4, 1, 2, 3, 4]);
                 format!("HTTP/1.0 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n", g.len()).into_bytes().into_iter().chain(g).collect()
@@ -1875,5 +1878,45 @@ mod tests {
         e.busy = false;
         for _ in 0..5 { e.tick(&mut rng, 0); }
         assert_eq!(storage_gets(&e), 0, "quiet period after the last touch");
+    }
+
+    /// Group sending, pairwise fan-out: refused until the member list is known; then one envelope per member (not us), the message appears once,
+    /// our phone gets one transcript with the group context; a member that fails is retried alone without a second copy.
+    #[test]
+    fn group_text_fans_out_once_and_retries_failed_members() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        assert_eq!(e.group_send_check(&gthread()), Err(crate::gtitle::MEMBERS_UNKNOWN.to_string()));
+        run_until(&mut e, &mut rng, |e| e.group_title(&gthread()).is_some());
+        assert_eq!(e.group_send_check(&gthread()), Ok(()));
+        let (_, big, m) = crate::gtitle::load_members(&e.store.shared(), &gthread()).unwrap();
+        assert!(!big && m == [BOB_ACI, CARLA_ACI, e.acct.aci.as_str()], "{m:?}");
+        let before = bodies(&e, &gthread()).len();
+        let own_put = format!("PUT /v1/messages/{}", e.acct.aci);
+        let puts0 = e.net.log.iter().filter(|l| **l == own_put).count();
+        e.net.force.push_back((500, vec![])); // the first member's PUT fails once
+        e.enqueue(&gthread(), "hola a todos", e.net.t0 + 100_000);
+        run_until(&mut e, &mut rng, |e| e.net.member_group.len() == 2 && e.outbox_len() == 0);
+        let mut got = e.net.member_group.clone();
+        got.sort();
+        assert_eq!(got, [(BOB_ACI.to_string(), "hola a todos".to_string()), (CARLA_ACI.to_string(), "hola a todos".to_string())], "{:?}", e.net.log);
+        assert_eq!(bodies(&e, &gthread()).len(), before + 1, "shown once");
+        assert_eq!(e.net.log.iter().filter(|l| **l == own_put).count() - puts0, 1, "one transcript for our phone");
+        for _ in 0..40 { e.tick(&mut rng, 0); }
+        assert_eq!(e.net.member_group.len(), 2, "no duplicates after the retry");
+    }
+
+    /// Nobody accepts: nothing is stored and the user is told.
+    #[test]
+    fn group_text_total_failure_is_reported_not_stored() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = titled_engine(&mut rng);
+        run_until(&mut e, &mut rng, |e| e.group_title(&gthread()).is_some());
+        let before = bodies(&e, &gthread()).len();
+        for _ in 0..2 { e.net.force.push_back((500, vec![])); }
+        e.enqueue(&gthread(), "nadie", e.net.t0 + 100_000);
+        let n = run_until(&mut e, &mut rng, |e| e.outbox_len() == 0 && e.net.force.is_empty());
+        assert!(n.iter().any(|x| matches!(x, Notice::Failed(..))), "{n:?}");
+        assert_eq!(bodies(&e, &gthread()).len(), before);
     }
 }

@@ -56,6 +56,19 @@ pub fn sync_sent_content_t(dest_aci: &str, body: &str, ts: u64, t: Timer) -> Vec
     Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
 }
 
+/// Group text as an ordinary 1:1 message carrying `GroupContextV2` (pairwise fan-out, no sender keys): `Content{DataMessage{body, groupV2}}`.
+fn group_data(body: &str, ts: u64, t: Timer, mk: &[u8; 32], rev: u32) -> DataMessage {
+    with_timer(DataMessage { body: Some(body.into()), timestamp: Some(ts), group_v2: Some(crate::proto::GroupContextV2 { master_key: Some(mk.to_vec()), revision: Some(rev) }), ..Default::default() }, t)
+}
+pub fn group_text_content_t(body: &str, ts: u64, t: Timer, mk: &[u8; 32], rev: u32) -> Vec<u8> {
+    Content { data_message: Some(group_data(body, ts, t, mk, rev)), ..Default::default() }.encode_to_vec()
+}
+/// Transcript for our other devices: no destination, the group context identifies the conversation.
+pub fn sync_sent_group_t(body: &str, ts: u64, t: Timer, mk: &[u8; 32], rev: u32) -> Vec<u8> {
+    let sent = Sent { timestamp: Some(ts), message: Some(group_data(body, ts, t, mk, rev)), expiration_start_timestamp: (t.0 > 0).then_some(ts), ..Default::default() };
+    Content { sync_message: Some(SyncMessage { sent: Some(sent), ..Default::default() }), ..Default::default() }.encode_to_vec()
+}
+
 /// Unpadded `Content{DataMessage{attachments:[ptr]}}` (voice note: no body).
 pub fn att_content(ptr: &crate::proto::AttachmentPointer, ts: u64) -> Vec<u8> { att_content_t(ptr, ts, (0, 0)) }
 pub fn att_content_t(ptr: &crate::proto::AttachmentPointer, ts: u64, t: Timer) -> Vec<u8> {

@@ -74,15 +74,27 @@ pub fn clean_title(t: &str) -> String {
 }
 
 /// Step D: `GroupResponse` -> (title, revision). Only field 1 of the response is read: `group_send_endorsements_response` is never parsed.
-pub fn parse_group(body: &[u8], mk: &[u8; 32]) -> Result<(String, u32), String> {
+/// Largest group we fan a message out to (one envelope per member); bigger groups are refused, their member list is not even decrypted.
+pub const MAX_MEMBERS: usize = 50;
+pub const MEMBERS_UNKNOWN: &str = "Miembros del grupo aun no cargados";
+pub const TOO_BIG: &str = "Grupo con mas de 50 miembros: no se puede escribir";
+
+/// What a `GET /v2/groups/` answer tells us: (title, revision, members' ACIs unless the group exceeds `MAX_MEMBERS` -> None).
+pub type Parsed = (String, u32, Option<Vec<String>>);
+pub fn parse_group(body: &[u8], mk: &[u8; 32]) -> Result<Parsed, String> {
     use prost::Message as _;
     let g = crate::groups_pb::GroupResponse::decode(body).map_err(|_| "grupo: protobuf")?.group.ok_or("grupo: vacio")?;
     let gp = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*mk));
-    if g.title.is_empty() { return Ok((String::new(), g.version)); }
+    // members: pending/banned lists are not read; only full members (`Member.userId` = UuidCiphertext) get messages
+    let members = (g.members.len() <= MAX_MEMBERS).then(|| g.members.iter().filter_map(|m| {
+        let ct: zkgroup::groups::UuidCiphertext = zkgroup::deserialize(&m.user_id).ok()?;
+        match gp.decrypt_service_id(ct).ok()? { libsignal_core::ServiceId::Aci(a) => Some(uuid::Uuid::from(a).to_string()), _ => None }
+    }).collect::<Vec<_>>());
+    if g.title.is_empty() { return Ok((String::new(), g.version, members)); }
     // Signal-Android: ClientZkGroupCipher.decryptBlob -> Native.GroupSecretParams_DecryptBlobWithPadding
     let blob = gp.decrypt_blob_with_padding(&g.title).map_err(|_| "grupo: titulo no descifra")?;
     let title = match crate::groups_pb::GroupAttributeBlob::decode(&*blob).map_err(|_| "grupo: blob")?.content { Some(crate::groups_pb::group_attribute_blob::Content::Title(t)) => clean_title(&t), None => String::new() };
-    Ok((title, g.version))
+    Ok((title, g.version, members))
 }
 
 /// Timing of the three crypto steps on whatever machine runs it (the 3DS simulation logs it): (parse production params, receive, present, decrypt) in ms. Generated server params
@@ -144,6 +156,18 @@ pub fn note<S: Storage>(st: &Shared<S>, mk: &[u8], rev: u32) -> std::io::Result<
         None => put(st, &rec_path(&id), &Rec { mk: key, seen: rev, ..Default::default() }.enc()),
     }
 }
+/// Member list of a group, next to its record: `gm/<hex id>` = revision (u32 BE) | too-big flag | 16-byte ACIs. (revision, too big, ACIs).
+pub fn load_members<S: Storage>(st: &Shared<S>, thread: &str) -> Option<(u32, bool, Vec<String>)> {
+    let b = get(st, &format!("gm/{}", thread.strip_prefix("g-")?)).ok()??;
+    let ids = b.get(5..)?.chunks_exact(16).map(|c| uuid::Uuid::from_slice(c).map(|u| u.to_string())).collect::<Result<Vec<_>, _>>().ok()?;
+    Some((u32::from_be_bytes(b.get(..4)?.try_into().ok()?), *b.get(4)? == 1, ids))
+}
+pub fn save_members<S: Storage>(st: &Shared<S>, thread: &str, rev: u32, m: Option<&[String]>) -> std::io::Result<()> {
+    let mut v = rev.to_be_bytes().to_vec();
+    v.push(u8::from(m.is_none()));
+    for a in m.unwrap_or_default() { if let Ok(u) = uuid::Uuid::parse_str(a) { v.extend(u.as_bytes()); } }
+    put(st, &format!("gm/{}", thread.strip_prefix("g-").unwrap_or(thread)), &v)
+}
 /// Every stored group: (thread key, record).
 pub fn all<S: Storage>(st: &Shared<S>) -> Vec<(String, Rec)> {
     let names = st.borrow().list("gt").unwrap_or_default();
@@ -199,8 +223,16 @@ mod tests {
         use prost::Message as _;
         let blob = crate::groups_pb::GroupAttributeBlob { content: Some(crate::groups_pb::group_attribute_blob::Content::Title("Cena del viernes".into())) }.encode_to_vec();
         let g = crate::groups_pb::GroupResponse { group: Some(crate::groups_pb::Group { title: gp.encrypt_blob_with_padding([7; 32], &blob, 0), version: 4, ..Default::default() }) };
-        assert_eq!(parse_group(&g.encode_to_vec(), &mk).unwrap(), ("Cena del viernes".to_string(), 4));
+        assert_eq!(parse_group(&g.encode_to_vec(), &mk).unwrap(), ("Cena del viernes".to_string(), 4, Some(vec![])));
         assert!(parse_group(&g.encode_to_vec(), &[0x22; 32]).is_err(), "another group's key must not decrypt");
+        // members: ciphertexts made like Android's (encrypt_service_id), a PNI member is dropped, > MAX_MEMBERS is "too big"
+        let (m1, m2) = ("11111111-2222-4333-8444-555555555555", "66666666-2222-4333-8444-555555555555");
+        let ct = |s: &str, pni: bool| { let u = uuid::Uuid::parse_str(s).unwrap(); let id: libsignal_core::ServiceId = if pni { libsignal_core::Pni::from(u).into() } else { libsignal_core::Aci::from(u).into() }; crate::groups_pb::Member { user_id: zkgroup::serialize(&gp.encrypt_service_id(id)) } };
+        let mut g2 = g.clone();
+        g2.group.as_mut().unwrap().members = vec![ct(m1, false), ct(m2, false), ct(m2, true), crate::groups_pb::Member { user_id: vec![1, 2] }];
+        assert_eq!(parse_group(&g2.encode_to_vec(), &mk).unwrap().2, Some(vec![m1.to_string(), m2.to_string()]));
+        g2.group.as_mut().unwrap().members = (0..=MAX_MEMBERS).map(|_| ct(m1, false)).collect();
+        assert_eq!(parse_group(&g2.encode_to_vec(), &mk).unwrap().2, None);
         assert!(parse_group(b"\xff\xff", &mk).is_err());
         let r = request(&auth);
         assert!(String::from_utf8_lossy(&r).starts_with("GET /v2/groups/ HTTP/1.0\r\nHost: storage.signal.org\r\nAuthorization: Basic "));
@@ -226,6 +258,11 @@ mod tests {
         note(&st, &mk, 5).unwrap();
         assert!(load(&st, &th).unwrap().wants_fetch());
         assert_eq!(all(&st).len(), 1);
+        assert_eq!(load_members(&st, &th), None);
+        save_members(&st, &th, 3, Some(&["11111111-2222-4333-8444-555555555555".to_string()])).unwrap();
+        assert_eq!(load_members(&st, &th), Some((3, false, vec!["11111111-2222-4333-8444-555555555555".to_string()])));
+        save_members(&st, &th, 4, None).unwrap();
+        assert_eq!(load_members(&st, &th), Some((4, true, vec![])));
         note(&st, &[1; 5], 1).unwrap(); // bad key: no record
         assert_eq!(all(&st).len(), 1);
     }

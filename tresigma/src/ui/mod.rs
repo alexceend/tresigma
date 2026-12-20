@@ -175,7 +175,7 @@ impl<B: Backend> App<B> {
     fn send(&mut self) {
         let Some(c) = &self.chat else { return };
         let text = self.draft.trim().to_string();
-        if text.is_empty() || c.group { return; } // groups are read-only
+        if text.is_empty() { return; }
         if c.blocked { self.typing = false; self.toast = Some(("Contacto bloqueado: desbloquealo en Seguridad para escribirle".into(), TOAST_FRAMES)); return; }
         if c.trust == TrustState::Changed { self.typing = false; self.toast = Some(("Clave de seguridad cambiada: aprueba o verifica antes de enviar".into(), TOAST_FRAMES)); return; }
         self.be.send_text(c.id, &text);
@@ -413,16 +413,16 @@ impl<B: Backend> App<B> {
                 if d.contains(KeyPad::R) { self.scroll_by(-180); }
                 if d.contains(KeyPad::X) || (inp.tdown && inr(R_ATT, t)) { self.open_sel(); }
                 if d.contains(KeyPad::Y) || (inp.tdown && inr(R_NXT, t)) { self.cycle_att(); }
-                let ro = self.chat.as_ref().is_some_and(|c| c.group); // group chats are read-only
-                if !ro && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
+                let nv = self.chat.as_ref().is_some_and(|c| c.group); // voice notes are 1:1 only
+                if !nv && (d.contains(KeyPad::SELECT) || (inp.tdown && inr(R_REC, t))) { self.enter_rec(); }
                 let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
-                if !ro && (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { if changed || self.chat.as_ref().is_some_and(|c| c.blocked) { self.enter_safety(); } else { self.typing = true; } }
-                if !ro && inp.tdown && inr(R_SEND, t) {
+                if (d.contains(KeyPad::A) || (inp.tdown && (inr(R_WRITE, t) || inr(R_DRAFT, t)))) { if changed || self.chat.as_ref().is_some_and(|c| c.blocked) { self.enter_safety(); } else { self.typing = true; } }
+                if inp.tdown && inr(R_SEND, t) {
                     if changed { // "Aprobar": accept the new key and go on
                         if let Some(id) = self.chat.as_ref().map(|c| c.id) { self.be.approve_key(id); self.threads = self.be.list_threads(); self.open_chat_by_id(); }
                     } else { self.send(); }
                 }
-                if !ro && inp.tdown && inr(R_SEC, t) { self.enter_safety(); }
+                if inp.tdown && inr(R_SEC, t) { self.enter_safety(); }
                 if d.contains(KeyPad::B) || (inp.tdown && inr(R_BACK, t)) { self.be.att_stop(); self.scr = Scr::List; self.chat = None; self.draft.clear(); }
             }
         }
@@ -696,9 +696,8 @@ impl<B: Backend> App<B> {
         bot.clear(BG);
         let r = R_DRAFT;
         bot.rrect(r.0, r.1, r.2, r.3, PANEL);
-        let ro = self.chat.as_ref().is_some_and(|c| c.group);
-        if ro { bot.text_c(160, 30, "Grupo: solo lectura", DIM); }
-        else if self.draft.is_empty() { bot.text(12, 12, "Toca para escribir...", DIM); }
+        let nv = self.chat.as_ref().is_some_and(|c| c.group);
+        if self.draft.is_empty() { bot.text(12, 12, "Toca para escribir...", DIM); }
         let lines = wrap(&self.draft, 296);
         for (i, l) in lines.iter().skip(lines.len().saturating_sub(4)).enumerate() { bot.text(12, 10 + i as i32 * LINE, l, FG); }
         let changed = self.chat.as_ref().is_some_and(|c| c.trust == TrustState::Changed);
@@ -710,10 +709,10 @@ impl<B: Backend> App<B> {
             bot.rrect(r.0, r.1, r.2, r.3, PANEL);
             for (i, l) in wrap("La clave de seguridad de este contacto cambio. Aprueba o verifica el numero antes de enviar.", 296).iter().enumerate() { bot.text(12, 10 + i as i32 * LINE, l, WARN); }
         }
-        let ok = !ro && !changed && !blocked && !self.draft.trim().is_empty();
+        let ok = !changed && !blocked && !self.draft.trim().is_empty();
         let has_att = self.chat.as_ref().is_some_and(|c| c.sel.is_some());
         let ad = if has_att { FG } else { DIM };
-        for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, if ro { DIM } else { FG }), (R_SEC, "Seguridad", if ro { DIM } else { FG }), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if ro { DIM } else { FG })] {
+        for (rc, lab, col) in [(R_SEND, if changed { "Aprobar" } else { "Enviar" }, if changed { WARN } else if ok { OKC } else { DIM }), (R_WRITE, if changed { "Verificar (A)" } else { "Escribir (A)" }, FG), (R_SEC, "Seguridad", FG), (R_ATT, "Abrir X", ad), (R_NXT, "Otro Y", ad), (R_BACK, "Atras (B)", FG), (R_REC, "Voz (SELECT)", if nv { DIM } else { FG })] {
             bot.rrect(rc.0, rc.1, rc.2, rc.3, if inr(rc, self.touch) { SEL } else { THEIRS });
             bot.text_c(rc.0 + rc.2 / 2, rc.1 + (rc.3 - LINE) / 2, lab, col);
         }

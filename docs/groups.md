@@ -16,7 +16,7 @@
   records are unchanged). The phone's sent-transcript for a group lands there as outgoing. Delivery receipts go to the member, not the group.
   Opening a group marks it read locally only (no per-member READ receipts).
 * UI: list rows get a two-heads badge; incoming bubbles show the sender's name (phone name > profile name > +number > short ACI); the chat bottom
-  screen shows "Grupo: solo lectura" with sending, writing and voice disabled. The title is "Grupo xxxx" (first 4 hex of the id) until stage 2.
+  screen had "Grupo: solo lectura" (removed in Stage 3). The title is "Grupo xxxx" (first 4 hex of the id) until stage 2.
 * diag.txt: `group msg new=..`, `senderkey: <reason>` in `last=`, and `group=[stored, keys stored, held]`. Never content.
 * Also: the E.164 of a sealed-sender certificate is kept encrypted in the contact record (`pc/<aci>`, flag bit 4) as the last-resort name; never logged.
 
@@ -32,8 +32,17 @@ Stopped here on purpose, it cannot be verified offline:
   a `Group` protobuf (not in our protos) whose title is `GroupSecretParams::decrypt_blob`-encrypted. zkgroup (curve25519-dalek) on a 267 MHz ARM11
   for the credential `receive` + presentation proof is unmeasured.
 
-## Stage 3 (NOT done): sending
+## Stage 3: sending by pairwise fan-out (done, sim-verified only)
 
-Needs: a sender key of ours per group (`create_sender_key_distribution_message`), SKDM 1:1 to every member device that lacks it (member list =
-Stage 2), `group_encrypt` + a multi-recipient sealed-sender message (`sealed_sender_multi_recipient_encrypt`) with `GroupSendEndorsementsResponse`
-(token auth `PUT /v1/messages/multi_recipient`), 409/410 handling, a sync transcript for the phone, and per-member delivery/read receipts.
+Smallest sound design, protocol-valid without sender keys: the same `DataMessage{body, groupV2{masterKey, revision}}` goes as an ordinary identified 1:1 message
+(`PUT /v1/messages/<aci>`, the existing 1:1 path) to every member except us; our other devices get ONE sync transcript (`Sent` with no destination, the group context identifies the chat).
+* Members: `gtitle::parse_group` also decrypts `Group.members[].userId` (UuidCiphertext, `decrypt_service_id`; PNI members dropped) and `gm/<hex id>` stores revision | too-big flag | 16-byte ACIs.
+  They come with the same idle-only fetch as titles (also queued at startup for groups that have a title but no member file). Until known, sending is refused ("Miembros del grupo aun no cargados") and a fetch is queued
+  (`Engine::group_send_check`). The revision sent is the last one fetched.
+* Cap 50 members (`gtitle::MAX_MEMBERS`): bigger groups are refused ("Grupo con mas de 50 miembros: no se puede escribir"), their list is not decrypted.
+* Outbox: one `Out` for the thread; `send_group` handles 4 members per tick (each is blocking REST work) and the engine re-queues it until none is left. The local copy and the phone transcript are made once, as soon as one member accepted.
+  Members that failed are retried as a separate `Out` (up to `MAX_TRIES`, no second copy, then a warning in diag); if nobody accepted, nothing is stored and the user sees "No enviado". A member whose key changed counts as failed (not sent).
+* UI: keyboard and Enviar work in groups; voice notes stay 1:1 only (the SELECT / "Voz" button is dimmed in groups).
+* NOT verified: anything against the real server (does Signal-Android show a message that arrives as a plain 1:1 message with groupV2 and a stale or missing sender key? that is how the protocol allows it, but untested);
+  per-member delivery/read receipts for our group messages are not shown; no Sender Key / multi-recipient send, no group-membership change handling beyond the next fetch (a member added later is missed until the next revision fetch).
+* Tests: `gtitle::tests` (member decrypt, cap, record), `sim_net::tests::group_text_fans_out_once_and_retries_failed_members`, `group_text_total_failure_is_reported_not_stored`.
