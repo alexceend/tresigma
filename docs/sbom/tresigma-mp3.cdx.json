@@ -98,7 +98,7 @@
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#cc@1.14.0"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0"
   },
   {
    "dependsOn": [
@@ -116,10 +116,10 @@
  ],
  "metadata": {
   "component": {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
    "components": [
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0 bin-target-0",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0 bin-target-0",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"

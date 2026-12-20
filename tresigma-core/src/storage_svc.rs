@@ -125,7 +125,7 @@ pub struct Sc {
     pub ikm: Option<Vec<u8>>, pub ver: u64, pub new_ver: u64, pub todo: std::collections::VecDeque<Vec<u8>>, pub known: std::collections::HashSet<Vec<u8>>,
     pub next: Option<std::time::Instant>, pub batches: u32, pub applied: u32, pub ev: String,
 }
-pub const STATE: &str = "scs";
+pub const STATE: &str = "scs2"; // v1 ("scs") skipped every contact without a chat: those records must be read again
 impl Sc {
     pub fn encode(&self, ver: u64) -> Vec<u8> {
         let mut v = ver.to_be_bytes().to_vec();

@@ -2,7 +2,7 @@
  "bomFormat": "CycloneDX",
  "components": [
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
    "description": "WebP encoding and decoding in pure Rust",
    "externalReferences": [
     {
@@ -23,7 +23,7 @@
   },
   {
    "author": "The image-rs Developers",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
    "description": "JPEG decoder",
    "externalReferences": [
     {
@@ -965,22 +965,22 @@
     "registry+https://github.com/rust-lang/crates.io-index#aes@0.9.4",
     "registry+https://github.com/rust-lang/crates.io-index#cbc@0.2.1",
     "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
     "registry+https://github.com/rust-lang/crates.io-index#png@0.18.1",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#byteorder-lite@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#quick-error@2.0.1"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5"
   },
   {
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2"
   },
   {
    "ref": "registry+https://github.com/rust-lang/crates.io-index#adler2@2.0.1"
@@ -1141,10 +1141,10 @@
  ],
  "metadata": {
   "component": {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
    "components": [
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-0",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-0",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"
@@ -1156,7 +1156,7 @@
      "version": "0.1.0"
     },
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-1",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-1",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"
@@ -1168,7 +1168,7 @@
      "version": "0.1.0"
     },
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-2",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0 bin-target-2",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"

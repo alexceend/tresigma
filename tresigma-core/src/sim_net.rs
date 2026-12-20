@@ -1994,7 +1994,9 @@ mod tests {
             run_until(&mut e, &mut rng, |e| e.diag().contains("sc[done") && e.prof.get(CARLA_ACI).is_some_and(|c| c.fetched));
             let b = e.prof.get(CARLA_ACI).unwrap();
             assert_eq!((b.key, b.name.as_str(), b.phone.as_str()), (Some([0x66; 32]), "Carla Prueba", "Carla (agenda)"), "{}", e.diag());
-            assert!(e.prof.get("dddddddd-2222-4222-8333-777777777777").is_none());
+            // a contact without a chat: its key is remembered (for its first message) but no profile request goes out for it
+            assert!(e.prof.get("dddddddd-2222-4222-8333-777777777777").is_some_and(|c| c.key.is_some() && !c.fetched));
+            assert!(!e.net.log.iter().any(|l| l.contains("/v1/profile/dddddddd")), "{:?}", e.net.log);
             assert_eq!((svc_log(&e, "GET /v1/storage/manifest HTTP"), svc_log(&e, "PUT /v1/storage/read")), (1, 1), "{:?}", e.net.log);
             // restart: version known -> manifest asked with /version/1, answered 204, nothing read
             let st = e.store.shared().borrow().0.clone();

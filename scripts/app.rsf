@@ -1,0 +1,127 @@
+# makerom spec for the CIA / CCI build (scripts/package.sh). Homebrew-style title id; NOT tested on hardware.
+BasicInfo:
+  Title                   : tresigma
+  CompanyCode             : "00"
+  ProductCode             : CTR-P-TRSG
+  ContentType             : Application
+  Logo                    : None
+
+TitleInfo:
+  Category                : Application
+  UniqueId                : 0xFF3F1
+
+Option:
+  UseOnSD                 : true
+  FreeProductCode         : true
+  MediaFootPadding        : false
+  EnableCrypt             : false
+  EnableCompress          : true
+
+AccessControlInfo:
+  CoreVersion             : 2
+  DescVersion             : 2
+  ReleaseKernelMajor      : "02"
+  ReleaseKernelMinor      : "33"
+  UseExtSaveData          : false
+  FileSystemAccess:
+    - DirectSdmc
+  IdealProcessor          : 0
+  AffinityMask            : 1
+  Priority                : 16
+  MaxCpu                  : 0x9E
+  MemoryType              : Application
+  SystemMode              : 64MB
+  CpuSpeed                : 268MHz
+  EnableL2Cache           : false
+  CanAccessCore2          : false
+  HandleTableSize         : 0x200
+  DisableDebug            : false
+  EnableForceDebug        : false
+  CanWriteSharedPage      : true
+  CanUsePrivilegedPriority: false
+  CanUseNonAlphabetAndNumber: true
+  PermitMainFunctionArgument: true
+  CanShareDeviceMemory    : true
+  RunnableOnSleep         : false
+  SpecialMemoryArrange    : true
+  ResourceLimitCategory   : Application
+  ServiceAccessControl:
+    - ac:u
+    - cfg:u
+    - dsp::DSP
+    - fs:USER
+    - gsp::Gpu
+    - hid:USER
+    - mic:u
+    - ptm:u
+    - soc:U
+    - ps:ps
+    - y2r:u
+  KernelCapabilities:
+    SystemCallAccess:
+      Control: 1
+      ControlMemory: 1
+      QueryMemory: 1
+      ExitProcess: 1
+      GetProcessAffinityMask: 1
+      SetProcessAffinityMask: 1
+      GetProcessIdealProcessor: 1
+      SetProcessIdealProcessor: 1
+      CreateThread: 1
+      ExitThread: 1
+      SleepThread: 1
+      GetThreadPriority: 1
+      SetThreadPriority: 1
+      GetThreadAffinityMask: 1
+      SetThreadAffinityMask: 1
+      GetThreadIdealProcessor: 1
+      SetThreadIdealProcessor: 1
+      GetCurrentProcessorNumber: 1
+      Run: 1
+      CreateMutex: 1
+      ReleaseMutex: 1
+      CreateSemaphore: 1
+      ReleaseSemaphore: 1
+      CreateEvent: 1
+      SignalEvent: 1
+      ClearEvent: 1
+      WaitSynchronization1: 1
+      WaitSynchronizationN: 1
+      CreateAddressArbiter: 1
+      ArbitrateAddress: 1
+      CloseHandle: 1
+      DuplicateHandle: 1
+      GetSystemTick: 1
+      GetHandleInfo: 1
+      GetSystemInfo: 1
+      GetProcessInfo: 1
+      GetThreadInfo: 1
+      ConnectToPort: 1
+      SendSyncRequest: 1
+      GetProcessId: 1
+      GetThreadId: 1
+      GetResourceLimit: 1
+      GetResourceLimitLimitValues: 1
+      GetResourceLimitCurrentValues: 1
+      GetThreadContext: 1
+      Break: 1
+      OutputDebugString: 1
+      CreateSharedMemory: 1
+      MapMemoryBlock: 1
+      UnmapMemoryBlock: 1
+      CreateTimer: 1
+      SetTimer: 1
+      CancelTimer: 1
+      ClearTimer: 1
+      CreatePort: 1
+      CreateSessionToPort: 1
+      CreateSession: 1
+      AcceptSession: 1
+      ReplyAndReceive: 1
+    InterruptNumbers:
+    HandleTableSize: 0x200
+    ReleaseKernelVersion: 0x233
+SystemControlInfo:
+  SaveDataSize: 0KB
+  RemasterVersion: 0
+  StackSize: 0x40000

@@ -770,7 +770,12 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
 
     /// Give `aci` the phone's contact name from the last contacts sync (file `cn`, one `aci<TAB>name` per line) if it has none yet.
+    /// First time we hear from `aci`: its profile key may already be known from the storage service.
+    fn prof_if_keyed(&mut self, aci: &str) {
+        if self.prof.get(aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.iter().any(|a| a == aci) { self.prof_todo.push_back(aci.into()); }
+    }
     pub(crate) fn name_from_contacts(&mut self, aci: &str) {
+        self.prof_if_keyed(aci);
         if self.prof.get(aci).is_some_and(|c| !c.phone.is_empty()) { return; }
         let Some(b) = crate::store::get(&self.store.shared(), "cn").ok().flatten() else { return };
         let Some(name) = String::from_utf8_lossy(&b).lines().find_map(|l| l.split_once('\t').filter(|(a, _)| *a == aci).map(|(_, n)| n.to_string())) else { return };
@@ -797,10 +802,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn prof_step(&mut self) -> bool {
         if !self.prof_scanned {
             self.prof_scanned = true;
+            let chats: std::collections::HashSet<String> = self.store.shared().borrow().list("msg").unwrap_or_default().into_iter().collect(); // keys of contacts without a chat wait for their first message
             for aci in self.prof.all() {
                 // failures are retried once per session (3 tries each), not forever-marked
                 let _ = self.prof.update(&aci, |c| if c.av_failed && c.thumb.is_none() { c.av_failed = false; c.tries = 0; });
-                if self.prof.get(&aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.contains(&aci) { self.prof_todo.push_back(aci.clone()); }
+                if chats.contains(&aci) && self.prof.get(&aci).is_some_and(|c| c.key.is_some() && !c.fetched && c.tries < 3) && !self.prof_todo.contains(&aci) { self.prof_todo.push_back(aci.clone()); }
                 if self.prof.get(&aci).is_some_and(|c| !c.path.is_empty() && c.thumb.is_none() && !c.av_failed) { self.av_todo.push_back(aci); }
             }
             return false;
@@ -922,14 +928,15 @@ impl<S: Storage, N: Net> Engine<S, N> {
     }
     /// Only accounts we talk to (or already know): profile key if we have none, names only as fallbacks (the profile fetch overrides the name).
     fn sc_apply(&mut self, i: crate::storage_svc::Info, threads: &[String]) -> bool {
-        if !(threads.contains(&i.aci) || self.prof.get(&i.aci).is_some()) { return false; }
+        let chat = threads.contains(&i.aci);
+        if !chat && self.prof.get(&i.aci).is_none() && self.sc.applied >= 400 { return false; } // contacts without a chat: remember their key (cap), fetch only when a chat exists
         let mut keyed = false;
         let r = self.prof.update(&i.aci, |c| {
             if let (None, Some(k)) = (c.key, i.key) { c.key = Some(k); c.fetched = false; c.tries = 0; keyed = true; }
             if c.name.is_empty() { c.name = i.name.clone(); }
             if c.phone.is_empty() { c.phone = i.phone.clone(); }
         });
-        if keyed && !self.prof_todo.contains(&i.aci) { self.prof_todo.push_back(i.aci.clone()); }
+        if keyed && chat && !self.prof_todo.contains(&i.aci) { self.prof_todo.push_back(i.aci.clone()); }
         let ch = matches!(r, Ok(true));
         if ch { self.sc.applied += 1; }
         ch

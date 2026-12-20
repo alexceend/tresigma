@@ -7,3 +7,4 @@ target/
 vendor/
 phase0/wolfssl/
 .claude/
+dist/

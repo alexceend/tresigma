@@ -3,7 +3,7 @@ use super::gfx::wrap;
 
 /// SOURCE OFFER: where the corresponding source of THIS build is published. PLACEHOLDER: set the real URL before a public release
 /// (`scripts/check-release.sh` does not know it yet). Nothing else in the code needs to change.
-pub const SOURCE_URL: &str = "https://example.invalid/tresigma/source"; // TODO(release): real URL
+pub const SOURCE_URL: &str = "https://github.com/alexceend/tresigma";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Short git hash baked at build time by build.rs ("unknown" outside a git checkout); no network involved.
 pub const GIT: &str = env!("TRESIGMA_GIT");

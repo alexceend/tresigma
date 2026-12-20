@@ -7,7 +7,7 @@ Etiquetas (cada afirmacion lleva una):
   - `And:` = https://github.com/signalapp/Signal-Android/blob/main/ + ruta (p. ej. `And:lib/libsignal-service/src/main/protowire/SignalService.proto`).
   - `Srv:` = https://github.com/signalapp/Signal-Server/blob/main/service/src/main/java/org/whispersystems/textsecuregcm/ + ruta.
   - `iOS:` = https://github.com/signalapp/Signal-iOS/blob/main/ + ruta. `Desk:` = https://github.com/signalapp/Signal-Desktop/blob/main/ + ruta.
-  - `LS:` = `vendor/libsignal/` (copia local de libsignal; en el worktree es un enlace simbolico no versionado a `/home/alex/Proyectos/signal-3ds/vendor`).
+  - `LS:` = `vendor/libsignal/` (copia local de libsignal; en el worktree es un enlace simbolico no versionado a `<repo>/vendor`).
   - Rutas sin prefijo = este repositorio.
 - `[inferido]`: deduccion, estimacion o memoria NO comprobada contra el servidor real ni en hardware. Las cifras de CPU/heap son estimaciones salvo que citen `docs/hw-results/README.md` (una sola Old 3DS, una sola ejecucion).
 

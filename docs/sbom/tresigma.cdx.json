@@ -97,20 +97,20 @@
    "version": "1.7.0"
   },
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-or-later"
     }
    ],
    "name": "tresigma-core",
-   "purl": "pkg:cargo/tresigma-core@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core",
+   "purl": "pkg:cargo/tresigma-core@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0",
    "description": "Voice-note decoder (AAC-LC ADTS/M4A, MP3) on symphonia with input/output/error caps",
    "licenses": [
     {
@@ -118,26 +118,26 @@
     }
    ],
    "name": "tresigma-dec",
-   "purl": "pkg:cargo/tresigma-dec@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec",
+   "purl": "pkg:cargo/tresigma-dec@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-or-later"
     }
    ],
    "name": "tresigma-media",
-   "purl": "pkg:cargo/tresigma-media@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media",
+   "purl": "pkg:cargo/tresigma-media@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
    "description": "WebP encoding and decoding in pure Rust",
    "externalReferences": [
     {
@@ -151,14 +151,14 @@
     }
    ],
    "name": "image-webp",
-   "purl": "pkg:cargo/image-webp@0.2.5?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp",
+   "purl": "pkg:cargo/image-webp@0.2.5?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp",
    "scope": "required",
    "type": "library",
    "version": "0.2.5"
   },
   {
    "author": "The image-rs Developers",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
    "description": "JPEG decoder",
    "externalReferences": [
     {
@@ -176,13 +176,13 @@
     }
    ],
    "name": "jpeg-decoder",
-   "purl": "pkg:cargo/jpeg-decoder@0.3.2?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder",
+   "purl": "pkg:cargo/jpeg-decoder@0.3.2?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder",
    "scope": "required",
    "type": "library",
    "version": "0.3.2"
   },
   {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
    "description": "MPEG-2 Layer III voice encoder: safe wrapper over the vendored shine (LGPL-2.0-or-later) C encoder",
    "licenses": [
     {
@@ -190,77 +190,77 @@
     }
    ],
    "name": "tresigma-mp3",
-   "purl": "pkg:cargo/tresigma-mp3@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3",
+   "purl": "pkg:cargo/tresigma-mp3@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
    "author": "Signal Messenger LLC",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-only"
     }
    ],
    "name": "libsignal-core",
-   "purl": "pkg:cargo/libsignal-core@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core",
+   "purl": "pkg:cargo/libsignal-core@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
    "author": "Signal Messenger LLC",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-only"
     }
    ],
    "name": "signal-crypto",
-   "purl": "pkg:cargo/signal-crypto@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto",
+   "purl": "pkg:cargo/signal-crypto@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
    "author": "Signal Messenger LLC",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-only"
     }
    ],
    "name": "libsignal-debug",
-   "purl": "pkg:cargo/libsignal-debug@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug",
+   "purl": "pkg:cargo/libsignal-debug@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
   },
   {
    "author": "Signal Messenger LLC",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-only"
     }
    ],
    "name": "poksho",
-   "purl": "pkg:cargo/poksho@0.7.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho",
+   "purl": "pkg:cargo/poksho@0.7.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho",
    "scope": "required",
    "type": "library",
    "version": "0.7.0"
   },
   {
    "author": "Signal Messenger LLC",
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
    "licenses": [
     {
      "expression": "AGPL-3.0-only"
     }
    ],
    "name": "libsignal-protocol",
-   "purl": "pkg:cargo/libsignal-protocol@0.1.0?download_url=file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol",
+   "purl": "pkg:cargo/libsignal-protocol@0.1.0?download_url=file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol",
    "scope": "required",
    "type": "library",
    "version": "0.1.0"
@@ -6721,17 +6721,17 @@
     "registry+https://github.com/rust-lang/crates.io-index#cc@1.14.0",
     "git+https://github.com/rust3ds/ctru-rs#0.7.1",
     "git+https://github.com/rust3ds/ctru-rs#ctru-sys@0.5.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#qrcode@0.14.1",
     "registry+https://github.com/rust-lang/crates.io-index#rand@0.9.5",
     "registry+https://github.com/rust-lang/crates.io-index#rand_core@0.9.5",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0"
   },
   {
    "dependsOn": [
@@ -6744,61 +6744,61 @@
     "registry+https://github.com/rust-lang/crates.io-index#ctr@0.10.1",
     "registry+https://github.com/rust-lang/crates.io-index#hkdf@0.13.0",
     "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0",
     "registry+https://github.com/rust-lang/crates.io-index#prost@0.14.6",
     "registry+https://github.com/rust-lang/crates.io-index#prost-build@0.14.6",
     "registry+https://github.com/rust-lang/crates.io-index#rand@0.9.5",
     "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
     "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#uuid@1.29.3",
     "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-core#0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#symphonia@0.6.1"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-dec#0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#aes@0.9.4",
     "registry+https://github.com/rust-lang/crates.io-index#cbc@0.2.1",
     "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2",
     "registry+https://github.com/rust-lang/crates.io-index#png@0.18.1",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media#0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#byteorder-lite@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#quick-error@2.0.1"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/image-webp#0.2.5"
   },
   {
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-media/third_party/jpeg-decoder#0.3.2"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#cc@1.14.0"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma-mp3#0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#derive_more@2.1.1",
     "registry+https://github.com/rust-lang/crates.io-index#displaydoc@0.2.7",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
     "registry+https://github.com/rust-lang/crates.io-index#rand@0.9.5",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
@@ -6808,7 +6808,7 @@
     "registry+https://github.com/rust-lang/crates.io-index#x25519-dalek@3.0.0",
     "registry+https://github.com/rust-lang/crates.io-index#zerocopy@0.8.66"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0"
   },
   {
    "dependsOn": [
@@ -6822,8 +6822,8 @@
     "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
     "registry+https://github.com/rust-lang/crates.io-index#hpke-rs@0.7.0",
     "registry+https://github.com/rust-lang/crates.io-index#hpke-rs-crypto@0.7.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#rand_chacha@0.9.0",
     "registry+https://github.com/rust-lang/crates.io-index#rand_core@0.9.5",
     "registry+https://github.com/rust-lang/crates.io-index#sha1@0.11.0",
@@ -6832,13 +6832,13 @@
     "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
     "registry+https://github.com/rust-lang/crates.io-index#zeroize@1.9.2"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0"
   },
   {
    "dependsOn": [
     "registry+https://github.com/rust-lang/crates.io-index#cfg-if@1.0.5"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0"
   },
   {
    "dependsOn": [
@@ -6846,7 +6846,7 @@
     "registry+https://github.com/rust-lang/crates.io-index#hmac@0.13.0",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/poksho#0.7.0"
   },
   {
    "dependsOn": [
@@ -6867,8 +6867,8 @@
     "registry+https://github.com/rust-lang/crates.io-index#indexmap@2.15.0",
     "registry+https://github.com/rust-lang/crates.io-index#itertools@0.15.0",
     "registry+https://github.com/rust-lang/crates.io-index#libcrux-ml-kem@0.0.10",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/core#libsignal-core@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/debug#libsignal-debug@0.1.0",
     "registry+https://github.com/rust-lang/crates.io-index#log@0.4.35",
     "registry+https://github.com/rust-lang/crates.io-index#prost@0.14.6",
     "registry+https://github.com/rust-lang/crates.io-index#prost-build@0.14.6",
@@ -6876,14 +6876,14 @@
     "registry+https://github.com/rust-lang/crates.io-index#rayon@1.12.0",
     "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
     "registry+https://github.com/rust-lang/crates.io-index#sha2@0.11.3",
-    "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
+    "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/crypto#signal-crypto@0.1.0",
     "git+https://github.com/signalapp/SparsePostQuantumRatchet.git?tag=v1.7.0#spqr@1.7.0",
     "registry+https://github.com/rust-lang/crates.io-index#subtle@2.6.1",
     "registry+https://github.com/rust-lang/crates.io-index#thiserror@2.0.21",
     "registry+https://github.com/rust-lang/crates.io-index#uuid@1.29.3",
     "registry+https://github.com/rust-lang/crates.io-index#zerocopy@0.8.66"
    ],
-   "ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0"
+   "ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/vendor/libsignal/rust/protocol#libsignal-protocol@0.1.0"
   },
   {
    "ref": "registry+https://github.com/rust-lang/crates.io-index#adler2@2.0.1"
@@ -8151,10 +8151,10 @@
  ],
  "metadata": {
   "component": {
-   "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0",
+   "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0",
    "components": [
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0 bin-target-0",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0 bin-target-0",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"
@@ -8166,7 +8166,7 @@
      "version": "0.1.0"
     },
     {
-     "bom-ref": "path+file:///home/alex/Proyectos/signal-3ds/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0 bin-target-1",
+     "bom-ref": "path+file://<repo>/.claude/worktrees/agent-a7b293770ee7d5037/tresigma#0.1.0 bin-target-1",
      "licenses": [
       {
        "expression": "AGPL-3.0-or-later"
