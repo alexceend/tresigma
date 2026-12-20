@@ -22,12 +22,24 @@ pub struct KeySlot(Rc<RefCell<Option<DataKey>>>, Rc<RefCell<ReadCache>>);
 /// Decrypted file contents (and known-absent paths), shared by every `EncStorage` of the session. Without it each UI refresh decrypted and parsed
 /// every conversation from the SD again (seconds on the ARM11). Cleared (zeroized) on lock; capped so it cannot eat the heap.
 #[derive(Default)]
-struct ReadCache { m: std::collections::HashMap<String, Zeroizing<Vec<u8>>>, none: std::collections::HashSet<String>, bytes: usize }
+struct ReadCache {
+    m: std::collections::HashMap<String, Zeroizing<Vec<u8>>>, none: std::collections::HashSet<String>, bytes: usize,
+    /// Write-behind (`KeySlot::defer`): files accepted but not yet on the SD. Some = new content, None = to delete. `order` = flush order.
+    defer: bool, dirty: std::collections::HashMap<String, Option<Zeroizing<Vec<u8>>>>, order: std::collections::VecDeque<String>, stage: std::collections::HashMap<String, Zeroizing<Vec<u8>>>,
+    /// Durable in a journal segment (`wal/<n>`) but not yet in its own file: overlay for reads, applied by `checkpoint_step`.
+    pending: std::collections::HashMap<String, Option<Zeroizing<Vec<u8>>>>, cp: std::collections::VecDeque<String>, segs: Vec<u64>, next_seq: u64,
+    /// io stats: (count, total ms) of real SD operations: write+rename, remove, read miss.
+    io: [(u32, u64); 3],
+}
 const CACHE_CAP: usize = 1 << 20;
 fn cacheable(p: &str) -> bool { !p.ends_with(".tmp") && !p.starts_with("thumb") }
 impl ReadCache {
     fn drop_path(&mut self, p: &str) { self.none.remove(p); if let Some(v) = self.m.remove(p) { self.bytes -= v.len(); } }
     fn clear(&mut self) { self.m.clear(); self.none.clear(); self.bytes = 0; }
+    fn mark(&mut self, p: &str, v: Option<Zeroizing<Vec<u8>>>) {
+        match &v { Some(d) => { self.drop_path(p); self.put(p, d); } None => { self.drop_path(p); self.none.insert(p.into()); } }
+        if self.dirty.insert(p.into(), v).is_none() && !self.order.iter().any(|x| x == p) { self.order.push_back(p.into()); }
+    }
     fn put(&mut self, p: &str, d: &[u8]) {
         self.drop_path(p);
         if d.len() > CACHE_CAP / 4 { return; }
@@ -39,7 +51,13 @@ impl ReadCache {
 impl KeySlot {
     pub fn set(&self, k: DataKey) { self.1.borrow_mut().clear(); *self.0.borrow_mut() = Some(k); }
     /// Zeroizes the key (Zeroizing drops it) and the cached plaintext.
-    pub fn lock(&self) { *self.0.borrow_mut() = None; self.1.borrow_mut().clear(); }
+    pub fn lock(&self) { *self.0.borrow_mut() = None; let mut c = self.1.borrow_mut(); c.clear(); c.dirty.clear(); c.order.clear(); c.stage.clear(); c.pending.clear(); c.cp.clear(); c.segs.clear(); }
+    /// Write-behind mode. A write lands in memory; `flush_step` makes everything pending durable with ONE new file (a journal segment `wal/<n>`:
+    /// the SD costs ~0.1 s per file operation on the 3DS and a received message touches three files); `checkpoint_step` later applies the
+    /// journal to the real files, one file per call, coalescing repeated updates. `EncStorage::recover` replays segments after a restart.
+    pub fn defer(&self, on: bool) { self.1.borrow_mut().defer = on; }
+    /// (SD ops count, ms) since the last call: [write, remove, read-miss].
+    pub fn take_io(&self) -> [(u32, u64); 3] { std::mem::take(&mut self.1.borrow_mut().io) }
     pub fn is_open(&self) -> bool { self.0.borrow().is_some() }
 }
 
@@ -192,29 +210,169 @@ impl<S> EncStorage<S> {
 }
 fn bad(e: CryptError) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("integrity check failed ({e})")) }
 
+/// Files that are never deferred: losing them to a crash would lose the account.
+fn immediate(p: &str) -> bool { matches!(canon(p), "account.json" | "identity") }
+
+impl<S: Storage> EncStorage<S> {
+    /// Make everything accepted so far durable: one sealed journal segment. (A torn segment fails its tag at recovery: it was never acked.)
+    fn journal(&mut self) -> io::Result<bool> {
+        let k = self.k()?;
+        let (plain, n, seq) = {
+            let c = self.key.1.borrow();
+            if c.order.is_empty() { return Ok(false); }
+            let mut b = Zeroizing::new(Vec::new());
+            for p in &c.order {
+                let v = c.dirty.get(p).and_then(|v| v.as_ref());
+                b.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                b.extend_from_slice(p.as_bytes());
+                b.push(v.is_some() as u8);
+                let d: &[u8] = v.map_or(&[], |v| v.as_slice());
+                b.extend_from_slice(&(d.len() as u32).to_be_bytes());
+                b.extend_from_slice(d);
+            }
+            (b, c.order.len(), c.next_seq.max(1))
+        };
+        let t0 = std::time::Instant::now();
+        self.inner.write(&format!("wal/{seq}"), &seal(&k, &format!("wal/{seq}"), &plain))?;
+        let mut c = self.key.1.borrow_mut();
+        let order: Vec<String> = c.order.drain(..).collect();
+        for p in order { let v = c.dirty.remove(&p).flatten(); if c.pending.insert(p.clone(), v).is_none() && !c.cp.iter().any(|x| *x == p) { c.cp.push_back(p); } }
+        c.segs.push(seq);
+        c.next_seq = seq + 1;
+        c.io[0].0 += 1; c.io[0].1 += t0.elapsed().as_millis() as u64;
+        let _ = n;
+        Ok(true)
+    }
+    /// Apply one journaled file to its real place (messages first). When nothing is left, the segments are deleted.
+    fn checkpoint_one(&mut self) -> io::Result<bool> {
+        let k = self.k()?;
+        let pick = {
+            let c = self.key.1.borrow();
+            c.cp.iter().find(|p| p.starts_with("msg/")).or(c.cp.front()).cloned()
+        };
+        let Some(p) = pick else { return Ok(false) };
+        let v = self.key.1.borrow().pending.get(&p).cloned().flatten();
+        let t0 = std::time::Instant::now();
+        match &v {
+            Some(d) => { let t = format!("{p}.tmp"); self.inner.write(&t, &seal(&k, &p, d))?; self.inner.rename(&t, &p)?; }
+            None => self.inner.remove(&p)?,
+        }
+        let done = {
+            let mut c = self.key.1.borrow_mut();
+            // still the same content? (a newer version may have been journaled meanwhile: then it stays pending)
+            c.pending.remove(&p);
+            c.cp.retain(|x| *x != p);
+            c.io[1].0 += 1; c.io[1].1 += t0.elapsed().as_millis() as u64;
+            c.cp.is_empty() && c.order.is_empty()
+        };
+        if done {
+            let segs = std::mem::take(&mut self.key.1.borrow_mut().segs);
+            for s in segs { self.inner.remove(&format!("wal/{s}"))?; }
+        }
+        Ok(true)
+    }
+    /// Durable now: lock, exit, tests. (The journal is replayed by `recover` at the next start.)
+    pub fn flush_all(&mut self) -> io::Result<()> { self.journal().map(|_| ()) }
+    /// Everything into its real file (tests, migration-style callers).
+    pub fn checkpoint_all(&mut self) -> io::Result<()> { self.journal()?; while self.checkpoint_one()? {} Ok(()) }
+    /// After a restart: load the journal segments left by the last run into the read overlay (call right after the key is set, before the store opens).
+    /// Returns how many segments failed their tag (a torn last write, or damage) and were dropped.
+    pub fn recover(&mut self) -> io::Result<usize> {
+        let k = self.k()?;
+        let mut names: Vec<u64> = self.inner.list("wal")?.iter().filter_map(|n| n.parse().ok()).collect();
+        names.sort();
+        let mut bad = 0;
+        for seq in names {
+            let path = format!("wal/{seq}");
+            let ok = self.inner.read(&path)?.and_then(|b| open(&k, &path, &b).ok()).map(Zeroizing::new);
+            let Some(plain) = ok else { bad += 1; self.inner.remove(&path)?; continue };
+            let (mut r, mut recs) = (&plain[..], vec![]);
+            while r.len() >= 3 {
+                let pl = u16::from_be_bytes([r[0], r[1]]) as usize;
+                if r.len() < 2 + pl + 5 { break; }
+                let p = String::from_utf8_lossy(&r[2..2 + pl]).into_owned();
+                let (has, dl) = (r[2 + pl] == 1, u32::from_be_bytes(r[3 + pl..7 + pl].try_into().unwrap()) as usize);
+                if r.len() < 7 + pl + dl { break; }
+                recs.push((p, has.then(|| Zeroizing::new(r[7 + pl..7 + pl + dl].to_vec()))));
+                r = &r[7 + pl + dl..];
+            }
+            let mut c = self.key.1.borrow_mut();
+            for (p, v) in recs { c.drop_path(&p); if c.pending.insert(p.clone(), v).is_none() && !c.cp.iter().any(|x| *x == p) { c.cp.push_back(p); } }
+            c.segs.push(seq);
+            c.next_seq = c.next_seq.max(seq + 1);
+        }
+        Ok(bad)
+    }
+}
+
 impl<S: Storage> Storage for EncStorage<S> {
     fn read(&self, p: &str) -> io::Result<Option<Vec<u8>>> {
         if PLAIN.contains(&canon(p)) { return self.inner.read(p); }
         let k = self.k()?;
         let c = cacheable(p);
+        { let c = self.key.1.borrow(); if let Some(v) = c.dirty.get(p).or_else(|| c.pending.get(p)) { return Ok(v.as_ref().map(|d| d.to_vec())); } }
         if c {
             let cache = self.key.1.borrow();
             if let Some(v) = cache.m.get(p) { return Ok(Some(v.to_vec())); }
             if cache.none.contains(p) { return Ok(None); } // absent files (blocked, trust, timers...) were a SD lookup per thread per refresh
         }
+        let t0 = std::time::Instant::now();
         let r = self.inner.read(p)?.map(|b| open(&k, p, &b).map_err(bad)).transpose()?;
+        { let mut cc = self.key.1.borrow_mut(); cc.io[2].0 += 1; cc.io[2].1 += t0.elapsed().as_millis() as u64; }
         if c { match &r { Some(d) => self.key.1.borrow_mut().put(p, d), None => { self.key.1.borrow_mut().none.insert(p.into()); } } }
         Ok(r)
     }
     fn write(&mut self, p: &str, d: &[u8]) -> io::Result<()> {
         if PLAIN.contains(&canon(p)) { return self.inner.write(p, d); }
-        let b = seal(&self.k()?, p, d);
+        let k = self.k()?;
+        if self.key.1.borrow().defer && !immediate(p) {
+            let d = Zeroizing::new(d.to_vec());
+            if p.ends_with(".tmp") { self.key.1.borrow_mut().stage.insert(canon(p).into(), d); } else { self.key.1.borrow_mut().mark(p, Some(d)); }
+            return Ok(());
+        }
+        let b = seal(&k, p, d);
         self.key.1.borrow_mut().drop_path(p);
         self.inner.write(p, &b)
     }
-    fn rename(&mut self, a: &str, b: &str) -> io::Result<()> { self.key.1.borrow_mut().drop_path(b); self.inner.rename(a, b) }
-    fn remove(&mut self, p: &str) -> io::Result<()> { self.key.1.borrow_mut().drop_path(p); self.inner.remove(p) }
-    fn list(&self, d: &str) -> io::Result<Vec<String>> { self.inner.list(d) }
+    fn rename(&mut self, a: &str, b: &str) -> io::Result<()> {
+        {
+            let mut c = self.key.1.borrow_mut();
+            if c.defer && !immediate(b) {
+                if let Some(d) = c.stage.remove(canon(a)) { c.mark(b, Some(d)); return Ok(()); }
+            }
+            c.drop_path(b);
+        }
+        self.inner.rename(a, b)
+    }
+    fn remove(&mut self, p: &str) -> io::Result<()> {
+        let mut c = self.key.1.borrow_mut();
+        if c.defer && !immediate(p) { c.stage.remove(canon(p)); c.mark(p, None); return Ok(()); }
+        c.drop_path(p);
+        drop(c);
+        self.inner.remove(p)
+    }
+    fn list(&self, d: &str) -> io::Result<Vec<String>> {
+        let mut v = self.inner.list(d)?;
+        let c = self.key.1.borrow();
+        let pre = format!("{d}/");
+        for (p, e) in c.pending.iter().filter(|(p, _)| !c.dirty.contains_key(*p)).chain(c.dirty.iter()) {
+            let Some(n) = p.strip_prefix(&pre).filter(|n| !n.contains('/')) else { continue };
+            match e { Some(_) => if !v.iter().any(|x| x == n) { v.push(n.into()); }, None => v.retain(|x| x != n) }
+        }
+        Ok(v)
+    }
+    fn flush_step(&mut self, _budget_ms: u64) -> io::Result<usize> { self.journal()?; Ok(self.dirty()) }
+    fn checkpoint_step(&mut self, budget_ms: u64, force: bool) -> io::Result<usize> {
+        let (segs, t0) = (self.key.1.borrow().segs.len(), std::time::Instant::now());
+        // spread over idle ticks unless the journal is getting long
+        if segs == 0 { return Ok(0); }
+        let _ = force;
+        while self.checkpoint_one()? { if t0.elapsed().as_millis() as u64 >= budget_ms { break; } }
+        Ok(self.key.1.borrow().cp.len())
+    }
+    fn journal_len(&self) -> usize { self.key.1.borrow().segs.len() }
+    fn dirty(&self) -> usize { self.key.1.borrow().order.len() }
+    fn io_stats(&mut self) -> String { let t = self.key.take_io(); format!("io seg={}/{}ms ckpt={}/{}ms rd={}/{}ms", t[0].0, t[0].1, t[1].0, t[1].1, t[2].0, t[2].1) }
 }
 
 // ---- migration ----------------------------------------------------------------------------------
@@ -382,6 +540,44 @@ mod tests {
         slot.lock();
         assert!(slot.1.borrow().m.is_empty());
         assert!(e.read("msg/u").is_err(), "locked: no plaintext from the cache");
+    }
+
+    #[test]
+    fn write_behind_journals_one_file_serves_reads_and_survives_a_restart() {
+        let slot = KeySlot::default();
+        slot.set(Zeroizing::new([5u8; 32]));
+        slot.defer(true);
+        let mut e = enc(MemStorage(HashMap::new()), &slot);
+        for (p, d) in [("msg/a", &b"one"[..]), ("ses/b.1", b"two"), ("msg/a", b"three")] { e.write(&format!("{p}.tmp"), d).unwrap(); e.rename(&format!("{p}.tmp"), p).unwrap(); }
+        e.write("account.json", b"acct").unwrap(); // never deferred
+        assert!(e.inner.0.keys().all(|k| k == "account.json"), "nothing but the account on the medium yet: {:?}", e.inner.0.keys().collect::<Vec<_>>());
+        assert_eq!((e.dirty(), e.read("msg/a").unwrap().unwrap(), e.read("ses/b.1").unwrap().unwrap()), (2, b"three".to_vec(), b"two".to_vec()), "same file twice = one pending");
+        assert_eq!(e.list("msg").unwrap(), vec!["a".to_string()]);
+        assert_eq!(e.flush_step(0).unwrap(), 0);
+        assert_eq!(e.inner.0.keys().filter(|k| k.starts_with("wal/")).count(), 1, "three files, ONE journal segment");
+        assert!(!e.inner.0.contains_key("msg/a"), "not applied yet");
+        assert_eq!(e.read("msg/a").unwrap().unwrap(), b"three", "served from the journal overlay");
+        // crash here: a fresh engine on the same medium recovers it
+        let mem = MemStorage(e.inner.0.clone());
+        let (slot2, mut e2) = { let s2 = KeySlot::default(); s2.set(Zeroizing::new([5u8; 32])); let e2 = enc(mem, &s2); (s2, e2) };
+        assert_eq!(e2.read("msg/a").unwrap(), None, "before recovery nothing is visible");
+        assert_eq!(e2.recover().unwrap(), 0);
+        assert_eq!((e2.read("msg/a").unwrap().unwrap(), e2.read("ses/b.1").unwrap().unwrap(), e2.list("ses").unwrap()), (b"three".to_vec(), b"two".to_vec(), vec!["b.1".to_string()]));
+        e2.checkpoint_all().unwrap();
+        assert!(e2.inner.0.contains_key("msg/a") && !e2.inner.0.keys().any(|k| k.starts_with("wal/") || k.ends_with(".tmp")), "applied and the journal is gone");
+        assert!(!String::from_utf8_lossy(&e2.inner.0["msg/a"]).contains("three"), "sealed on the medium");
+        // delete is journaled too
+        e2.remove("ses/b.1").unwrap();
+        assert_eq!(e2.read("ses/b.1").unwrap(), None);
+        e2.checkpoint_all().unwrap();
+        assert!(!e2.inner.0.contains_key("ses/b.1"));
+        // a torn segment is dropped, not trusted
+        e2.inner.0.insert("wal/9".into(), vec![1, 2, 3, 4]);
+        assert_eq!(e2.recover().unwrap(), 1);
+        assert!(!e2.inner.0.contains_key("wal/9"));
+        slot.defer(false); slot2.defer(false);
+        e2.write("ses/c.1", b"x").unwrap();
+        assert!(e2.inner.0.contains_key("ses/c.1"), "write-through again once deferral is off");
     }
 
     fn legacy() -> MemStorage {

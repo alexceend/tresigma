@@ -94,7 +94,9 @@ ctx_ok:;
 	int e0 = errno, pr = 0, rev = 0;
 	if (r < 0 && (e0 == EINPROGRESS || e0 == EAGAIN || e0 == EWOULDBLOCK)) {
 		// libctru's getsockopt(SO_ERROR) is unreliable: decide from poll's revents (POLLOUT without POLLERR/POLLHUP = connected)
-		struct pollfd p = { k->fd, POLLOUT, 0 }; pr = poll(&p, 1, CONNECT_MS); rev = p.revents;
+		struct pollfd p = { k->fd, POLLOUT, 0 }; u64 cend = osGetTime() + CONNECT_MS;
+		do { p.revents = 0; pr = poll(&p, 1, 200); if (pr == 0 && !aptMainLoop()) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; } } while (pr == 0 && osGetTime() < cend); // 200 ms slices: HOME stays answerable
+		rev = p.revents;
 		r = (pr == 1 && (rev & POLLOUT) && !(rev & (POLLERR | POLLHUP | POLLNVAL))) ? 0 : -1;
 	}
 	if (r < 0) { snprintf(err, sizeof err, "TCP connect failed or timed out (errno %d poll %d rev 0x%x)", e0, pr, rev); tc_close(h); return -1; }
@@ -114,6 +116,7 @@ ctx_ok:;
 	int e;
 	while ((r = wolfSSL_connect(k->ssl)) != WOLFSSL_SUCCESS && ((e = wolfSSL_get_error(k->ssl, r)) == WOLFSSL_ERROR_WANT_READ || e == WOLFSSL_ERROR_WANT_WRITE)) {
 		if (osGetTime() > end) { snprintf(err, sizeof err, "TLS handshake timed out"); tc_close(h); return -1; }
+		if (!aptMainLoop()) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; }
 	}
 	if (r != WOLFSSL_SUCCESS) {
 		fail("TLS handshake", wolfSSL_get_error(k->ssl, r));

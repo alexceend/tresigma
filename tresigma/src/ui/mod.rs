@@ -755,4 +755,5 @@ pub fn run<B: Backend>(gfx: &Gfx, hid: &mut Hid, be: B) {
         if !app.update(&read_input(hid)) { break; }
         present(&mut app, gfx);
     }
+    app.be.shutdown();
 }

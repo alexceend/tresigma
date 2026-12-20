@@ -207,6 +207,10 @@ pub struct Engine<S: Storage, N: Net> {
     /// Server guids of group frames we already unsealed and found no sender key for: a redelivery is not unsealed again (about 3 s each on the ARM11).
     held_guids: std::collections::HashSet<String>,
     pub unseals: u32,
+    /// Acks wait until the state their frame changed is on the SD (write-behind): a crash then means redelivery, never loss.
+    acks: Vec<Vec<u8>>,
+    dirty_n: usize,
+    io_last: String,
     dl_seen: Instant, // last time dl_step looked at the socket: time spent frozen elsewhere is not the server's silence
     /// Retry requests waiting for a quiet moment, and how many this run has sent (cap `MAX_RETRY_REQ`).
     retry_q: Vec<receive::Retry>,
@@ -253,7 +257,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -282,7 +286,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} clock={} gt={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }, format!("titles={} todo={} tried={} cred={} dead={} ms={:?} {}", self.titles.len(), self.gt_todo.len(), self.gt_tried.len(), self.gt_cred.is_some(), self.gt_dead, self.gt_ms, self.gt_ev)) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} dirty={} {} clock={} gt={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, self.dirty_n, self.store.shared().borrow_mut().io_stats(), if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }, format!("titles={} todo={} tried={} cred={} dead={} ms={:?} {}", self.titles.len(), self.gt_todo.len(), self.gt_tried.len(), self.gt_cred.is_some(), self.gt_dead, self.gt_ms, self.gt_ev)) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -341,11 +345,36 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// One REST request over the authenticated socket (used for the attachment upload form).
     pub fn rest(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { self.request(verb, path, body) }
 
+    /// Put pending files on the SD for a few ms and, once nothing is pending, send the acks that were waiting for it.
+    fn flush_and_ack(&mut self) {
+        let budget = if self.busy { 30 } else { 150 };
+        let r = self.store.shared().borrow_mut().flush_step(budget);
+        match r {
+            Ok(n) => self.dirty_n = n,
+            Err(e) => { self.warn = format!("disco: {e}"); return; }
+        }
+        if self.dirty_n == 0 && !self.acks.is_empty() && self.up {
+            for a in std::mem::take(&mut self.acks) { if let Err(e) = self.net.send(&a) { self.drop_conn(e); break; } }
+        }
+        // apply the journal to the real files in the gaps: one file a tick while the UI is in use, more when idle or when it piles up
+        let jl = self.store.shared().borrow().journal_len();
+        if jl > 0 && (!self.busy || jl > 8) && self.acks.is_empty() {
+            if let Err(e) = self.store.shared().borrow_mut().checkpoint_step(if self.busy { 40 } else { 150 }, jl > 8) { self.warn = format!("disco: {e}"); }
+        }
+    }
+    /// Everything pending to the SD now (lock, exit); acks go out if the socket is still up.
+    pub fn flush_all(&mut self) {
+        if let Err(e) = self.store.shared().borrow_mut().flush_step(u64::MAX) { self.warn = format!("disco: {e}"); return; }
+        self.dirty_n = 0;
+        self.flush_and_ack();
+    }
+
     fn drop_conn(&mut self, why: String) {
         self.up = false;
         self.net.close();
         // frames of the dead socket: their request ids mean nothing on the next one (an ack would hit another message); the server redelivers
         self.held.clear();
+        self.acks.clear(); // their frames come back on the next socket
         self.replay_q.clear(); // held_guids survive on purpose: the redelivery after reconnect is what they are for
         self.backlog.clear();
         self.fails += 1;
@@ -411,7 +440,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Ok((c, age)) if c >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S => {
                         self.held_guids.remove(guid);
                         self.last_ev = "senderkey: no key after 3 deliveries over hours: acked and dropped".into();
-                        if let Err(e) = self.net.send(&receive::ack(*id, 200)) { self.drop_conn(e); }
+                        self.acks.push(receive::ack(*id, 200));
                     }
                     Ok(_) => { self.last_ev = "senderkey: still held (not unsealed again)".into(); if self.held.len() < MAX_HELD { self.held.push(f.to_vec()); } }
                     Err(e) => self.warn = format!("recepcion: {e}"),
@@ -477,9 +506,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::CallLog { .. } => n.push(Notice::Changed),
                     _ => {}
                 }
-                if let Some(r) = h.response {
-                    if let Err(e) = self.net.send(&r) { self.drop_conn(e); }
-                }
+                if let Some(r) = h.response { self.acks.push(r); }
             }
         }
     }
@@ -949,6 +976,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.next_sweep = now + Duration::from_secs(20);
             if self.sweep_expired(now_ms(), 3) > 0 { n.push(Notice::Changed); }
         }
+        self.flush_and_ack();
         if !self.up {
             if now < self.next_try { return n; }
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
@@ -966,6 +994,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         for i in 0..4 {
             // each frame is a sealed-sender decrypt (seconds on the ARM11): stop after ~300 ms, or after one while the user is touching the console
             if i > 0 && (self.busy || now.elapsed() > Duration::from_millis(300)) { break; }
+            if self.dirty_n > 12 { break; } // the SD is behind: let it catch up before taking more state
             let f = match self.backlog.pop_front() {
                 Some(f) => Some(f),
                 None => match self.net.poll(if i == 0 { poll_ms } else { 0 }) { Ok(f) => f, Err(e) => { self.drop_conn(e); n.push(Notice::Changed); return n; } },

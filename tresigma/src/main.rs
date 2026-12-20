@@ -300,6 +300,7 @@ mod simdemo {
             }
             ui::present(&mut app, gfx);
         }
+        app.be.shutdown();
         let msgs = app.be.messages(1);
         log(&format!("DONE stage {stage} frames {frames} msgs {} heap peak {peak}K linear free min {min_free}K", msgs.len()));
         for m in &msgs { log(&format!("  {} {}", if m.from_me { "me " } else { "bob" }, m.text)); }

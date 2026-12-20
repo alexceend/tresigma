@@ -1510,9 +1510,39 @@ mod tests {
         assert!(group_rows(&e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
         assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag());
     }
+    /// Write-behind: messages are readable at once, their ack waits until the SD has them, and nothing is lost when the SD fails for a while.
+    #[test]
+    fn acks_wait_for_the_flush_and_a_failing_sd_loses_nothing() {
+        use crate::crypt::{EncStorage, KeySlot};
+        let mut rng = StdRng::from_os_rng();
+        let (slot, broken) = (KeySlot::default(), Rc::new(Cell::new(false)));
+        slot.set(zeroize::Zeroizing::new([9u8; 32]));
+        let a = link(&mut rng);
+        let store = Store::from_account(EncStorage::new(Flaky(MemStorage::default(), broken.clone()), slot.clone()), &a).unwrap();
+        slot.defer(true);
+        let mut net = FakeNet::new(&a);
+        net.first = None;
+        let mut e = Engine::new(store, a, net);
+        e.min_backoff = Duration::ZERO;
+        e.quiet = true;
+        while !e.online() { e.tick(&mut rng, 0); }
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        let acks = e.net.acks.len();
+        broken.set(true);
+        e.net.push_peer_text("hola con el disco roto", 5_000);
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        assert_eq!(e.db.load(BOB_ACI).unwrap().len(), 1, "readable straight away");
+        assert_eq!(e.net.acks.len(), acks, "not acked while it is only in memory");
+        assert!(e.diag().contains("dirty="), "{}", e.diag());
+        broken.set(false);
+        for _ in 0..10 { e.tick(&mut rng, 0); }
+        assert!(e.net.acks.len() > acks, "acked once on the medium");
+        assert_eq!(e.store.shared().borrow().dirty(), 0);
+        assert!(e.store.shared().borrow().read("msg/bbbbbbbb-2222-4222-8333-555555555555").unwrap().is_some());
+    }
+
 
     /// A frame that lacks its sender key is unsealed once; its redeliveries (reconnects) cost no decrypt and are not acked,
-    /// and it still opens after the distribution message arrives.
     #[test]
     fn redelivered_held_frames_are_not_unsealed_again() {
         let mut rng = StdRng::from_os_rng();
@@ -1523,6 +1553,7 @@ mod tests {
         e.net.out.push_back(carla_msg.clone());
         let t0 = Instant::now();
         while !e.diag().contains("group=[0, 0, 1]") { assert!(t0.elapsed() < Duration::from_secs(5), "{}", e.diag()); e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(5)); }
+        for _ in 0..5 { e.tick(&mut rng, 0); } // acks leave one tick after their frame (they wait for the flush)
         let (base, acks) = (e.unseals, e.net.acks.len());
         for _ in 0..3 { e.net.out.push_back((Instant::now(), carla_msg.1.clone())); } // three redeliveries
         for _ in 0..30 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
@@ -1667,6 +1698,7 @@ mod tests {
         e.net.push_group_chat(Duration::ZERO, true); // Carla's message arrives BEFORE her distribution message
         run_until(&mut e, &mut rng, |e| group_rows(e).len() == 3);
         rows_ok(&e);
+        for _ in 0..5 { e.tick(&mut rng, 0); } // acks leave one tick after their frame (they wait for the flush)
         assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag()); // one frame was held
         // every frame (2 distribution messages, 3 group messages, queue-empty) was acked exactly once, the held one only after it opened
         let mut a: Vec<u64> = e.net.acks.iter().copied().filter(|i| *i > 2).collect(); // ids 1-2 collide with Bob's first message / queue-empty

@@ -51,6 +51,10 @@ pub fn ws_response(id: u64, status: u64) -> Vec<u8> {
 }
 
 // ---- WebSocket over TLS ----
+/// Let the system process HOME / sleep / exit requests while a blocking wait keeps the app away from its frame loop (an engine tick can last
+/// seconds on the ARM11). False = the system wants the app gone.
+pub fn pump() -> bool { extern "C" { fn aptMainLoop() -> bool; } unsafe { aptMainLoop() } }
+
 pub struct Ws { inb: Vec<u8>, msg: wire::Reasm }
 pub enum Ev { Msg(Vec<u8>), None }
 impl Ws {
@@ -94,6 +98,7 @@ impl Ws {
     }
     /// Wait up to `ms` for a complete data message; answers ping/close itself.
     pub fn poll(&mut self, ms: i32) -> R<Ev> {
+        if !pump() { return Err("saliendo".into()); }
         loop {
             if let Some(f) = wire::parse_frame(&self.inb).map_err(String::from)? {
                 self.inb.drain(..f.used);
@@ -137,6 +142,7 @@ impl Net for TlsNet {
         Ok(())
     }
     fn dl_read(&mut self, ms: i32) -> R<Option<Vec<u8>>> {
+        if !pump() { return Err("saliendo".into()); }
         let mut b = vec![0u8; 8192];
         let n = unsafe { tc_read(1, b.as_mut_ptr(), b.len() as c_int, ms) };
         match n {

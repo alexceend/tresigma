@@ -31,6 +31,16 @@ pub trait Storage {
     fn remove(&mut self, path: &str) -> io::Result<()>;
     /// File names (not paths) directly in `dir`; missing dir = empty.
     fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+    /// Write-behind stores: persist pending files for about `budget_ms` (at least one file) and return how many are still pending.
+    fn flush_step(&mut self, _budget_ms: u64) -> io::Result<usize> { Ok(0) }
+    /// Files accepted but not yet on the medium.
+    fn dirty(&self) -> usize { 0 }
+    /// Journal-style stores: apply the journal to the real files for about `budget_ms`; returns files still to apply.
+    fn checkpoint_step(&mut self, _budget_ms: u64, _force: bool) -> io::Result<usize> { Ok(0) }
+    /// Journal segments waiting to be applied.
+    fn journal_len(&self) -> usize { 0 }
+    /// Real medium operations since the last call, as a diag fragment (empty when not tracked).
+    fn io_stats(&mut self) -> String { String::new() }
 }
 
 /// `std::fs` backed storage rooted at a directory (`sdmc:/3ds/tresigma/` on the console).

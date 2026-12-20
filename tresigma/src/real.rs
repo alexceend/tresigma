@@ -261,6 +261,8 @@ fn diag_log(dir: &str, line: &str) {
 
 fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
     let fs = || EncStorage::new(FsStorage(std::path::PathBuf::from(dir)), slot.clone());
+    // journal left by the last run (crash, battery, exit mid-checkpoint): replay it before anything reads the store
+    fs().recover().map_err(|e| format!("journal: {e}"))?;
     // account.json is written first; the protocol store is created from it on first run (or after a crash in between).
     let store = Store::open(fs()).or_else(|e| match e { tresigma_core::Error::BadMessage("no identity file") => Store::from_account(fs(), &a), e => Err(e) }) // an integrity failure must not be papered over by re-creating the identity
         .map_err(|e| format!("almacen: {e}"))?;
@@ -274,6 +276,7 @@ fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
 impl RealBackend {
     pub fn new(dir: &'static str) -> Self {
         let slot = KeySlot::default();
+        slot.defer(true); // write-behind: the engine flushes a file per tick and holds each ack until its state is on the SD
         let raw = FsStorage(std::path::PathBuf::from(dir));
         let db = MessageDb::new(Rc::new(RefCell::new(EncStorage::new(FsStorage(std::path::PathBuf::from(dir)), slot.clone()))));
         let phase = match crypt::has_keys(&raw) {
@@ -478,6 +481,7 @@ impl Backend for RealBackend {
     }
     fn lock_wait(&self) -> u32 { self.wait_until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32 }
     fn idle_limit(&self) -> Option<Duration> { Some(self.idle) }
+    fn shutdown(&mut self) { if let Phase::Run(e) = &mut self.phase { e.flush_all(); } }
     fn ui_busy(&mut self, b: bool) { self.ui_busy = b; if let Phase::Run(e) = &mut self.phase { e.busy = b; } }
     fn unlock(&mut self, pass: &str) -> Result<(), String> {
         if !matches!(self.phase, Phase::Locked) { return Ok(()); }
@@ -498,6 +502,7 @@ impl Backend for RealBackend {
     fn lock(&mut self) {
         if matches!(self.phase, Phase::Dead(_)) { self.slot.lock(); }
         if !matches!(self.phase, Phase::Run(_)) { return; }
+        if let Phase::Run(e) = &mut self.phase { e.flush_all(); } // before the key goes: pending files are sealed with it
         self.phase = Phase::Locked; // drops the engine: Account (zeroized on drop), Store, TlsNet
         unsafe { ts_close() };
         self.slot.lock();
@@ -618,7 +623,7 @@ impl Backend for RealBackend {
                 // at most one diag line per 2 s: a FAT open+append per received frame was itself a stall
                 if self.last_diag_at.elapsed() >= Duration::from_secs(2) {
                     let d = format!("{} | {}", e.diag(), self.media.diag());
-                    if d != self.last_diag { diag_log(self.dir, &format!("{d} | {} {}", slow_take(), e.take_slow())); self.last_diag = d; }
+                    if d != self.last_diag { diag_log(self.dir, &format!("{d} | {} {} tls={}", slow_take(), e.take_slow(), if cfg!(feature = "tls-wolfssl") { "wolfssl" } else { "mbedtls" })); self.last_diag = d; }
                     self.last_diag_at = Instant::now();
                 }
                 // panic = "abort": an RNG failure (PS service down) inside tick would kill the app, so probe first and just skip the tick

@@ -59,6 +59,8 @@ pub trait Backend {
     fn idle_limit(&self) -> Option<std::time::Duration> { None }
     /// True while the user is pressing/touching: the backend should postpone background work.
     fn ui_busy(&mut self, _busy: bool) {}
+    /// The app is about to exit: persist everything pending.
+    fn shutdown(&mut self) {}
     fn list_threads(&self) -> Vec<Thread>;
     fn messages(&self, thread: u32) -> Vec<Msg>;
     fn send_text(&mut self, thread: u32, text: &str);
