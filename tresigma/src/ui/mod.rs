@@ -577,9 +577,10 @@ impl<B: Backend> App<B> {
             if t.unread > 0 { top.rrect(380, y + 5, 16, 16, OKC); top.text_c(388, y + 5, &t.unread.to_string(), BG); }
         }
         top.fill(0, 184, 400, 1, DIM);
+        let hint = "Y: cuenta/desvincular  SELECT: acerca de"; // also with no chats yet
+        top.text(392 - Canvas::width(hint), 188, hint, DIM);
         if let Some(t) = self.threads.get(self.sel) {
-            top.text(8, 188, &t.name, ACC);
-            top.text(392 - Canvas::width("SELECT: acerca de"), 188, "SELECT: acerca de", DIM);
+            top.text_fit(8, 188, &t.name, 90, ACC);
             for (i, l) in wrap(&t.last, 384).iter().take(2).enumerate() { top.text(8, 205 + i as i32 * LINE, l, FG); }
         }
 
