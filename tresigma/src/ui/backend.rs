@@ -59,6 +59,10 @@ pub trait Backend {
     fn idle_limit(&self) -> Option<std::time::Duration> { None }
     /// True while the user is pressing/touching: the backend should postpone background work.
     fn ui_busy(&mut self, _busy: bool) {}
+    /// Lines describing what the app keeps on the SD (sizes, message counts).
+    fn storage_report(&self) -> Vec<String> { vec![] }
+    /// Remove this device from the Signal account and wipe the local data (`keep_history`: keep chats and photos). The app locks afterwards.
+    fn unlink(&mut self, _keep_history: bool) -> Result<(), String> { Err("no disponible".into()) }
     /// The app is about to exit: persist everything pending.
     fn shutdown(&mut self) {}
     fn list_threads(&self) -> Vec<Thread>;

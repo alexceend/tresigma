@@ -1,6 +1,8 @@
 // Thin mbedtls 2.28 TLS1.2 client shim (deadline-bounded connect + handshake, poll-timeout reads).
 // DNS (getaddrinfo) is the one step that still has no timeout: libctru gives no async resolver.
 #include <3ds.h>
+/* set by the UI thread (net.rs pump) from aptMainLoop(): connect threads must not call libctru's APT loop themselves */
+volatile int ts_abort = 0;
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -78,7 +80,7 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 	if (r < 0 && (e0 == EINPROGRESS || e0 == EAGAIN || e0 == EWOULDBLOCK)) {
 		// libctru's getsockopt(SO_ERROR) is unreliable: decide from poll's revents (POLLOUT without POLLERR/POLLHUP = connected)
 		struct pollfd p = { k->fd, POLLOUT, 0 }; u64 cend = osGetTime() + CONNECT_MS;
-		do { p.revents = 0; pr = poll(&p, 1, 200); if (pr == 0 && !aptMainLoop()) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; } } while (pr == 0 && osGetTime() < cend); // 200 ms slices: HOME stays answerable
+		do { p.revents = 0; pr = poll(&p, 1, 200); if (pr == 0 && ts_abort) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; } } while (pr == 0 && osGetTime() < cend); // 200 ms slices: HOME stays answerable
 		rev = p.revents;
 		r = (pr == 1 && (rev & POLLOUT) && !(rev & (POLLERR | POLLHUP | POLLNVAL))) ? 0 : -1;
 	}
@@ -113,7 +115,7 @@ int tc_connect(int h, const char *host, const unsigned char *cader, unsigned cal
 	u64 t0 = osGetTime(), end = t0 + HANDSHAKE_MS;
 	while ((r = mbedtls_ssl_handshake(&k->ssl)) == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) {
 		if (osGetTime() > end) { snprintf(err, sizeof err, "TLS handshake timed out"); tc_close(h); return -1; }
-		if (!aptMainLoop()) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; }
+		if (ts_abort) { snprintf(err, sizeof err, "exiting"); tc_close(h); return -1; }
 	}
 	if (r) { fail("TLS handshake", r);
 #ifdef TS_TLS_TEST

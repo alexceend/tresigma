@@ -26,7 +26,7 @@ pub struct Input { pub down: KeyPad, pub held: KeyPad, pub touch: Option<(i32, i
 impl Input { fn any(&self) -> bool { !self.down.is_empty() || !self.held.is_empty() || self.touch.is_some() } }
 
 #[derive(PartialEq, Clone, Copy)]
-pub enum Scr { Link, List, Chat, Viewer, Rec, Safety, About }
+pub enum Scr { Link, List, Chat, Viewer, Rec, Safety, About, Account }
 
 type R4 = (i32, i32, i32, i32);
 fn inr(r: R4, t: Option<(i32, i32)>) -> bool { t.is_some_and(|(x, y)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3) }
@@ -141,13 +141,15 @@ pub struct App<B: Backend> {
     cd_last: Instant,
     /// About screen: first visible line.
     about_top: usize,
+    /// Account screen: report lines, the confirm step, and which unlink (keep history?) is waiting for its "working" frame.
+    acc_lines: Vec<String>, acc_confirm: bool, acc_work: Option<bool>,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now(), about_top: 0 };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now(), about_top: 0, acc_lines: vec![], acc_confirm: false, acc_work: None };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -226,6 +228,35 @@ impl<B: Backend> App<B> {
         if d.contains(KeyPad::B) || (inp.tdown && inr(R_ABOUT_BACK, t)) { self.scr = Scr::List; }
         self.dirty = 2;
     }
+    fn update_account(&mut self, inp: &Input) {
+        let d = &inp.down;
+        self.dirty = 2;
+        if let Some(keep) = self.acc_work.take() { // the frame saying "Desvinculando..." has been drawn
+            match self.be.unlink(keep) {
+                Ok(()) => { self.be.att_stop(); self.be.voice_cancel(); self.drop_ui(); self.toast = Some(("Desvinculado. Desbloquea para vincular de nuevo (QR)".into(), TOAST_FRAMES)); }
+                Err(e) => { self.acc_confirm = false; self.toast = Some((format!("No se pudo desvincular: {e}"), TOAST_FRAMES)); }
+            }
+            return;
+        }
+        if self.acc_confirm {
+            if d.contains(KeyPad::A) { self.acc_work = Some(false); } // unlink and wipe everything
+            else if d.contains(KeyPad::X) { self.acc_work = Some(true); } // unlink, keep chats and photos
+            else if d.contains(KeyPad::B) { self.acc_confirm = false; }
+        } else if d.contains(KeyPad::X) { self.acc_confirm = true; }
+        else if d.contains(KeyPad::B) { self.scr = Scr::List; }
+    }
+    fn draw_account(&self, top: &mut Canvas, bot: &mut Canvas) {
+        top.clear(BG);
+        top.fill(0, 0, 400, 22, PANEL);
+        top.blit(4, 2, 18, 18, LOGO); top.text(26, 3, "Cuenta y almacenamiento", ACC);
+        for (i, l) in self.acc_lines.iter().enumerate() { top.text_fit(8, 30 + i as i32 * (LINE + 4), l, 384, FG); }
+        bot.clear(BG);
+        if self.acc_work.is_some() { bot.text_c(160, 100, "Desvinculando...", WARN); return; }
+        let msg = if self.acc_confirm { "Esto quita la consola de tu cuenta de Signal." } else { "Desvincular quita esta consola de tu cuenta." };
+        for (i, l) in wrap(msg, 300).iter().enumerate() { bot.text(10, 10 + i as i32 * LINE, l, WARN); }
+        let btns: &[&str] = if self.acc_confirm { &["A: desvincular y borrar todo", "X: desvincular, guardar chats", "B: cancelar"] } else { &["X: desvincular...", "B: atras"] };
+        for (i, l) in btns.iter().enumerate() { bot.text(10, 70 + i as i32 * (LINE + 8), l, FG); }
+    }
     fn draw_about(&self, top: &mut Canvas, bot: &mut Canvas) {
         top.clear(BG);
         top.fill(0, 0, 400, 22, PANEL);
@@ -297,6 +328,10 @@ impl<B: Backend> App<B> {
         self.be.att_stop();
         self.be.voice_cancel();
         self.be.lock();
+        self.drop_ui();
+    }
+    /// Forget everything decrypted that the UI holds (the backend is already locked).
+    fn drop_ui(&mut self) {
         self.chat = None;
         self.threads.clear();
         self.draft.zeroize();
@@ -410,10 +445,12 @@ impl<B: Backend> App<B> {
                 }
                 if d.contains(KeyPad::A) { self.open_chat(); }
                 if d.contains(KeyPad::SELECT) { self.about_top = 0; self.scr = Scr::About; self.dirty = 2; }
+                if d.contains(KeyPad::Y) { self.acc_lines = self.be.storage_report(); self.acc_confirm = false; self.scr = Scr::Account; self.dirty = 2; }
             }
             Scr::Rec => self.update_rec(inp),
             Scr::Safety => self.update_safety(inp),
             Scr::About => self.update_about(inp),
+            Scr::Account => self.update_account(inp),
             Scr::Chat if self.typing => {
                 match self.kbd.handle(inp, &mut self.draft) { KbdEv::Send => self.send(), KbdEv::Close => self.typing = false, KbdEv::None => {} }
             }
@@ -483,6 +520,7 @@ impl<B: Backend> App<B> {
             Scr::Rec => self.draw_rec(top, bot),
             Scr::Safety => self.draw_safety(top, bot),
             Scr::About => self.draw_about(top, bot),
+            Scr::Account => self.draw_account(top, bot),
             Scr::Chat => { self.draw_chat(top); if self.typing { self.kbd.draw(bot, &self.draft) } else { self.draw_chat_bottom(bot) } }
         }
         if let (Some((t, _)), false) = (&self.toast, self.scr == Scr::Link) { Self::draw_toast(top, t); }

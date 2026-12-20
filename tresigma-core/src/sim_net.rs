@@ -707,6 +707,7 @@ impl FakeNet {
             ("GET", p) if p.starts_with("/v1/certificate/auth/group?") => self.group_credentials(p),
             ("GET", p) if p.starts_with("/v1/profile/") => self.profile(&p["/v1/profile/".len()..]),
             ("PUT", p) if p.starts_with("/v1/messages/") => self.put_messages(&p["/v1/messages/".len()..].to_string(), &body),
+            ("DELETE", p) if p.starts_with("/v1/devices/") => (204, vec![]),
             _ => (404, vec![]),
         }
     }
@@ -1549,6 +1550,17 @@ mod tests {
         assert!(group_rows(&e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
         assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag());
     }
+    /// "Desvincular": the device removes itself with `DELETE /v1/devices/<id>`; offline it refuses without touching anything.
+    #[test]
+    fn unlink_deletes_this_device_and_refuses_offline() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        assert!(e.unlink_device().unwrap_err().contains("Sin conexion"));
+        while !e.online() { e.tick(&mut rng, 0); }
+        e.unlink_device().unwrap();
+        assert!(e.net.log.iter().any(|l| l.starts_with("DELETE /v1/devices/")), "{:?}", e.net.log);
+    }
+
     /// The real server holds queue-empty back while a frame stays unacked (held group frames): silence must count as "backlog through".
     #[test]
     fn silence_after_connect_counts_as_backlog_through() {

@@ -20,6 +20,9 @@ use std::{collections::VecDeque, time::{Duration, Instant, SystemTime}};
 /// The authenticated websocket as the engine sees it. `poll` waits at most `ms` for one binary frame.
 pub trait Net {
     fn connect(&mut self) -> Result<(), String>;
+    /// Start connecting without freezing the caller: Ok(true) = connected, Ok(false) = still dialing (call `connect_poll` every tick). Default: blocking `connect`.
+    fn connect_start(&mut self) -> Result<bool, String> { self.connect().map(|_| true) }
+    fn connect_poll(&mut self) -> Result<bool, String> { Ok(true) }
     fn poll(&mut self, ms: i32) -> Result<Option<Vec<u8>>, String>;
     fn send(&mut self, frame: &[u8]) -> Result<(), String>;
     fn close(&mut self);
@@ -243,6 +246,7 @@ pub struct Engine<S: Storage, N: Net> {
     gt_ms: [u32; 3], // last credential verification / presentation / whole download+decode (ms), diagnostics only
     /// Last frame (or connect): the real server never sends queue-empty while a held group frame stays unacked, so 4 s of silence counts as "backlog through".
     pub(crate) rx_at: Instant,
+    dialing: bool,
     /// Anything at all from the server (keepalive replies included): a half-open socket (wifi gone to sleep, NAT timeout) looks "up" forever otherwise.
     heard: Instant,
     pub(crate) synced: bool,    // the server said "queue empty" on this connection: the initial backlog is through
@@ -264,7 +268,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, heard: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), sc: Default::default(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], dialing: false, rx_at: now, heard: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), sc: Default::default(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -280,6 +284,15 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// The real title of group thread `g-...` once known (decrypted from the Groups v2 server), else None (the UI shows "Grupo xxxx").
     pub fn group_title(&self, thread: &str) -> Option<&str> { self.titles.get(thread).map(String::as_str) }
 
+    /// Remove THIS linked device from the account (`DELETE /v1/devices/<id>`, authenticated as itself). Err = text for the user; the caller wipes the SD.
+    pub fn unlink_device(&mut self) -> Result<(), String> {
+        if !self.up { return Err("Sin conexion: no se puede avisar a Signal".into()); }
+        match self.request("DELETE", &format!("/v1/devices/{}", self.acct.device_id), None)? {
+            (200 | 204 | 404, _) => Ok(()), // 404: the phone already removed us
+            (401 | 403, _) => Ok(()),       // already unlinked from the phone's side
+            (s, _) => Err(format!("Signal respondio HTTP {s}")),
+        }
+    }
     pub fn status_text(&self) -> &'static str {
         if self.clock_bad { "Reloj de la consola incorrecto" }
         else if self.up { "Conectado" }
@@ -1167,15 +1180,17 @@ impl<S: Storage, N: Net> Engine<S, N> {
         self.flush_and_ack();
         if self.up && !self.synced && self.rx_at.elapsed() > Duration::from_secs(4) { self.backlog_through(); }
         if !self.up {
-            if now < self.next_try { return n; }
-            if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
-            self.connecting = false;
+            if now < self.next_try && !self.dialing { return n; }
+            if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." first
             let tc = Instant::now();
             crate::mark("connect");
-            let cr = self.net.connect();
+            let cr = if self.dialing { self.net.connect_poll() } else { self.net.connect_start() };
             crate::mark("tick");
             self.lap(0, tc);
-            match cr {
+            if cr == Ok(false) { self.dialing = true; return n; } // the handshake runs on its own thread: the UI keeps going
+            self.dialing = false;
+            self.connecting = false;
+            match cr.map(|_| ()) {
                 Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.rx_at = now; self.heard = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
                 Err(e) => self.drop_conn(e),
             }

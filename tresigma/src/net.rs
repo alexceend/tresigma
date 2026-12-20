@@ -3,6 +3,7 @@ use tresigma_core::{engine::Net, wire};
 use rand::rngs::OsRng;
 use rand_core::TryRngCore as _;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, CStr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -53,7 +54,10 @@ pub fn ws_response(id: u64, status: u64) -> Vec<u8> {
 // ---- WebSocket over TLS ----
 /// Let the system process HOME / sleep / exit requests while a blocking wait keeps the app away from its frame loop (an engine tick can last
 /// seconds on the ARM11). False = the system wants the app gone.
-pub fn pump() -> bool { extern "C" { fn aptMainLoop() -> bool; } unsafe { aptMainLoop() } }
+pub fn pump() -> bool {
+    extern "C" { fn aptMainLoop() -> bool; static mut ts_abort: c_int; }
+    unsafe { let ok = aptMainLoop(); std::ptr::write_volatile(&raw mut ts_abort, !ok as c_int); ok } // the C shims (also on connect threads) only read the flag
+}
 
 pub struct Ws { inb: Vec<u8>, msg: wire::Reasm }
 pub enum Ev { Msg(Vec<u8>), None }
@@ -118,31 +122,88 @@ impl Ws {
 }
 
 
+/// Connections are dialed on their own thread (TCP + TLS handshake took 5-16 s and froze the only UI thread). While a dial is in flight the other
+/// TLS slot is left alone (poll answers "nothing", sends wait), so two threads never run inside the TLS library at once.
+type DialRes = Arc<Mutex<Option<R<Ws>>>>;
+#[derive(Default)]
+struct DlSt { done: bool, err: Option<String>, cancel: bool }
+struct DlConn { st: Arc<Mutex<DlSt>>, h: Option<std::thread::JoinHandle<()>>, queued: Vec<u8> }
 /// The authenticated websocket for `engine::Engine`. Credentials live only in `path`; it is never printed.
 #[cfg_attr(feature = "sim-primary", allow(dead_code))]
-pub struct TlsNet { path: String, auth: String, ws: Option<Ws> }
+pub struct TlsNet { path: String, auth: String, ws: Option<Ws>, dial: Option<(std::thread::JoinHandle<()>, DialRes)>, dl: Option<DlConn>, held: Vec<Vec<u8>>, old: Option<std::thread::JoinHandle<()>> }
 #[cfg_attr(feature = "sim-primary", allow(dead_code))]
-impl TlsNet { pub fn new(path: String, auth: String) -> Self { TlsNet { path, auth, ws: None } } }
+impl TlsNet {
+    pub fn new(path: String, auth: String) -> Self { TlsNet { path, auth, ws: None, dial: None, dl: None, held: vec![], old: None } }
+    fn dl_dialing(&self) -> bool { self.dl.as_ref().is_some_and(|d| !d.st.lock().unwrap().done) }
+    /// A finished dial's error, or Ok once connected; flushes what was queued meanwhile.
+    fn dl_ready(&mut self) -> R<bool> {
+        let Some(d) = self.dl.as_mut() else { return Err("sin conexion con la CDN".into()) };
+        let (done, err) = { let s = d.st.lock().unwrap(); (s.done, s.err.clone()) };
+        if !done { return Ok(false); }
+        if let Some(h) = d.h.take() { let _ = h.join(); }
+        if let Some(e) = err { return Err(e); }
+        if !d.queued.is_empty() { let q = std::mem::take(&mut d.queued); if unsafe { tc_write(1, q.as_ptr(), q.len() as c_int) } != 0 { return Err(tls_err()); } }
+        Ok(true)
+    }
+}
 impl Net for TlsNet {
     fn connect(&mut self) -> R<()> {
         self.ws = None;
         self.ws = Some(Ws::connect(tresigma_core::flow::HOST, &self.path, Some(&self.auth))?);
         Ok(())
     }
+    fn connect_start(&mut self) -> R<bool> {
+        self.ws = None;
+        if let Some(h) = self.old.take() { let _ = h.join(); }
+        if let Some(d) = self.dl.take() { if let Some(h) = d.h { let _ = h.join(); } unsafe { tc_close(1) } }
+        let res: DialRes = Arc::new(Mutex::new(None));
+        let (r2, path, auth) = (res.clone(), self.path.clone(), self.auth.clone());
+        let h = std::thread::Builder::new().stack_size(192 * 1024).spawn(move || {
+            let r = Ws::connect(tresigma_core::flow::HOST, &path, Some(&auth));
+            *r2.lock().unwrap() = Some(r);
+        }).map_err(|e| format!("hilo: {e}"))?;
+        self.dial = Some((h, res));
+        Ok(false)
+    }
+    fn connect_poll(&mut self) -> R<bool> {
+        if !pump() { return Err("saliendo".into()); }
+        let Some((_, res)) = &self.dial else { return Ok(self.ws.is_some()) };
+        let Some(r) = res.lock().unwrap().take() else { return Ok(false) };
+        if let Some((h, _)) = self.dial.take() { let _ = h.join(); }
+        self.ws = Some(r?);
+        Ok(true)
+    }
     fn poll(&mut self, ms: i32) -> R<Option<Vec<u8>>> {
+        if self.dl_dialing() { std::thread::sleep(Duration::from_millis(ms.clamp(0, 5) as u64)); return Ok(None); }
+        for f in std::mem::take(&mut self.held) { self.ws.as_ref().ok_or("connection closed")?.send(2, &f)?; }
         match self.ws.as_mut().ok_or("connection closed")?.poll(ms)? { Ev::Msg(m) => Ok(Some(m)), Ev::None => Ok(None) }
     }
-    fn send(&mut self, f: &[u8]) -> R<()> { self.ws.as_ref().ok_or("connection closed")?.send(2, f) }
-    fn close(&mut self) { if self.ws.take().is_some() { unsafe { ts_close() } } }
-    // CDN download on TLS slot 1 (the websocket keeps slot 0).
+    fn send(&mut self, f: &[u8]) -> R<()> {
+        if self.dl_dialing() { self.held.push(f.to_vec()); return Ok(()); }
+        for h in std::mem::take(&mut self.held) { self.ws.as_ref().ok_or("connection closed")?.send(2, &h)?; }
+        self.ws.as_ref().ok_or("connection closed")?.send(2, f)
+    }
+    fn close(&mut self) { self.held.clear(); if self.ws.take().is_some() { unsafe { ts_close() } } }
+    // CDN download on TLS slot 1 (the websocket keeps slot 0): dialed on a thread, bytes written before it is up are queued.
     fn dl_open(&mut self, host: &str, request: &[u8]) -> R<()> {
-        let h = format!("{host}\0");
-        if unsafe { tc_connect(1, h.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { return Err(tls_err()); }
-        if unsafe { tc_write(1, request.as_ptr(), request.len() as c_int) } != 0 { let e = tls_err(); unsafe { tc_close(1) }; return Err(e); }
+        if self.dial.is_some() { return Err("sin conexion".into()); }
+        if let Some(h) = self.old.take() { let _ = h.join(); }
+        if let Some(d) = self.dl.take() { if let Some(h) = d.h { let _ = h.join(); } unsafe { tc_close(1) } }
+        let st = Arc::new(Mutex::new(DlSt::default()));
+        let (s2, host, req) = (st.clone(), format!("{host}\0"), request.to_vec());
+        let h = std::thread::Builder::new().stack_size(192 * 1024).spawn(move || {
+            let r = if unsafe { tc_connect(1, host.as_ptr() as _, CA.as_ptr(), CA.len() as c_uint) } != 0 { Err(tls_err()) }
+                else if unsafe { tc_write(1, req.as_ptr(), req.len() as c_int) } != 0 { let e = tls_err(); unsafe { tc_close(1) }; Err(e) } else { Ok(()) };
+            let mut s = s2.lock().unwrap();
+            if s.cancel { unsafe { tc_close(1) }; }
+            s.err = r.err(); s.done = true;
+        }).map_err(|e| format!("hilo: {e}"))?;
+        self.dl = Some(DlConn { st, h: Some(h), queued: vec![] });
         Ok(())
     }
     fn dl_read(&mut self, ms: i32) -> R<Option<Vec<u8>>> {
         if !pump() { return Err("saliendo".into()); }
+        if !self.dl_ready()? { std::thread::sleep(Duration::from_millis(ms.clamp(0, 5) as u64)); return Ok(None); }
         let mut b = vec![0u8; 8192];
         let n = unsafe { tc_read(1, b.as_mut_ptr(), b.len() as c_int, ms) };
         match n {
@@ -153,9 +214,27 @@ impl Net for TlsNet {
     }
     fn dl_write(&mut self, data: &[u8]) -> R<()> {
         if !pump() { return Err("saliendo".into()); }
+        if !self.dl_ready()? { if let Some(d) = self.dl.as_mut() { d.queued.extend_from_slice(data); } return Ok(()); }
         if unsafe { tc_write(1, data.as_ptr(), data.len() as c_int) } != 0 { Err(tls_err()) } else { Ok(()) }
     }
-    fn dl_close(&mut self) { unsafe { tc_close(1) } }
+    fn dl_close(&mut self) {
+        match self.dl.take() {
+            Some(d) if !d.st.lock().unwrap().done => { d.st.lock().unwrap().cancel = true; if let Some(h) = d.h { self.dial_old(h); } } // closed by the dial thread itself
+            Some(d) => { if let Some(h) = d.h { let _ = h.join(); } unsafe { tc_close(1) } }
+            None => unsafe { tc_close(1) },
+        }
+    }
+}
+impl Drop for TlsNet {
+    fn drop(&mut self) { // one thread in the TLS library at a time, also across lock/unlock
+        if let Some((h, _)) = self.dial.take() { let _ = h.join(); }
+        if let Some(h) = self.old.take() { let _ = h.join(); }
+        if let Some(d) = self.dl.take() { d.st.lock().unwrap().cancel = true; if let Some(h) = d.h { let _ = h.join(); } }
+    }
+}
+impl TlsNet {
+    /// Park a cancelled dial's handle: the next dial joins it first (one thread in the TLS library at a time).
+    fn dial_old(&mut self, h: std::thread::JoinHandle<()>) { self.old = Some(h); }
 }
 
 /// Fresh TLS connection (any open socket is closed first), one HTTP/1.1 request, read to close. Only for `PUT /v1/devices/link`.

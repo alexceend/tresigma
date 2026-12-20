@@ -138,7 +138,12 @@ mod simdemo {
                 35 if app.be.lock_state() == ui::backend::LockState::Open => { log(&format!("unlock: {} ms guest", pw_t0.elapsed().as_millis())); app.idle_limit = Some(std::time::Duration::from_secs(300)); snap = Some("lock_6_unlocked"); stage = 36; sf = 0; }
                 36 if sf == 20 => { tap = Some((100, 20)); }
                 36 if sf == 50 => { log(&format!("after unlock: {} msgs in thread (was {n_msgs})", app.be.messages(1).len())); snap = Some("lock_7_chat_after_unlock"); }
-                36 if sf == 60 => { break; }
+                36 if sf == 62 => { press = Some(KeyPad::B); } // chat -> list
+                36 if sf == 68 => { press = Some(KeyPad::Y); } // Account screen
+                36 if sf == 76 => { snap = Some("account_1"); for l in app.be.storage_report() { log(&format!("storage: {l}")); } }
+                36 if sf == 82 => { press = Some(KeyPad::X); }
+                36 if sf == 90 => { snap = Some("account_2_confirm"); press = Some(KeyPad::X); } // unlink, keep chats
+                36 if sf == 130 => { log(&format!("unlink: lock state locked={} ", app.be.lock_state() != ui::backend::LockState::Open)); break; }
                 0 if app.be.link_url().is_some() && sf > 20 => { snap = Some("1_link"); stage = 1; sf = 0; }
                 1 if app.scr == ui::Scr::List && !threads.is_empty() && sf > 20 => { snap = Some("2_list"); stage = 2; sf = 0; }
                 2 if sf == 10 => { tap = Some((100, 20)); } // first row

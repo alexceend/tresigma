@@ -498,6 +498,39 @@ impl Backend for RealBackend {
     }
     fn lock_wait(&self) -> u32 { self.wait_until.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32 }
     fn idle_limit(&self) -> Option<Duration> { Some(self.idle) }
+    fn storage_report(&self) -> Vec<String> {
+        let sz = |p: &std::path::Path| -> (u64, u32) { let mut t = (0u64, 0u32); if let Ok(r) = std::fs::read_dir(p) { for e in r.flatten() { if let Ok(m) = e.metadata() { if m.is_file() { t.0 += m.len(); t.1 += 1; } } } } t };
+        let (mut cats, mut total) = ([0u64; 4], 0u64); // chats, photos, keys+sessions, other
+        if let Ok(r) = std::fs::read_dir(self.dir) {
+            for e in r.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let (b, _) = if e.metadata().is_ok_and(|m| m.is_dir()) { sz(&e.path()) } else { (e.metadata().map_or(0, |m| m.len()), 1) };
+                total += b;
+                match name.as_str() { "msg" => cats[0] += b, "thumb" => cats[1] += b, "ses" | "kpk" | "pk" | "spk" | "klr" | "klr_used" | "identity" | "account.json" | "keys" => cats[2] += b, _ => cats[3] += b }
+            }
+        }
+        let n: usize = self.db.threads().unwrap_or_default().iter().map(|(a, _)| self.db.load(a).map_or(0, |m| m.len())).sum();
+        let kb = |b: u64| format!("{}.{} KB", b / 1024, b % 1024 * 10 / 1024);
+        vec![format!("Total en la SD: {}", kb(total)), format!("Chats: {} ({n} mensajes, ~{} B cada uno)", kb(cats[0]), if n > 0 { cats[0] / n as u64 } else { 0 }),
+             format!("Fotos (miniaturas): {}", kb(cats[1])), format!("Claves y sesiones: {}", kb(cats[2])), format!("Otros (perfiles, grupos): {}", kb(cats[3])),
+             format!("Limite: {} mensajes por chat", tresigma_core::store::MAX_THREAD_MESSAGES)]
+    }
+    fn unlink(&mut self, keep_history: bool) -> Result<(), String> {
+        match &mut self.phase { Phase::Run(e) => e.unlink_device()?, _ => return Err("Desbloquea la app primero".into()) }
+        self.phase = Phase::Locked; // drops the engine and settles its pending writes
+        self.slot.lock();
+        let keep: &[&str] = if keep_history { &["keys", "settings", "unlock_fails", "diag.txt", "bench", "msg", "thumb", "pc", "trust"] } else { &["keys", "settings", "unlock_fails", "diag.txt", "bench"] };
+        if let Ok(r) = std::fs::read_dir(self.dir) {
+            for e in r.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if keep.contains(&name.as_str()) { continue; }
+                let p = e.path(); // always a direct child of our own directory
+                if p.is_dir() { let _ = std::fs::remove_dir_all(&p); } else { let _ = std::fs::remove_file(&p); }
+            }
+        }
+        self.ids.borrow_mut().clear(); self.read.borrow_mut().clear(); self.own.clear();
+        Ok(())
+    }
     fn shutdown(&mut self) { if let Phase::Run(e) = &mut self.phase { e.flush_all(); } }
     fn ui_busy(&mut self, b: bool) { self.ui_busy = b; if let Phase::Run(e) = &mut self.phase { e.busy = b; } }
     fn unlock(&mut self, pass: &str) -> Result<(), String> {
