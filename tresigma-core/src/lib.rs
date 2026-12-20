@@ -67,3 +67,7 @@ impl From<libsignal_protocol::SignalProtocolError> for Error {
 pub fn device_id(v: u32) -> Result<libsignal_protocol::DeviceId, String> {
     u8::try_from(v).ok().and_then(|b| libsignal_protocol::DeviceId::new(b).ok()).ok_or_else(|| format!("invalid device id {v}"))
 }
+
+/// What the (single) engine thread is doing right now, for a watchdog thread to report when it stops making progress.
+pub static WHERE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+pub fn mark(what: &str) { if let Ok(mut w) = WHERE.lock() { w.clear(); w.push_str(what); } }

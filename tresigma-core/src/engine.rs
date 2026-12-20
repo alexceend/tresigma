@@ -394,7 +394,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
     /// One REST request over the socket; frames that are not its response are kept for `tick`.
     fn request(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
         let t0 = Instant::now();
+        crate::mark(&format!("request {verb} {}", path.split('?').next().unwrap_or("")));
         let r = self.request_inner(verb, path, body);
+        crate::mark("tick");
         self.lap(2, t0);
         let ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
         if ms >= self.slow_path.0 { self.slow_path = (ms, format!("{verb} {}", path.split('?').next().unwrap_or(""))); }
@@ -1151,7 +1153,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
             self.connecting = false;
             let tc = Instant::now();
+            crate::mark("connect");
             let cr = self.net.connect();
+            crate::mark("tick");
             self.lap(0, tc);
             match cr {
                 Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.rx_at = now; self.heard = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
@@ -1170,7 +1174,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
             };
             let Some(f) = f else { break };
             self.heard = Instant::now();
+            crate::mark("handle frame");
             self.handle(rng, &f, &mut n);
+            crate::mark("tick");
             if !self.up { n.push(Notice::Changed); return n; }
         }
         if self.up && self.heard.elapsed() > KEEPALIVE + Duration::from_secs(20) { self.drop_conn("sin respuesta del servidor".into()); n.push(Notice::Changed); return n; }
@@ -1185,7 +1191,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         if !self.busy { self.retry_flush(); }
         if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }
-        if self.bg.is_some() { self.bg_step(&mut n); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
+        if self.bg.is_some() { crate::mark("bg_step"); self.bg_step(&mut n); crate::mark("tick"); if self.last_ev.starts_with("avatar") { self.av_ev = self.last_ev.clone(); } }
         if self.probe_pending {
             self.probe_pending = false;
             let d = match self.request("GET", "/v1/devices", None) { Ok((st, b)) => format!("devices {st} len={}", b.len()), Err(e) => format!("devices err={e}") };
@@ -1217,7 +1223,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         } else if !self.quiet && !self.busy && Instant::now() >= self.prof_next {
             if !(self.prof_scanned && self.prof_todo.is_empty()) { if self.prof_step() { n.push(Notice::Changed); } }
             else if self.sc_idle() { if self.sc_step() { n.push(Notice::Changed); } }
-            else if self.gt_idle() && self.gt_step(rng) { n.push(Notice::Changed); }
+            else if self.gt_idle() { crate::mark("gt_step"); let ch = self.gt_step(rng); crate::mark("tick"); if ch { n.push(Notice::Changed); } }
         }
         n
     }

@@ -41,7 +41,7 @@ static int fail(const char *w, int r) {
 // entropy for wolfSSL's DRBG seed: the same libctru PS shim tls.c seeds mbedtls from
 int ctr_rand_gen_block(unsigned char *out, unsigned int sz) { return PS_GenerateRandomBytes(out, sz) ? -1 : 0; }
 
-static int snd(WOLFSSL *s, char *b, int n, void *c) { (void)s; conn_t *k = c; int r = send(k->fd, b, n, 0); return r < 0 ? WOLFSSL_CBIO_ERR_GENERAL : r; }
+static int snd(WOLFSSL *s, char *b, int n, void *c) { (void)s; conn_t *k = c; { struct pollfd p = { k->fd, POLLOUT, 0 }; if (poll(&p, 1, 20000) <= 0) return WOLFSSL_CBIO_ERR_GENERAL; } /* a stalled wifi must not block the only thread forever */ int r = send(k->fd, b, n, 0); return r < 0 ? WOLFSSL_CBIO_ERR_GENERAL : r; }
 static int rcv(WOLFSSL *s, char *b, int n, void *c) {
 	(void)s; conn_t *k = c;
 	if (k->timeout >= 0) { struct pollfd p = { k->fd, POLLIN, 0 }; if (poll(&p, 1, k->timeout) <= 0) return WOLFSSL_CBIO_ERR_WANT_READ; }

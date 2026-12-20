@@ -251,6 +251,20 @@ fn bench_once(dir: &str) {
     diag_log(dir, &format!("bench x25519_ms={dh} xeddsa_verify_ms={ver}"));
 }
 
+/// UI frames since start: a watchdog thread logs where the main thread is stuck when this stops moving (a hang left no trace before).
+static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn watchdog(dir: &'static str) {
+    let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+        let (mut last, mut still) = (u32::MAX, 0u32);
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            let f = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if f == last { still += 3; if still == 6 || still % 30 == 0 { diag_log(dir, &format!("HANG main thread stuck {still}s in: {}", tresigma_core::WHERE.lock().map(|w| w.clone()).unwrap_or_default())); } } else { still = 0; }
+            last = f;
+        }
+    });
+}
+
 fn diag_log(dir: &str, line: &str) {
     use std::io::Write;
     let path = format!("{dir}/diag.txt");
@@ -279,6 +293,7 @@ impl RealBackend {
         let slot = KeySlot::default();
         slot.defer(true); // write-behind: the engine flushes a file per tick and holds each ack until its state is on the SD
         let raw = FsStorage(std::path::PathBuf::from(dir));
+        watchdog(dir);
         let bg = crate::bgfs::BgFs::new(std::path::PathBuf::from(dir));
         let db = MessageDb::new(Rc::new(RefCell::new(EncStorage::new(bg.clone(), slot.clone()))));
         let phase = match crypt::has_keys(&raw) {
@@ -602,6 +617,7 @@ impl Backend for RealBackend {
     fn link_url(&self) -> Option<String> { if let Phase::Link(l) = &self.phase { l.url.clone() } else { None } }
     fn linked(&self) -> bool { !matches!(self.phase, Phase::Link(_)) }
     fn tick(&mut self) -> bool {
+        FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut changed = false;
         match &mut self.phase {
             Phase::Link(l) => match l.tick() {

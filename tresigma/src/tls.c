@@ -40,7 +40,7 @@ static int fail(const char *w, int r) {
 	snprintf(err, sizeof err, "%s: -0x%X %s", w, -r, b); return -1;
 }
 static int rng(void *p, unsigned char *o, size_t n) { (void)p; return PS_GenerateRandomBytes(o, n); }
-static int snd(void *c, const unsigned char *b, size_t n) { conn_t *k = c; int r = send(k->fd, b, n, 0); return r < 0 ? MBEDTLS_ERR_NET_SEND_FAILED : r; }
+static int snd(void *c, const unsigned char *b, size_t n) { conn_t *k = c; { struct pollfd p = { k->fd, POLLOUT, 0 }; if (poll(&p, 1, 20000) <= 0) return MBEDTLS_ERR_NET_SEND_FAILED; } /* a stalled wifi must not block the only thread forever */ int r = send(k->fd, b, n, 0); return r < 0 ? MBEDTLS_ERR_NET_SEND_FAILED : r; }
 static int rcv(void *c, unsigned char *b, size_t n) {
 	conn_t *k = c;
 	if (k->timeout >= 0) { struct pollfd p = { k->fd, POLLIN, 0 }; if (poll(&p, 1, k->timeout) <= 0) return MBEDTLS_ERR_SSL_WANT_READ; }
