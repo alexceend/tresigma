@@ -112,7 +112,6 @@ AccessControlInfo:
     Break: 60
     OutputDebugString: 61
   InterruptNumbers:
-  HandleTableSize: 0x200
 SystemControlInfo:
   SaveDataSize: 0KB
   RemasterVersion: 0
