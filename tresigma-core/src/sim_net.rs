@@ -148,6 +148,11 @@ pub struct FakeNet {
     pub groups_status: u16,
     /// Group texts that reached a member (receiver ACI, body): one per member and message of a pairwise fan-out.
     pub member_group: Vec<(String, String)>,
+    /// Storage-service fake (`/v1/storage/*`): contact records (raw id, record), the manifest version, optional recordIkm, forced status for read/manifest.
+    pub sc_contacts: Vec<(Vec<u8>, crate::storage_svc::ContactRecord)>,
+    pub sc_version: u64,
+    pub sc_ikm: Option<Vec<u8>>,
+    pub sc_status: u16,
     pub groups_hang: bool,
     hang_now: bool,
     pub cred_status: u16,
@@ -197,7 +202,7 @@ impl FakeNet {
             our_aci: a.aci.clone(), our_dev: a.device_id, rng, bob, carla, phone, our_bundle: bundle.clone(), out: VecDeque::new(), first: None, next_id: 1, connected: false,
             first_delay: Duration::ZERO, reply_delay: Duration::ZERO, count: 0, force: VecDeque::new(), drop_next: false, fail_connects: 0,
             log: vec![], bob_calls: vec![], acks: vec![], uploaded: (0, 0), connects: 0, extra: vec![], cdn: HashMap::new(), dl: None, cdn_flip: false, up_cdn: 3, up: None, up_forms: 0, up_heads: vec![],
-            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000, carla_log: vec![], plain_puts: vec![], retry_reqs: vec![], retry_deaf: false, groups_status: 200, member_group: vec![], groups_hang: false, hang_now: false, cred_status: 200,
+            bob_key: [0x55; 32], carla_key: [0x66; 32], carla_rcpts: vec![], our_key: [0x42; 32], bob_rcpts: vec![], bob_no_profile: false, bob_webp: false, t0: now_ms() - 600_000, carla_log: vec![], plain_puts: vec![], retry_reqs: vec![], retry_deaf: false, groups_status: 200, member_group: vec![], sc_contacts: vec![], sc_version: 1, sc_ikm: None, sc_status: 200, groups_hang: false, hang_now: false, cred_status: 200,
         };
         static BOB_JPG: &[u8] = include_bytes!("../assets/sim_photo.jpg");
         static ME_JPG: &[u8] = include_bytes!("../assets/sim_me.jpg");
@@ -642,12 +647,42 @@ impl FakeNet {
         Ok(())
     }
 
+    /// `/v1/storage/manifest[/version/N]` and `/v1/storage/read` with the credentials of `/v1/storage/auth`; everything encrypted from the AEP the
+    /// simulated link hands out (`sim.rs`), exactly like a phone's storage records.
+    fn storage_svc_open(&mut self, req: &str, raw: &[u8]) -> Result<(), String> {
+        use crate::storage_svc::{self as ss, fake};
+        self.log.push(format!("STORAGE-SVC {}", req.lines().next().unwrap_or("")));
+        let status = |s: &str| format!("HTTP/1.0 {s}\r\n\r\n").into_bytes();
+        let ok = |b: Vec<u8>| format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n", b.len()).into_bytes().into_iter().chain(b).collect::<Vec<u8>>();
+        let authed = req.lines().any(|l| l == format!("Authorization: Basic {}", B64.encode("simstore:simpass")));
+        let sk = *ss::storage_key(&"s".repeat(64)).unwrap();
+        let first = req.lines().next().unwrap_or("");
+        let body = if !authed { status("401 Unauthorized") } else if self.sc_status != 200 { status(&format!("{} X", self.sc_status)) }
+        else if let Some(rest) = first.strip_prefix("GET /v1/storage/manifest") {
+            let have = rest.strip_prefix("/version/").and_then(|v| v.split(' ').next()).and_then(|v| v.parse::<u64>().ok());
+            if have == Some(self.sc_version) { status("204 No Content") } else {
+                let ids: Vec<Vec<u8>> = self.sc_contacts.iter().map(|c| c.0.clone()).collect();
+                ok(fake::seal_manifest(&sk, self.sc_version, &ids, self.sc_ikm.as_deref()))
+            }
+        } else if first.starts_with("PUT /v1/storage/read HTTP/1.0") {
+            let at = raw.windows(4).position(|w| w == b"\r\n\r\n").map_or(raw.len(), |p| p + 4);
+            let want = ss::ReadOp::decode(&raw[at..]).map_err(|_| "bad read body")?;
+            assert!(want.keys.len() <= ss::BATCH);
+            let items = want.keys.iter().filter_map(|k| self.sc_contacts.iter().find(|c| &c.0 == k)).map(|(k, c)| fake::seal_item(&sk, self.sc_ikm.as_deref(), k, c.clone(), [6; 12])).collect();
+            ok(ss::Items { items }.encode_to_vec())
+        } else { status("400 Bad Request") };
+        self.hang_now = false;
+        self.dl = Some((body, 0));
+        Ok(())
+    }
+
     fn handle_request(&mut self, r: WebSocketRequestMessage) -> (u16, Vec<u8>) {
         let (verb, path) = (r.verb.unwrap_or_default(), r.path.unwrap_or_default());
         self.log.push(format!("{verb} {path}"));
         let body = r.body.unwrap_or_default();
         match (verb.as_str(), path.as_str()) {
             ("GET", "/v1/keepalive") => (200, vec![]),
+            ("GET", "/v1/storage/auth") => (200, json!({"username": "simstore", "password": "simpass"}).to_string().into_bytes()),
             ("GET", "/v2/keys?identity=aci") => (200, json!({"count": self.count, "pqCount": self.count}).to_string().into_bytes()),
             ("PUT", "/v2/keys?identity=aci") => {
                 let j: Value = serde_json::from_slice(&body).unwrap();
@@ -706,6 +741,7 @@ impl Net for FakeNet {
     fn close(&mut self) { self.connected = false; }
     fn dl_open(&mut self, host: &str, request: &[u8]) -> Result<(), String> {
         let req = String::from_utf8_lossy(request);
+        if host == crate::gtitle::HOST && req.contains(" /v1/storage/") { return self.storage_svc_open(&req, request); }
         if host == crate::gtitle::HOST { return self.storage_open(&req); }
         if ["POST ", "PATCH ", "PUT "].iter().any(|m| req.starts_with(m)) { return self.up_open(host, &req); }
         let path = req.split(' ').nth(1).unwrap_or("").to_string();
@@ -1919,4 +1955,69 @@ mod tests {
         assert!(n.iter().any(|x| matches!(x, Notice::Failed(..))), "{n:?}");
         assert_eq!(bodies(&e, &gthread()).len(), before);
     }
+    fn storage_engine(rng: &mut StdRng) -> Engine<MemStorage, FakeNet> {
+        let mut e = full_engine(rng);
+        e.gt_gap = Duration::ZERO;
+        // a conversation with Carla exists but no message ever carried her profile key
+        e.db.append(CARLA_ACI, &crate::store::Message { ts: 1, outgoing: false, body: "hola".into(), att: None, call: None, rcpt: 0, from: None, exp: None }).unwrap();
+        use crate::storage_svc::ContactRecord as C;
+        let rec = |aci: &str, key: [u8; 32], g: &str| C { aci: Some(aci.into()), profile_key: Some(key.to_vec()), given_name: Some(g.into()), system_given_name: Some(format!("{g} (agenda)")), ..Default::default() };
+        e.net.sc_contacts = vec![(vec![1; 16], rec(CARLA_ACI, [0x66; 32], "Carla")), (vec![2; 16], rec("dddddddd-2222-4222-8333-777777777777", [9; 32], "Nadie"))];
+        e
+    }
+    fn svc_log(e: &Engine<MemStorage, FakeNet>, what: &str) -> usize { e.net.log.iter().filter(|l| l.starts_with(&format!("STORAGE-SVC {what}"))).count() }
+
+    /// Phone's contact records give a chat its profile key; the normal profile fetch then names it and downloads the avatar. Strangers get no record.
+    /// A restart asks only "anything newer than version N?" (204); a changed record (new id) is the only thing read afterwards. Item keys with recordIkm too.
+    #[test]
+    fn storage_contacts_feed_profile_keys_and_are_incremental() {
+        for ikm in [None, Some(vec![4u8; 32])] {
+            let mut rng = StdRng::from_os_rng();
+            let mut e = storage_engine(&mut rng);
+            e.net.sc_ikm = ikm.clone();
+            assert!(e.prof.get(CARLA_ACI).is_none());
+            run_until(&mut e, &mut rng, |e| e.diag().contains("sc[done") && e.prof.get(CARLA_ACI).is_some_and(|c| c.fetched));
+            let b = e.prof.get(CARLA_ACI).unwrap();
+            assert_eq!((b.key, b.name.as_str(), b.phone.as_str()), (Some([0x66; 32]), "Carla Prueba", "Carla (agenda)"), "{}", e.diag());
+            assert!(e.prof.get("dddddddd-2222-4222-8333-777777777777").is_none());
+            assert_eq!((svc_log(&e, "GET /v1/storage/manifest HTTP"), svc_log(&e, "PUT /v1/storage/read")), (1, 1), "{:?}", e.net.log);
+            // restart: version known -> manifest asked with /version/1, answered 204, nothing read
+            let st = e.store.shared().borrow().0.clone();
+            let (a, a2) = (Account::from_json(&e.acct.to_json()).unwrap(), Account::from_json(&e.acct.to_json()).unwrap());
+            let mut e2 = Engine::new(Store::open(MemStorage(st)).unwrap(), a, FakeNet::new(&a2));
+            e2.quiet = false; e2.prof_gap = Duration::ZERO; e2.gt_gap = Duration::ZERO;
+            e2.net.sc_ikm = ikm.clone(); e2.net.sc_contacts = e.net.sc_contacts.clone();
+            run_until(&mut e2, &mut rng, |e| svc_log(e, "GET /v1/storage/manifest/version/1") == 1);
+            for _ in 0..40 { e2.tick(&mut rng, 0); }
+            assert_eq!(svc_log(&e2, "PUT /v1/storage/read"), 0, "{}", e2.diag());
+            // a new version with one changed record: only that id is read
+            e2.net.sc_version = 2; e2.net.sc_contacts[1].0 = vec![3; 16];
+            e2.sc = Default::default();
+            run_until(&mut e2, &mut rng, |e| svc_log(e, "PUT /v1/storage/read") == 1);
+            for _ in 0..40 { e2.tick(&mut rng, 0); }
+            assert_eq!(svc_log(&e2, "PUT /v1/storage/read"), 1, "{}", e2.diag());
+            assert!(e2.diag().contains("sc[done"), "{}", e2.diag());
+        }
+    }
+
+    /// No AEP (older link, phone never sent keys): nothing is requested from the storage service, and the diag says why. A keys sync stored in `aep` revives it.
+    #[test]
+    fn storage_sync_needs_the_aep_and_fails_quietly() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = storage_engine(&mut rng);
+        e.acct.aep = None;
+        for _ in 0..60 { e.tick(&mut rng, 0); }
+        assert_eq!(svc_log(&e, "GET"), 0);
+        assert!(e.diag().contains("no account entropy pool"), "{}", e.diag());
+        crate::store::put(&e.store.shared(), "aep", "s".repeat(64).as_bytes()).unwrap();
+        e.sc.dead = false; e.sc.key = None;
+        run_until(&mut e, &mut rng, |e| e.prof.get(CARLA_ACI).is_some_and(|c| c.key.is_some()));
+        // a refused manifest (403) is retried a few times at most, never in a loop
+        let mut e = storage_engine(&mut rng);
+        e.net.sc_status = 403;
+        for _ in 0..200 { e.tick(&mut rng, 0); }
+        assert!(svc_log(&e, "GET /v1/storage/manifest") <= 3 && e.diag().contains("dead=true"), "{}", e.diag());
+        assert!(e.prof.get(CARLA_ACI).is_none());
+    }
+
 }
