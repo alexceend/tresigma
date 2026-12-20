@@ -22,7 +22,7 @@ Unlock and first setup in the UI took about 1.8 s and 1.6 s guest time including
 
 ## Lock model
 - First run (or legacy data): passphrase screen before the QR (minimum 8 characters, set + confirm, no "no passphrase" option). The passphrase is never kept: `Zeroizing<String>` with fixed capacity (no realloc copies) wiped right after use; keyboard shows `*`.
-- App start: unlock screen. Auto-lock after `lock.idle_minutes` without input (default 5, clamped to 0.1..60 so that editing `settings` cannot disable it) and on APT sleep/suspend (lid closed or HOME). Lock = wipe the key (`KeySlot`), drop engine (Account is `ZeroizeOnDrop`), sockets, thumbnails, and the UI's thread/chat/draft copies.
+- App start: unlock screen. Auto-lock after `lock.idle_minutes` without input (default 15, clamped to 0.1..60 so that editing `settings` cannot disable it) and on APT sleep/suspend (lid closed or HOME). Lock = wipe the key (`KeySlot`), drop engine (Account is `ZeroizeOnDrop`), sockets, thumbnails, and the UI's thread/chat/draft copies.
 - Wrong passphrase: free twice, then 5 s doubling to 15 min, counter persisted in `unlock_fails`. This only slows UI guessing. **An attacker who copies the SD card attacks `keys` offline; the only bound is the Argon2id cost** (about 1 s per guess on the console, much less on a GPU/PC with 4 MiB): use a long passphrase.
 
 ## Migration

@@ -264,7 +264,7 @@ impl RealBackend {
         };
         // Plain, hand-edited file; clamped so that editing it cannot disable the lock.
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
-            .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(5.0).clamp(0.1, 60.0);
+            .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(15.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
         RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), last_diag_at: Instant::now() - Duration::from_secs(5), ui_busy: false, toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
     }
