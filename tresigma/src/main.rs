@@ -3,6 +3,7 @@
 //! (state in sdmc:/3ds/tresigma-sim, wiped at start) and plays a scripted session that dumps screenshots.
 #![feature(allocator_api)]
 mod audio;
+mod bgfs;
 mod media;
 mod net;
 mod real;

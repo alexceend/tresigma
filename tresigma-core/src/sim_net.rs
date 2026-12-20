@@ -1510,6 +1510,19 @@ mod tests {
         assert!(group_rows(&e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
         assert!(e.diag().contains("group=[3, 2, 1]"), "{}", e.diag());
     }
+    /// The real server holds queue-empty back while a frame stays unacked (held group frames): silence must count as "backlog through".
+    #[test]
+    fn silence_after_connect_counts_as_backlog_through() {
+        let mut rng = StdRng::from_os_rng();
+        let mut e = engine(&mut rng);
+        while !e.online() { e.tick(&mut rng, 0); }
+        for _ in 0..20 { e.tick(&mut rng, 0); }
+        e.synced = false;
+        e.rx_at = std::time::Instant::now() - Duration::from_secs(5);
+        e.tick(&mut rng, 0);
+        assert!(e.synced);
+    }
+
     /// Write-behind: messages are readable at once, their ack waits until the SD has them, and nothing is lost when the SD fails for a while.
     #[test]
     fn acks_wait_for_the_flush_and_a_failing_sd_loses_nothing() {

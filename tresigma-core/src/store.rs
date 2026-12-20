@@ -35,6 +35,10 @@ pub trait Storage {
     fn flush_step(&mut self, _budget_ms: u64) -> io::Result<usize> { Ok(0) }
     /// Files accepted but not yet on the medium.
     fn dirty(&self) -> usize { 0 }
+    /// Operations handed to a background writer and not finished yet (0 for synchronous media).
+    fn busy(&self) -> usize { 0 }
+    /// Wait (bounded) until `busy()` is 0: lock and exit.
+    fn settle(&mut self) {}
     /// Journal-style stores: apply the journal to the real files for about `budget_ms`; returns files still to apply.
     fn checkpoint_step(&mut self, _budget_ms: u64, _force: bool) -> io::Result<usize> { Ok(0) }
     /// Journal segments waiting to be applied.

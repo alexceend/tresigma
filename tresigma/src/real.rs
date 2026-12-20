@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 type NetImpl = tresigma_core::sim_net::FakeNet;
 #[cfg(not(feature = "sim-primary"))]
 type NetImpl = TlsNet;
-type Enc = EncStorage<FsStorage>;
+type Enc = EncStorage<crate::bgfs::BgFs>;
 type Eng = Engine<Enc, NetImpl>;
 
 const QR_LIFETIME: Duration = Duration::from_secs(60);
@@ -174,6 +174,7 @@ enum Phase { Locked, Setup(bool), Link(Box<Link>), Run(Box<Eng>), Dead(String) }
 
 pub struct RealBackend {
     dir: &'static str,
+    bg: crate::bgfs::BgFs,
     slot: KeySlot,
     phase: Phase,
     db: MessageDb<Enc>,
@@ -259,8 +260,8 @@ fn diag_log(dir: &str, line: &str) {
     if let Ok(mut f) = o.open(&path) { let _ = writeln!(f, "{}", tresigma_core::engine::redact_diag(line)); }
 }
 
-fn open_engine(dir: &str, slot: &KeySlot, a: Account) -> Result<Eng, String> {
-    let fs = || EncStorage::new(FsStorage(std::path::PathBuf::from(dir)), slot.clone());
+fn open_engine(fsw: &crate::bgfs::BgFs, slot: &KeySlot, a: Account) -> Result<Eng, String> {
+    let fs = || EncStorage::new(fsw.clone(), slot.clone());
     // journal left by the last run (crash, battery, exit mid-checkpoint): replay it before anything reads the store
     fs().recover().map_err(|e| format!("journal: {e}"))?;
     // account.json is written first; the protocol store is created from it on first run (or after a crash in between).
@@ -278,7 +279,8 @@ impl RealBackend {
         let slot = KeySlot::default();
         slot.defer(true); // write-behind: the engine flushes a file per tick and holds each ack until its state is on the SD
         let raw = FsStorage(std::path::PathBuf::from(dir));
-        let db = MessageDb::new(Rc::new(RefCell::new(EncStorage::new(FsStorage(std::path::PathBuf::from(dir)), slot.clone()))));
+        let bg = crate::bgfs::BgFs::new(std::path::PathBuf::from(dir));
+        let db = MessageDb::new(Rc::new(RefCell::new(EncStorage::new(bg.clone(), slot.clone()))));
         let phase = match crypt::has_keys(&raw) {
             Ok(true) => Phase::Locked,
             Ok(false) => crypt::has_legacy(&raw).map_or_else(|e| Phase::Dead(format!("SD: {e}")), Phase::Setup),
@@ -288,7 +290,7 @@ impl RealBackend {
         let idle = raw.read("settings").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "lock.idle_minutes").and_then(|(_, v)| v.trim().parse::<f32>().ok()))
             .filter(|m| m.is_finite() && *m > 0.0).unwrap_or(15.0).clamp(0.1, 60.0);
         let fails = raw.read("unlock_fails").ok().flatten().and_then(|b| String::from_utf8_lossy(&b).trim().parse().ok()).unwrap_or(0u32);
-        RealBackend { dir, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), last_diag_at: Instant::now() - Duration::from_secs(5), ui_busy: false, toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
+        RealBackend { dir, bg, slot, phase, db, fails, wait_until: Instant::now() + backoff(fails), idle: Duration::from_secs_f32(idle * 60.0), ids: RefCell::new(vec![]), read: RefCell::new(HashMap::new()), own: String::new(), pending: vec![], err: None, last_ts: 0, status: String::new(), last_diag: String::new(), last_diag_at: Instant::now() - Duration::from_secs(5), ui_busy: false, toasts: vec![], media: Media::new(), open_thread: None, scan: false, voice: VoiceCtl::new() }
     }
 
     fn list_threads_inner(&self) -> Vec<Thread> {
@@ -334,7 +336,7 @@ impl RealBackend {
     }
 
     fn raw(&self) -> FsStorage { FsStorage(std::path::PathBuf::from(self.dir)) }
-    fn enc(&self) -> Enc { EncStorage::new(self.raw(), self.slot.clone()) }
+    fn enc(&self) -> Enc { EncStorage::new(self.bg.clone(), self.slot.clone()) }
     fn set_fails(&mut self, n: u32) {
         self.fails = n;
         self.wait_until = Instant::now() + backoff(n);
@@ -346,7 +348,7 @@ impl RealBackend {
         self.phase = match self.enc().read("account.json") {
             Ok(None) => Phase::Link(Box::new(Link::new())),
             Ok(Some(b)) => match Account::from_json(&Zeroizing::new(b)) {
-                Ok(a) => { self.own = a.aci.clone(); match open_engine(self.dir, &self.slot, a) { Ok(e) => Phase::Run(Box::new(e)), Err(e) => Phase::Dead(e) } }
+                Ok(a) => { self.own = a.aci.clone(); match open_engine(&self.bg, &self.slot, a) { Ok(e) => Phase::Run(Box::new(e)), Err(e) => Phase::Dead(e) } }
                 Err(_) => Phase::Dead("account.json ilegible (no se toca)".into()),
             },
             Err(e) => Phase::Dead(format!("account.json no pasa la verificacion ({e})")),
@@ -608,7 +610,7 @@ impl Backend for RealBackend {
                     changed = true;
                     self.own = a.aci.clone();
                     self.phase = match save_account(&mut self.enc(), &a) {
-                        Ok(()) => match open_engine(self.dir, &self.slot, a) { Ok(e) => Phase::Run(Box::new(e)), Err(e) => Phase::Dead(e) },
+                        Ok(()) => match open_engine(&self.bg, &self.slot, a) { Ok(e) => Phase::Run(Box::new(e)), Err(e) => Phase::Dead(e) },
                         Err(e) => Phase::Dead(format!("Vinculado pero NO se pudo guardar ({e}). Quita el dispositivo en el movil.")),
                     };
                 }

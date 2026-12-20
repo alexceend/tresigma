@@ -272,7 +272,7 @@ impl<S: Storage> EncStorage<S> {
         Ok(true)
     }
     /// Durable now: lock, exit, tests. (The journal is replayed by `recover` at the next start.)
-    pub fn flush_all(&mut self) -> io::Result<()> { self.journal().map(|_| ()) }
+    pub fn flush_all(&mut self) -> io::Result<()> { self.journal()?; self.inner.settle(); Ok(()) }
     /// Everything into its real file (tests, migration-style callers).
     pub fn checkpoint_all(&mut self) -> io::Result<()> { self.journal()?; while self.checkpoint_one()? {} Ok(()) }
     /// After a restart: load the journal segments left by the last run into the read overlay (call right after the key is set, before the store opens).
@@ -372,6 +372,8 @@ impl<S: Storage> Storage for EncStorage<S> {
     }
     fn journal_len(&self) -> usize { self.key.1.borrow().segs.len() }
     fn dirty(&self) -> usize { self.key.1.borrow().order.len() }
+    fn busy(&self) -> usize { self.inner.busy() }
+    fn settle(&mut self) { self.inner.settle() }
     fn io_stats(&mut self) -> String { let t = self.key.take_io(); format!("io seg={}/{}ms ckpt={}/{}ms rd={}/{}ms", t[0].0, t[0].1, t[1].0, t[1].1, t[2].0, t[2].1) }
 }
 

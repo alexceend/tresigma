@@ -238,7 +238,9 @@ pub struct Engine<S: Storage, N: Net> {
     pub gt_gap: Duration,
     gt_ev: String,
     gt_ms: [u32; 3], // last credential verification / presentation / whole download+decode (ms), diagnostics only
-    synced: bool,    // the server said "queue empty" on this connection: the initial backlog is through
+    /// Last frame (or connect): the real server never sends queue-empty while a held group frame stays unacked, so 4 s of silence counts as "backlog through".
+    pub(crate) rx_at: Instant,
+    pub(crate) synced: bool,    // the server said "queue empty" on this connection: the initial backlog is through
     busy_at: Instant,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
 }
@@ -257,7 +259,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -353,18 +355,19 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Ok(n) => self.dirty_n = n,
             Err(e) => { self.warn = format!("disco: {e}"); return; }
         }
-        if self.dirty_n == 0 && !self.acks.is_empty() && self.up {
+        if self.dirty_n == 0 && !self.acks.is_empty() && self.up && self.store.shared().borrow().busy() == 0 {
             for a in std::mem::take(&mut self.acks) { if let Err(e) = self.net.send(&a) { self.drop_conn(e); break; } }
         }
         // apply the journal to the real files in the gaps: one file a tick while the UI is in use, more when idle or when it piles up
         let jl = self.store.shared().borrow().journal_len();
-        if jl > 0 && (!self.busy || jl > 8) && self.acks.is_empty() {
-            if let Err(e) = self.store.shared().borrow_mut().checkpoint_step(if self.busy { 40 } else { 150 }, jl > 8) { self.warn = format!("disco: {e}"); }
+        if jl > 0 && (!self.busy || jl > 8) && self.acks.is_empty() && self.store.shared().borrow().busy() == 0 {
+            if let Err(e) = self.store.shared().borrow_mut().checkpoint_step(0, jl > 8) { self.warn = format!("disco: {e}"); }
         }
     }
     /// Everything pending to the SD now (lock, exit); acks go out if the socket is still up.
     pub fn flush_all(&mut self) {
         if let Err(e) = self.store.shared().borrow_mut().flush_step(u64::MAX) { self.warn = format!("disco: {e}"); return; }
+        self.store.shared().borrow_mut().settle();
         self.dirty_n = 0;
         self.flush_and_ack();
     }
@@ -434,7 +437,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if let (false, Some((id, guid))) = (replay, &peek) {
             if self.held_guids.contains(guid) {
                 // known to lack its sender key: count the delivery (the age/count rule still ends it) but do not pay for another unseal
-                self.stat[0] += 1; self.stat[4] += 1;
+                self.rx_at = Instant::now(); self.stat[0] += 1; self.stat[4] += 1;
                 let now_s = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 match crate::group::defer_bump(&self.store.shared(), guid, now_s) {
                     Ok((c, age)) if c >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S => {
@@ -450,7 +453,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         self.unseals += 1;
         let ctx = Ctx { aci: &self.acct.aci, device_id: self.acct.device_id, trust_roots: &self.roots, now: SystemTime::now(), auto_decline: self.auto_decline, replay };
-        self.stat[0] += 1;
+        self.rx_at = Instant::now(); self.stat[0] += 1;
         match receive::handle_frame(&mut self.store, &mut self.db, &ctx, rng, f) {
             // Err = storage failure or garbage: no ack, the server redelivers.
             Err(e) => self.warn = format!("recepcion: {e}"),
@@ -494,7 +497,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::Config { .. } => self.refresh_rcpt(),
                     Event::Timer { .. } => n.push(Notice::Changed),
                     Event::ContactsBlob { ptr } => if !self.quiet { self.ct_todo = attach::parse(&ptr); },
-                    Event::QueueEmpty => { self.want_keys = true; self.synced = true; if !self.quiet { self.request_contacts(); } }
+                    Event::QueueEmpty => self.backlog_through(),
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -799,6 +802,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
             && self.outbox.is_empty() && self.backlog.is_empty() && self.replay_q.is_empty() && self.rq.is_empty() && self.av_todo.is_empty() && self.ct_todo.is_none() && self.prof_todo.is_empty()
     }
 
+    fn backlog_through(&mut self) { if !self.synced { self.want_keys = true; self.synced = true; if !self.quiet { self.request_contacts(); } } }
+
     fn gt_fail(&mut self, why: &str) { self.gt_ev = why.chars().take(60).collect(); }
 
     /// ONE bounded piece of group-title work (see gtitle.rs). Returns whether something visible changed.
@@ -977,6 +982,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             if self.sweep_expired(now_ms(), 3) > 0 { n.push(Notice::Changed); }
         }
         self.flush_and_ack();
+        if self.up && !self.synced && self.rx_at.elapsed() > Duration::from_secs(4) { self.backlog_through(); }
         if !self.up {
             if now < self.next_try { return n; }
             if !self.connecting { self.connecting = true; n.push(Notice::Changed); return n; } // lets the UI show "Conectando..." before the blocking handshake
@@ -985,7 +991,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             let cr = self.net.connect();
             self.lap(0, tc);
             match cr {
-                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
+                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.rx_at = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
