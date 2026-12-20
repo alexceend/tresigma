@@ -18,6 +18,7 @@ mod e2e;
 pub mod flow;
 pub mod group;
 pub mod gtitle;
+pub mod storage_svc;
 #[cfg(feature = "sim-primary")]
 pub mod sim;
 #[cfg(feature = "sim-primary")]

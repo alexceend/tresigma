@@ -57,6 +57,8 @@ pub enum Event {
     Timer { thread: String, secs: u32 },
     /// The phone's `SyncMessage.Configuration` was stored (`cfg` file): the settings it carried.
     Config { read_receipts: Option<bool>, typing: Option<bool> },
+    /// The phone sent the account entropy pool (kept in the encrypted store, never in the event or the log).
+    KeysSync,
     /// The phone's blocked list replaced ours (`n` accounts).
     Blocked { n: usize },
     /// Informational, acked: something about Sender Keys (a distribution message was stored, or a group message was given up on). Never content.
@@ -232,6 +234,7 @@ enum Parsed {
     ReadSync { items: Vec<(String, u64)> },
     Contacts { ptr: Vec<u8> },
     Config(crate::proto::sync_message::Configuration),
+    Keys(String),
     Blocked(Vec<String>),
     Offer { thread: String, id: u64, video: bool, ts: u64 },
     Hangup { thread: String, id: u64, ts: u64, ty: call::hangup::Type },
@@ -308,6 +311,7 @@ fn interpret(ctx: &Ctx, sender: &str, sender_dev: u32, env_ts: u64, plain: Vec<u
             let items = sm.read.iter().filter_map(|r| Some((svc(&r.sender_aci, &r.sender_aci_binary).and_then(|s| aci_str(&s))?, r.timestamp?))).collect();
             return Ok(Parsed::ReadSync { items });
         }
+        if let Some(a) = sm.keys.as_ref().and_then(|k| k.account_entropy_pool.clone()).filter(|a| crate::storage_svc::valid_aep(a)) { return Ok(Parsed::Keys(a)); }
         if let Some(c) = &sm.configuration { return Ok(Parsed::Config(c.clone())); }
         if let Some(b) = &sm.blocked {
             let bin = b.acis_binary.iter().cloned().chain(b.blocked_acis.iter().filter_map(|x| x.aci_binary.clone()));
@@ -427,6 +431,10 @@ fn handle_inner<S: Storage, R: rand::Rng + rand::CryptoRng>(
                 done(Event::ReadSync { n })
             }
             Ok(Parsed::Contacts { ptr }) => done(Event::ContactsBlob { ptr }),
+            Ok(Parsed::Keys(a)) => {
+                if crate::store::put(&store.shared(), "aep", a.as_bytes()).is_err() { return done(Event::Ignored("keys sync not saved (disk error)")); }
+                done(Event::KeysSync)
+            }
             Ok(Parsed::Config(c)) => {
                 // Acked even when the disk refuses: the ratchet already advanced, so a redelivery would only be a duplicate (setting lost either way)
                 let mut ok = true;
@@ -575,6 +583,16 @@ mod tests {
         assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("data message without text"));
         let c = enc(Content { data_message: Some(DataMessage { body: Some("x".into()), group_v2: Some(GroupContextV2 { master_key: Some(vec![1; 5]), revision: None }), ..Default::default() }), ..Default::default() });
         assert_eq!(interpret(&ctx(), "bob", 1, 9, c).err(), Some("group message with a bad master key"));
+    }
+    #[test]
+    fn keys_sync_is_read_only_from_our_own_other_device_and_validated() {
+        use crate::proto::{sync_message::Keys, Content, SyncMessage};
+        let enc = |a: &str| crate::store::pad(Content { sync_message: Some(SyncMessage { keys: Some(Keys { account_entropy_pool: Some(a.into()) }), ..Default::default() }), ..Default::default() }.encode_to_vec());
+        let good = "k".repeat(64);
+        assert!(matches!(interpret(&ctx(), "me", 1, 9, enc(&good)), Ok(Parsed::Keys(a)) if a == good));
+        assert_eq!(interpret(&ctx(), "bob", 1, 9, enc(&good)).err(), Some("sync message from a non-own device"));
+        assert_eq!(interpret(&ctx(), "me", 2, 9, enc(&good)).err(), Some("sync message from a non-own device"));
+        assert_eq!(interpret(&ctx(), "me", 1, 9, enc("short")).err(), Some("other sync message"));
     }
     #[test]
     fn expiry_trailer_roundtrips_beside_every_flag_and_old_records_load_unchanged() {

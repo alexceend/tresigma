@@ -104,7 +104,7 @@ pub fn redact_diag(s: &str) -> String {
 }
 
 /// Background (no user action) download: profile avatar or the contacts-sync blob, then its decrypt/decode step.
-enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>), /** group title download: thread, master key */ Gt(String, [u8; 32]) }
+enum Bg { Av(String, [u8; 32]), AvDec(String, [u8; 32], Vec<u8>), Ct(proto::AttachmentPointer), CtDec(proto::AttachmentPointer, Vec<u8>), /** group title download: thread, master key */ Gt(String, [u8; 32]), /** storage-service download: the record ids being read (none = the manifest) */ Sc(Vec<Vec<u8>>) }
 /// Group-title work that is split in ticks (each piece is one bounded step, see gtitle.rs): verify the day credential / open the storage connection.
 enum GtJob { Recv(u64, Vec<u8>), Open(String, [u8; 32], Vec<u8>) }
 /// Quiet time after the last touch before group-title crypto may run, and the gap between two of its steps.
@@ -237,6 +237,8 @@ pub struct Engine<S: Storage, N: Net> {
     /// Minimum gap between two group-title steps.
     pub gt_gap: Duration,
     gt_ev: String,
+    /// Read-only storage-service contact sync (storage_svc.rs, docs/storage-contacts.md).
+    pub(crate) sc: crate::storage_svc::Sc,
     gt_ms: [u32; 3], // last credential verification / presentation / whole download+decode (ms), diagnostics only
     /// Last frame (or connect): the real server never sends queue-empty while a held group frame stays unacked, so 4 s of silence counts as "backlog through".
     pub(crate) rx_at: Instant,
@@ -261,7 +263,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, heard: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, heard: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), sc: Default::default(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -290,7 +292,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn lap(&mut self, i: usize, t0: Instant) { self.slow[i] = self.slow[i].max(t0.elapsed().as_millis().min(u32::MAX as u128) as u32); }
     pub fn outbox_len(&self) -> usize { self.outbox.len() }
     /// One-line state for the on-device diagnostics file: no keys, ids or message text, only counters and error strings.
-    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} dirty={} {} clock={} gt={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, self.dirty_n, self.store.shared().borrow_mut().io_stats(), if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }, format!("titles={} todo={} tried={} cred={} dead={} ms={:?} {}", self.titles.len(), self.gt_todo.len(), self.gt_tried.len(), self.gt_cred.is_some(), self.gt_dead, self.gt_ms, self.gt_ev)) }
+    pub fn diag(&self) -> String { format!("up={} fails={} err={:?} warn={:?} frames={} qempty={} text={} call={} other={} last={:?} todo={}/{} probe={:?} prof={:?} group={:?} av={:?} unseals={} retry={} dirty={} {} clock={} gt={:?}", self.up, self.fails, self.last_err, self.warn, self.stat[0], self.stat[1], self.stat[2], self.stat[3], self.stat[4], self.last_ev, self.prof_todo.len(), self.av_todo.len(), self.probe, self.pstat, self.gstat, self.av_ev, self.unseals, self.retry_n, self.dirty_n, self.store.shared().borrow_mut().io_stats(), if self.clock_bad { "BAD (Reloj de la consola incorrecto)" } else { "ok" }, format!("sc[{} ph={} dead={} fails={}] titles={} todo={} tried={} cred={} dead={} ms={:?} {}", self.sc.ev, self.sc.phase, self.sc.dead, self.sc.fails, self.titles.len(), self.gt_todo.len(), self.gt_tried.len(), self.gt_cred.is_some(), self.gt_dead, self.gt_ms, self.gt_ev)) }
 
     /// Start downloading an attachment blob (one at a time; replaces any download in progress).
     pub fn dl_start(&mut self, p: &crate::proto::AttachmentPointer) -> Result<(), String> { self.dl_start_cap(p, attach::CAP) }
@@ -331,6 +333,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             Some(Bg::Av(a, _)) | Some(Bg::AvDec(a, ..)) => self.av_todo.push_front(a),
             Some(Bg::Ct(p)) | Some(Bg::CtDec(p, _)) => self.ct_todo = Some(p),
             Some(Bg::Gt(t, _)) => { self.gt_tried.remove(&t); self.gt_todo.push_front(t); }
+            Some(Bg::Sc(keys)) => { for k in keys.into_iter().rev() { self.sc.todo.push_front(k); } }
             None => {}
         }
         if self.dl.take().is_some() { self.net.dl_close(); }
@@ -468,7 +471,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { .. } => "call".into(), Event::CallLog { .. } => "call-log".into(),
                     Event::ProfileKey { .. } => "profile-key".into(), Event::Receipt { level, n, .. } => format!("receipt level={level} n={n}"),
                     Event::ReadSync { n } => format!("read-sync n={n}"), Event::ContactsBlob { .. } => "contacts-blob".into(),
-                    Event::Timer { .. } => "timer update".into(), Event::Config { .. } => "config sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
+                    Event::Timer { .. } => "timer update".into(), Event::Config { .. } => "config sync".into(), Event::KeysSync => "keys sync".into(), Event::Blocked { n } => format!("blocked sync n={n}"),
                     Event::Ignored("blocked") => "blocked".into(), Event::Ignored(w) => format!("ignored: {w}"), Event::Undecryptable(e) => format!("undecryptable: {e}"),
                     Event::Response { id, status, .. } => format!("response id={id} status={status}"),
                 };
@@ -498,6 +501,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::Receipt { n: c, .. } => { self.pstat[6] += c as u32; if c > 0 { n.push(Notice::Changed); } }
                     Event::ReadSync { n: c } => if c > 0 { n.push(Notice::Changed); },
                     Event::Config { .. } => self.refresh_rcpt(),
+                    Event::KeysSync => { self.sc.key = None; self.sc.dead = false; self.sc.fails = 0; if self.sc.phase == 3 && self.sc.ver == 0 { self.sc.phase = 0; } }
                     Event::Timer { .. } => n.push(Notice::Changed),
                     Event::ContactsBlob { ptr } => if !self.quiet { self.ct_todo = attach::parse(&ptr); },
                     Event::QueueEmpty => self.backlog_through(),
@@ -631,7 +635,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if now.saturating_sub(last) < if have_cn { DAY_MS } else { 600_000 } { return; } // every 10 min until the phone has answered once
         if crate::store::put(&self.store.shared(), "sync_req", &now.to_be_bytes()).is_ok() {
             // contacts (names, "accepted" senders), the blocked list and the receipt/typing settings: one small request each
-            for (i, t) in [proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration].into_iter().enumerate() {
+            let mut kinds = vec![proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration];
+            if self.aep().is_none() { kinds.push(proto::sync_message::request::Type::Keys); } // the storage-service key (docs/storage-contacts.md)
+            for (i, t) in kinds.into_iter().enumerate() {
                 let req = proto::sync_message::Request { r#type: Some(t as i32) };
                 let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
                 self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None, plain: false });
@@ -683,6 +689,16 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 Err(e) if e.contains(" 403") || e.contains(" 404") => { self.gt_ev = format!("refused {}", if e.contains(" 403") { 403 } else { 404 }); if let Some(mut r) = crate::gtitle::load(&self.store.shared(), &t) { r.state = 2; r.got = r.seen; let _ = crate::gtitle::save(&self.store.shared(), &t, &r); } }
                 Err(e) if e.contains(" 401") => { self.gt_ev = "storage 401: credential dropped".into(); self.gt_cred = None; let _ = self.store.shared().borrow_mut().remove("gcred"); }
                 Err(e) => self.gt_ev = format!("download: {}", e.chars().take(40).collect::<String>()),
+            },
+            Bg::Sc(keys) => match self.dl_step(0) {
+                Ok(Dl::Progress(..)) => self.bg = Some(Bg::Sc(keys)),
+                Ok(Dl::Done(b)) => if self.sc_got(&keys, &b) { n.push(Notice::Changed); },
+                Err(e) => {
+                    for k in keys.into_iter().rev() { self.sc.todo.push_front(k); }
+                    if e.contains(" 204") || e.contains(" 404") { self.sc.phase = 3; self.sc.ev = "manifest up to date / none".into(); } // 204: nothing newer than the version we read
+                    else if e.contains(" 401") || e.contains(" 403") { self.sc.auth = None; self.sc.phase = 0; self.sc_fail(format!("storage {}", e.chars().take(30).collect::<String>())); }
+                    else { self.sc_fail(format!("download: {}", e.chars().take(40).collect::<String>())); }
+                }
             },
             Bg::Ct(p) => match self.dl_step(0) {
                 Ok(Dl::Progress(..)) => self.bg = Some(Bg::Ct(p)),
@@ -790,6 +806,99 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 false
             }
         }
+    }
+
+    fn aep(&self) -> Option<zeroize::Zeroizing<String>> {
+        let ok = |s: &str| crate::storage_svc::valid_aep(s);
+        self.acct.aep.as_deref().filter(|s| ok(s)).map(|s| s.to_string())
+            .or_else(|| crate::store::get(&self.store.shared(), "aep").ok().flatten().and_then(|b| String::from_utf8(b).ok()).filter(|s| ok(s)))
+            .map(zeroize::Zeroizing::new)
+    }
+    fn sc_idle(&self) -> bool {
+        self.up && self.synced && !self.clock_bad && !self.sc.dead && self.sc.phase < 3 && self.sc.next.is_none_or(|t| Instant::now() >= t) && self.busy_at.elapsed() >= GT_QUIET
+            && self.bg.is_none() && self.dl.is_none() && self.gt_job.is_none()
+            && self.outbox.is_empty() && self.backlog.is_empty() && self.replay_q.is_empty() && self.rq.is_empty() && self.av_todo.is_empty() && self.ct_todo.is_none() && self.prof_todo.is_empty()
+    }
+    fn sc_fail(&mut self, why: String) { self.sc.ev = why.chars().take(60).collect(); self.sc.fails += 1; if self.sc.fails >= 3 { self.sc.dead = true; } }
+    /// ONE bounded piece of storage-service work: credentials, then the manifest, then one batch of records per call (the answer is handled in `bg_step`).
+    fn sc_step(&mut self) -> bool {
+        use crate::storage_svc as ss;
+        self.sc.next = Some(Instant::now() + self.gt_gap);
+        if !self.sc.loaded { let b = crate::store::get(&self.store.shared(), ss::STATE).ok().flatten().unwrap_or_default(); self.sc.load(&b); }
+        if self.sc.key.is_none() {
+            match self.aep().and_then(|a| ss::storage_key(&a)) {
+                Some(k) => self.sc.key = Some(k),
+                None => { self.sc.dead = true; self.sc.ev = "no account entropy pool (relink, or the phone's keys sync)".into(); return false; }
+            }
+        }
+        if self.sc.phase == 0 {
+            match self.request("GET", "/v1/storage/auth", None) {
+                Ok((200, b)) => match ss::auth_header(&b) { Ok(a) => { self.sc.auth = Some(a); self.sc.phase = 1; } Err(e) => self.sc_fail(e) },
+                Ok((st, _)) => self.sc_fail(format!("storage auth: HTTP {st}")),
+                Err(e) => self.sc_fail(format!("storage auth: {e}")),
+            }
+            return false;
+        }
+        let Some(auth) = self.sc.auth.clone() else { self.sc.phase = 0; return false };
+        let (req, keys) = if self.sc.phase == 1 { (ss::manifest_request(&auth, self.sc.ver), vec![]) } else {
+            if self.sc.todo.is_empty() {
+                self.sc.ver = self.sc.new_ver;
+                let _ = crate::store::put(&self.store.shared(), ss::STATE, &self.sc.encode(self.sc.ver));
+                self.sc.phase = 3; self.sc.ev = format!("done v{} applied={}", self.sc.ver, self.sc.applied);
+                return false;
+            }
+            let keys: Vec<Vec<u8>> = (0..ss::BATCH).filter_map(|_| self.sc.todo.pop_front()).collect();
+            (ss::read_request(&auth, &keys), keys)
+        };
+        if self.net.dl_open(ss::HOST, &req).is_ok() { self.dl = Some(attach::Http::new(ss::MAX_BODY)); self.dl_t = Instant::now(); self.bg = Some(Bg::Sc(keys)); }
+        else { for k in keys.into_iter().rev() { self.sc.todo.push_front(k); } self.sc_fail("connect to storage failed".into()); }
+        false
+    }
+    /// An answer arrived (`keys` empty = the manifest). Returns whether a name/key became visible.
+    fn sc_got(&mut self, keys: &[Vec<u8>], body: &[u8]) -> bool {
+        use crate::storage_svc as ss;
+        let Some(sk) = self.sc.key.clone() else { return false };
+        if keys.is_empty() {
+            match ss::parse_manifest(&sk, body) {
+                Ok((v, ids, ikm)) => {
+                    let all: std::collections::HashSet<&Vec<u8>> = ids.iter().collect();
+                    self.sc.known.retain(|k| all.contains(k));
+                    let fresh: Vec<Vec<u8>> = ids.iter().filter(|i| !self.sc.known.contains(*i)).cloned().collect();
+                    // too many to read in one go: the version is not marked as read, the next session continues with what is still unknown
+                    self.sc.new_ver = if fresh.len() > ss::MAX_IDS { self.sc.ver } else { v };
+                    self.sc.ev = format!("manifest v{v} ids={} new={}", ids.len(), fresh.len());
+                    self.sc.todo = fresh.into_iter().take(ss::MAX_IDS).collect();
+                    self.sc.ikm = ikm; self.sc.phase = 2;
+                }
+                Err(e) => { self.sc.dead = true; self.sc.ev = e; }
+            }
+            return false;
+        }
+        let items = match ss::parse_items(body) { Ok(i) => i, Err(e) => { self.sc.dead = true; self.sc.ev = e; return false; } };
+        let threads: Vec<String> = self.store.shared().borrow().list("msg").unwrap_or_default();
+        let mut changed = false;
+        for it in &items {
+            if let Some(info) = ss::open_contact(&sk, self.sc.ikm.as_deref(), it) { changed |= self.sc_apply(info, &threads); }
+        }
+        self.sc.known.extend(keys.iter().cloned()); // answered, absent or unreadable: not asked again
+        self.sc.batches += 1;
+        if self.sc.batches % 10 == 0 { let _ = crate::store::put(&self.store.shared(), ss::STATE, &self.sc.encode(self.sc.ver)); }
+        self.sc.ev = format!("read batch {} applied={} left={}", self.sc.batches, self.sc.applied, self.sc.todo.len());
+        changed
+    }
+    /// Only accounts we talk to (or already know): profile key if we have none, names only as fallbacks (the profile fetch overrides the name).
+    fn sc_apply(&mut self, i: crate::storage_svc::Info, threads: &[String]) -> bool {
+        if !(threads.contains(&i.aci) || self.prof.get(&i.aci).is_some()) { return false; }
+        let mut keyed = false;
+        let r = self.prof.update(&i.aci, |c| {
+            if let (None, Some(k)) = (c.key, i.key) { c.key = Some(k); c.fetched = false; c.tries = 0; keyed = true; }
+            if c.name.is_empty() { c.name = i.name.clone(); }
+            if c.phone.is_empty() { c.phone = i.phone.clone(); }
+        });
+        if keyed && !self.prof_todo.contains(&i.aci) { self.prof_todo.push_back(i.aci.clone()); }
+        let ch = matches!(r, Ok(true));
+        if ch { self.sc.applied += 1; }
+        ch
     }
 
     /// A group message announced `thread`: queue its title unless we have it at that revision or already tried this session.
@@ -1055,6 +1164,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             }
         } else if !self.quiet && !self.busy && Instant::now() >= self.prof_next {
             if !(self.prof_scanned && self.prof_todo.is_empty()) { if self.prof_step() { n.push(Notice::Changed); } }
+            else if self.sc_idle() { if self.sc_step() { n.push(Notice::Changed); } }
             else if self.gt_idle() && self.gt_step(rng) { n.push(Notice::Changed); }
         }
         n

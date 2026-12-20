@@ -107,6 +107,9 @@ message SyncMessage {
   optional Request request = 4;
   optional Blocked blocked = 6;
   optional Configuration configuration = 9;
+  // Signal-Android SignalService.proto: keys=13 { master=2 (obsolete), accountEntropyPool=3 }; only the pool is read.
+  message Keys { optional string accountEntropyPool = 3; }
+  optional Keys keys = 13;
   repeated Read read = 5;
   optional bytes padding = 8;
   optional CallEvent callEvent = 19;

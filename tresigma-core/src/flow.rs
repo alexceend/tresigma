@@ -30,7 +30,11 @@ pub struct Account {
     /// The phone's read-receipts setting at link time (`ProvisionMessage.readReceipts`); default of `receipts.read` until the phone says otherwise.
     #[serde(default)]
     pub read_receipts: Option<bool>,
-    // Not persisted on purpose: the AEP and all PNI private material (identity, signed pre-key,
+    /// Account entropy pool (64 chars [0-9a-z]) from the ProvisionMessage: only used to derive the READ-ONLY storage-service key (storage_svc.rs).
+    /// Lives only in the encrypted account file and is zeroized on drop. Absent on older links: `SyncMessage.Keys` then fills the store record `aep`.
+    #[serde(default)]
+    pub aep: Option<String>,
+    // Not persisted on purpose: all PNI private material (identity, signed pre-key,
     // Kyber last-resort) are never read by the app. Older account.json files that still carry those fields load
     // fine (serde ignores unknown fields), but nothing rewrites an existing file (save_account refuses to overwrite),
     // so only newly linked devices stop storing them. Receiving PNI-addressed messages would need a relink: only the ACI store exists today.
@@ -168,6 +172,7 @@ pub fn complete_link<R: rand::Rng + rand::CryptoRng>(
         aci_kyber_last_resort: b(&keys.aci_kyber.serialize()?),
         profile_key: m.profile_key.as_ref().filter(|k| k.len() == 32).map(|k| b(k)),
         read_receipts: m.read_receipts,
+        aep: m.account_entropy_pool.filter(|a| crate::storage_svc::valid_aep(a)),
     })
 }
 
@@ -185,7 +190,8 @@ mod tests {
         let out = String::from_utf8(a.to_json().to_vec()).unwrap(); // a re-serialised Account (a new link) has none of them
         assert_eq!(a.profile_key.as_deref(), Some("cGs=")); // the profile key is kept again (our own name/photo)
         { let a = Account::from_json(br#"{"number":null,"aci":"a","pni":"p","device_id":2,"password":"pw","registration_id":5,"aci_identity":"i","aci_signed_pre_key":"s","aci_kyber_last_resort":"k"}"#).unwrap(); assert!(a.profile_key.is_none() && a.read_receipts.is_none()); }
-        for gone in ["account_entropy_pool", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort", "aep"] {
+        assert!(a.aep.is_none()); // the legacy field name is not the new one: an old file's value is ignored
+        for gone in ["account_entropy_pool", "pni_identity", "pni_signed_pre_key", "pni_kyber_last_resort"] {
             assert!(!out.contains(gone), "{gone} still persisted");
         }
     }
