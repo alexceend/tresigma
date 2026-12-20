@@ -515,8 +515,8 @@ impl Backend for RealBackend {
              format!("Fotos (miniaturas): {}", kb(cats[1])), format!("Claves y sesiones: {}", kb(cats[2])), format!("Otros (perfiles, grupos): {}", kb(cats[3])),
              format!("Limite: {} mensajes por chat", tresigma_core::store::MAX_THREAD_MESSAGES)]
     }
-    fn unlink(&mut self, keep_history: bool) -> Result<(), String> {
-        match &mut self.phase { Phase::Run(e) => e.unlink_device()?, _ => return Err("Desbloquea la app primero".into()) }
+    fn unlink(&mut self, keep_history: bool, local_only: bool) -> Result<(), String> {
+        match &mut self.phase { Phase::Run(e) => if !local_only { e.unlink_device()? }, Phase::Locked | Phase::Link(_) | Phase::Dead(_) if local_only => {}, _ => return Err("Desbloquea la app primero".into()) }
         self.phase = Phase::Locked; // drops the engine and settles its pending writes
         self.slot.lock();
         let keep: &[&str] = if keep_history { &["keys", "settings", "unlock_fails", "diag.txt", "bench", "msg", "thumb", "pc", "trust"] } else { &["keys", "settings", "unlock_fails", "diag.txt", "bench"] };

@@ -61,8 +61,8 @@ pub trait Backend {
     fn ui_busy(&mut self, _busy: bool) {}
     /// Lines describing what the app keeps on the SD (sizes, message counts).
     fn storage_report(&self) -> Vec<String> { vec![] }
-    /// Remove this device from the Signal account and wipe the local data (`keep_history`: keep chats and photos). The app locks afterwards.
-    fn unlink(&mut self, _keep_history: bool) -> Result<(), String> { Err("no disponible".into()) }
+    /// Remove this device from the Signal account and wipe the local data (`keep_history`: keep chats and photos; `local_only`: do not call Signal, e.g. the phone already removed this device). The app locks afterwards.
+    fn unlink(&mut self, _keep_history: bool, _local_only: bool) -> Result<(), String> { Err("no disponible".into()) }
     /// The app is about to exit: persist everything pending.
     fn shutdown(&mut self) {}
     fn list_threads(&self) -> Vec<Thread>;

@@ -142,14 +142,14 @@ pub struct App<B: Backend> {
     /// About screen: first visible line.
     about_top: usize,
     /// Account screen: report lines, the confirm step, and which unlink (keep history?) is waiting for its "working" frame.
-    acc_lines: Vec<String>, acc_confirm: bool, acc_work: Option<bool>,
+    acc_lines: Vec<String>, acc_confirm: bool, acc_work: Option<bool>, acc_local: bool,
 }
 
 impl<B: Backend> App<B> {
     pub fn new(be: B) -> Self {
         let scr = if be.linked() { Scr::List } else { Scr::Link };
         let threads = be.list_threads();
-        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now(), about_top: 0, acc_lines: vec![], acc_confirm: false, acc_work: None };
+        let mut a = App { be, scr, dirty: 2, threads, sel: 0, chat: None, kbd: Kbd::default(), typing: false, draft: String::new(), touch: None, qr: None, qr_url: None, toast: None, lk: Lk::new(), last_input: Instant::now(), idle_limit: None, rec_err: None, safety: None, safety_work: false, cd_last: Instant::now(), about_top: 0, acc_lines: vec![], acc_confirm: false, acc_work: None, acc_local: false };
         a.idle_limit = a.be.idle_limit();
         a.refresh_qr();
         a
@@ -232,15 +232,16 @@ impl<B: Backend> App<B> {
         let d = &inp.down;
         self.dirty = 2;
         if let Some(keep) = self.acc_work.take() { // the frame saying "Desvinculando..." has been drawn
-            match self.be.unlink(keep) {
+            match self.be.unlink(keep, self.acc_local) {
                 Ok(()) => { self.be.att_stop(); self.be.voice_cancel(); self.drop_ui(); self.toast = Some(("Desvinculado. Desbloquea para vincular de nuevo (QR)".into(), TOAST_FRAMES)); }
-                Err(e) => { self.acc_confirm = false; self.toast = Some((format!("No se pudo desvincular: {e}"), TOAST_FRAMES)); }
+                Err(e) => { self.acc_confirm = false; self.toast = Some((format!("No se pudo desvincular: {e}. Y = solo borrar aqui"), TOAST_FRAMES)); }
             }
             return;
         }
         if self.acc_confirm {
             if d.contains(KeyPad::A) { self.acc_work = Some(false); } // unlink and wipe everything
             else if d.contains(KeyPad::X) { self.acc_work = Some(true); } // unlink, keep chats and photos
+            else if d.contains(KeyPad::Y) { self.acc_local = !self.acc_local; } // no call to Signal: the phone already removed this device
             else if d.contains(KeyPad::B) { self.acc_confirm = false; }
         } else if d.contains(KeyPad::X) { self.acc_confirm = true; }
         else if d.contains(KeyPad::B) { self.scr = Scr::List; }
@@ -254,7 +255,7 @@ impl<B: Backend> App<B> {
         if self.acc_work.is_some() { bot.text_c(160, 100, "Desvinculando...", WARN); return; }
         let msg = if self.acc_confirm { "Esto quita la consola de tu cuenta de Signal." } else { "Desvincular quita esta consola de tu cuenta." };
         for (i, l) in wrap(msg, 300).iter().enumerate() { bot.text(10, 10 + i as i32 * LINE, l, WARN); }
-        let btns: &[&str] = if self.acc_confirm { &["A: desvincular y borrar todo", "X: desvincular, guardar chats", "B: cancelar"] } else { &["X: desvincular...", "B: atras"] };
+        let btns: &[&str] = if self.acc_confirm { &["A: desvincular y borrar todo", "X: desvincular, guardar chats", if self.acc_local { "Y: SOLO LOCAL (activado)" } else { "Y: solo borrar aqui (sin avisar)" }, "B: cancelar"] } else { &["X: desvincular...", "B: atras"] };
         for (i, l) in btns.iter().enumerate() { bot.text(10, 70 + i as i32 * (LINE + 8), l, FG); }
     }
     fn draw_about(&self, top: &mut Canvas, bot: &mut Canvas) {
