@@ -52,7 +52,8 @@ pub enum Notice {
 
 /// `raw` = ready-made `Content` (call replies, receipts, sync requests): sent to `dest` only, no history line, no sync copy.
 /// `urgent` is the push-priority hint of the PUT (false for receipts and sync traffic, like Signal's clients).
-struct Out { /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>>, /** retry request: send `raw` unencrypted as PLAINTEXT_CONTENT to every device */ plain: bool }
+#[derive(Clone)]
+struct Out { /** group fan-out state: members still to send to (None = not expanded yet), failures of this pass, successes, error text, local copy + sync done */ gm: Option<Vec<String>>, gfail: Vec<String>, gok: u32, gerr: String, gdone: bool, /** the conversation's disappearing-messages timer (secs, version) when this was queued */ timer: send::Timer, dest: String, text: String, ts: u64, tries: u32, raw: Option<Vec<u8>>, urgent: bool, label: &'static str, /** encoded AttachmentPointer: a voice note */ att: Option<Vec<u8>>, /** retry request: send `raw` unencrypted as PLAINTEXT_CONTENT to every device */ plain: bool }
 
 /// Parse the contacts-sync stream (varint length | ContactDetails | avatar bytes)*. Returns (records seen, named contacts,
 /// `(aci, name)` of every named contact). Peer-controlled input (decrypted from the primary device): every length is checked.
@@ -268,7 +269,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         };
         for (t, r) in crate::gtitle::all(&e.store.shared()) {
             if !r.title.is_empty() { e.titles.insert(t.clone(), r.title.clone()); }
-            if r.wants_fetch() { e.gt_todo.push_back(t); }
+            if r.wants_fetch() || (r.state != 2 && crate::gtitle::load_members(&e.store.shared(), &t).is_none()) { e.gt_todo.push_back(t); }
         }
         e
     }
@@ -338,13 +339,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
 
     pub fn enqueue(&mut self, dest: &str, text: &str, ts: u64) {
         let timer = self.db.timer(dest);
-        self.outbox.push_back(Out { timer, dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None, plain: false });
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: text.into(), ts, tries: 0, raw: None, urgent: true, label: "", att: None, plain: false, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false });
     }
 
     /// A voice note whose blob is already uploaded: sent to `dest`, mirrored to our other devices and logged with its pointer.
     pub fn enqueue_att(&mut self, dest: &str, ptr: &crate::proto::AttachmentPointer, ts: u64) {
         let timer = self.db.timer(dest);
-        self.outbox.push_back(Out { timer, dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()), plain: false });
+        self.outbox.push_back(Out { timer, dest: dest.into(), text: String::new(), ts, tries: 0, raw: None, urgent: true, label: "", att: Some(ptr.encode_to_vec()), plain: false, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false });
     }
     /// One REST request over the authenticated socket (used for the attachment upload form).
     pub fn rest(&mut self, verb: &str, path: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> { self.request(verb, path, body) }
@@ -504,7 +505,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                     Event::IncomingCall { from, call_id, video, declined, reply, .. } => {
                         if let Some(r) = reply {
                             let ts = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-                            self.outbox.push_back(Out { timer: (0, 0), dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None, plain: false });
+                            self.outbox.push_back(Out { timer: (0, 0), dest: from.clone(), text: String::new(), ts, tries: 0, raw: Some(r), urgent: true, label: "llamada", att: None, plain: false, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false });
                         }
                         n.push(Notice::IncomingCall { from, call_id, video, declined });
                         n.push(Notice::Changed);
@@ -554,7 +555,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         for r in std::mem::take(&mut self.retry_q) {
             if self.retry_n >= MAX_RETRY_REQ { break; }
             match crate::group::retry_once(&self.store.shared(), &r.to, r.device, r.ts) {
-                Ok(true) => { self.retry_n += 1; self.outbox.push_back(Out { timer: (0, 0), dest: r.to, text: String::new(), ts: now_ms(), tries: 0, raw: Some(r.content), urgent: false, label: "reintento", att: None, plain: true }); }
+                Ok(true) => { self.retry_n += 1; self.outbox.push_back(Out { timer: (0, 0), dest: r.to, text: String::new(), ts: now_ms(), tries: 0, raw: Some(r.content), urgent: false, label: "reintento", att: None, plain: true, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false }); }
                 Ok(false) => {}
                 Err(e) => self.warn = format!("reintento: {e}"),
             }
@@ -565,7 +566,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         for (dest, kind, ts) in std::mem::take(&mut self.rq) {
             let ty = if kind == RCPT_READ { proto::receipt_message::Type::Read } else { proto::receipt_message::Type::Delivery };
             let raw = proto::Content { receipt_message: Some(proto::ReceiptMessage { r#type: Some(ty as i32), timestamp: ts }), ..Default::default() }.encode_to_vec();
-            self.outbox.push_back(Out { timer: (0, 0), dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None, plain: false });
+            self.outbox.push_back(Out { timer: (0, 0), dest, text: String::new(), ts: now_ms(), tries: 0, raw: Some(raw), urgent: false, label: "recibo", att: None, plain: false, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false });
             self.pstat[5] += 1;
         }
     }
@@ -634,7 +635,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             for (i, t) in [proto::sync_message::request::Type::Contacts, proto::sync_message::request::Type::Blocked, proto::sync_message::request::Type::Configuration].into_iter().enumerate() {
                 let req = proto::sync_message::Request { r#type: Some(t as i32) };
                 let raw = proto::Content { sync_message: Some(proto::SyncMessage { request: Some(req), ..Default::default() }), ..Default::default() }.encode_to_vec();
-                self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None, plain: false });
+                self.outbox.push_back(Out { timer: (0, 0), dest: self.acct.aci.clone(), text: String::new(), ts: now + i as u64, tries: 0, raw: Some(raw), urgent: false, label: "sync", att: None, plain: false, gm: None, gfail: vec![], gok: 0, gerr: String::new(), gdone: false });
             }
         }
     }
@@ -798,6 +799,18 @@ impl<S: Storage, N: Net> Engine<S, N> {
         if crate::gtitle::load(&self.store.shared(), thread).is_some_and(|r| r.wants_fetch()) { self.gt_todo.push_back(thread.into()); }
     }
 
+    /// May the user write to group `thread` now? Err = the Spanish reason; unknown members queue an (idle-only) fetch.
+    pub fn group_send_check(&mut self, thread: &str) -> Result<(), String> {
+        match crate::gtitle::load_members(&self.store.shared(), thread) {
+            Some((_, true, _)) => Err(crate::gtitle::TOO_BIG.into()),
+            Some(_) => Ok(()),
+            None => {
+                if crate::gtitle::load(&self.store.shared(), thread).is_some() && !self.gt_todo.iter().any(|t| t == thread) { self.gt_tried.remove(thread); self.gt_dead = false; self.gt_todo.push_back(thread.into()); }
+                Err(crate::gtitle::MEMBERS_UNKNOWN.into())
+            }
+        }
+    }
+
     /// Nothing else wants the CPU or the sockets: initial backlog through, no touch for `GT_QUIET`, no other background job, outbox empty.
     fn gt_idle(&self) -> bool {
         self.up && self.synced && !self.clock_bad && !self.gt_dead && Instant::now() >= self.gt_next && self.busy_at.elapsed() >= GT_QUIET
@@ -870,7 +883,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
     fn gt_done(&mut self, thread: &str, mk: &[u8; 32], body: &[u8], n: &mut Vec<Notice>) {
         let t0 = Instant::now();
         match crate::gtitle::parse_group(body, mk) {
-            Ok((title, ver)) => {
+            Ok((title, ver, members)) => {
+                if let Err(e) = crate::gtitle::save_members(&self.store.shared(), thread, ver, members.as_deref()) { self.warn = format!("grupo: {e}"); }
                 let mut r = crate::gtitle::load(&self.store.shared(), thread).unwrap_or(crate::gtitle::Rec { mk: *mk, ..Default::default() });
                 r.state = 1; r.got = ver; r.seen = r.seen.min(ver); r.title = title.clone(); // the server is authoritative: a message claiming a higher revision does not make us loop
                 self.gt_tried.remove(thread); // success: a later, newer revision may fetch again
@@ -943,8 +957,45 @@ impl<S: Storage, N: Net> Engine<S, N> {
         Err("demasiados reintentos (409/410)".into())
     }
 
-    fn send_one<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &Out) -> Result<(), String> {
+    /// Group text by pairwise fan-out: the same `DataMessage{body, groupV2}` as a 1:1 message to every member but us, a few members per tick
+    /// (each is blocking REST work). The local copy and the phone's transcript are made once, as soon as one member accepted; members that failed
+    /// are retried as a separate Out (`gdone`, no second copy). Nothing is stored when nobody accepted (the user sees "No enviado").
+    fn send_group<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &mut Out) -> Result<(), String> {
+        const BATCH: usize = 4;
         let own = self.acct.aci.clone();
+        let rec = crate::gtitle::load(&self.store.shared(), &o.dest).ok_or("grupo desconocido")?;
+        if o.gm.is_none() {
+            let (_, big, m) = crate::gtitle::load_members(&self.store.shared(), &o.dest).ok_or(crate::gtitle::MEMBERS_UNKNOWN)?;
+            if big { return Err(crate::gtitle::TOO_BIG.into()); }
+            o.gm = Some(m.into_iter().filter(|a| *a != own).collect());
+        }
+        let content = send::group_text_content_t(&o.text, o.ts, o.timer, &rec.mk, rec.got);
+        for _ in 0..BATCH {
+            if !self.up { break; }
+            let Some(m) = o.gm.as_mut().filter(|v| !v.is_empty()).map(|v| v.remove(0)) else { break };
+            let r = if self.store.identity.trust_state(&m) == crate::store::TrustState::Changed { Err(send::KEY_CHANGED.into()) } else { self.deliver(rng, &m, &content, o.ts, false, true) };
+            match r { Ok(_) => o.gok += 1, Err(e) => { o.gerr = e; o.gfail.push(m); } }
+        }
+        let gm = o.gm.get_or_insert_with(Vec::new);
+        if !self.up { gm.append(&mut o.gfail); return Err(o.gerr.clone()); } // connection died: everything not yet sent goes again after the reconnect
+        if !gm.is_empty() { return Ok(()); } // more members next tick (the caller re-queues us)
+        let failed = std::mem::take(&mut o.gfail);
+        if o.gok == 0 && !o.gdone && !failed.is_empty() { o.gm = Some(failed); return Err(o.gerr.clone()); }
+        if !o.gdone {
+            o.gdone = true;
+            if let Err(e) = self.deliver(rng, &own, &send::sync_sent_group_t(&o.text, o.ts, o.timer, &rec.mk, rec.got), o.ts, true, true) { self.warn = format!("sync: {e}"); }
+            self.db.append(&o.dest, &Message { ts: o.ts, outgoing: true, body: o.text.clone(), exp: (o.timer.0 > 0).then_some((o.timer.0, o.ts)), ..Default::default() }).map_err(es)?;
+        }
+        if !failed.is_empty() {
+            if o.tries + 1 < MAX_TRIES { let mut r = o.clone(); (r.gm, r.tries, r.gok) = (Some(failed), o.tries + 1, 0); self.outbox.push_back(r); }
+            else { self.warn = format!("grupo: {} miembros sin entregar ({})", failed.len(), o.gerr); }
+        }
+        Ok(())
+    }
+
+    fn send_one<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, o: &mut Out) -> Result<(), String> {
+        let own = self.acct.aci.clone();
+        if o.raw.is_none() && o.att.is_none() && crate::group::is_group(&o.dest) { return self.send_group(rng, o); }
         // the contact's key changed and the user has not approved it: nothing leaves (receipts and hangups are simply dropped)
         if o.dest != own && self.store.identity.trust_state(&o.dest) == crate::store::TrustState::Changed {
             return if o.raw.is_some() { Ok(()) } else { Err(send::KEY_CHANGED.into()) };
@@ -1039,7 +1090,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
             self.want_keys = false;
             if let Err(e) = self.keys(rng) { self.warn = e; }
         } else if let Some(mut o) = self.outbox.pop_front() {
-            match self.send_one(rng, &o) {
+            match self.send_one(rng, &mut o) {
+                Ok(()) if o.gm.as_ref().is_some_and(|m| !m.is_empty()) => self.outbox.push_front(o),
                 Ok(()) if o.raw.is_some() => {}
                 Err(e) if o.raw.is_some() => {
                     o.tries += 1;

@@ -539,7 +539,8 @@ impl Backend for RealBackend {
     }
     fn send_text(&mut self, id: u32, text: &str) {
         let (Some(aci), Phase::Run(e)) = (self.aci(id), &mut self.phase) else { return };
-        if group::is_group(&aci) || e.store.is_blocked(&aci) { return; } // groups are read-only; nothing goes to a blocked contact (sending needs sender-key fan-out, see docs/groups.md)
+        if e.store.is_blocked(&aci) { return; } // nothing goes to a blocked contact
+        if group::is_group(&aci) { if let Err(m) = e.group_send_check(&aci) { self.err = Some(m); return; } } // pairwise fan-out needs the member list (docs/groups.md)
         self.last_ts = now_ms().max(self.last_ts + 1);
         self.pending.push((aci.clone(), text.into(), self.last_ts));
         e.enqueue(&aci, text, self.last_ts);
