@@ -57,70 +57,62 @@ AccessControlInfo:
     - soc:U
     - ps:ps
     - y2r:u
-  KernelCapabilities:
-    SystemCallAccess:
-      Control: 1
-      ControlMemory: 1
-      QueryMemory: 1
-      ExitProcess: 1
-      GetProcessAffinityMask: 1
-      SetProcessAffinityMask: 1
-      GetProcessIdealProcessor: 1
-      SetProcessIdealProcessor: 1
-      CreateThread: 1
-      ExitThread: 1
-      SleepThread: 1
-      GetThreadPriority: 1
-      SetThreadPriority: 1
-      GetThreadAffinityMask: 1
-      SetThreadAffinityMask: 1
-      GetThreadIdealProcessor: 1
-      SetThreadIdealProcessor: 1
-      GetCurrentProcessorNumber: 1
-      Run: 1
-      CreateMutex: 1
-      ReleaseMutex: 1
-      CreateSemaphore: 1
-      ReleaseSemaphore: 1
-      CreateEvent: 1
-      SignalEvent: 1
-      ClearEvent: 1
-      WaitSynchronization1: 1
-      WaitSynchronizationN: 1
-      CreateAddressArbiter: 1
-      ArbitrateAddress: 1
-      CloseHandle: 1
-      DuplicateHandle: 1
-      GetSystemTick: 1
-      GetHandleInfo: 1
-      GetSystemInfo: 1
-      GetProcessInfo: 1
-      GetThreadInfo: 1
-      ConnectToPort: 1
-      SendSyncRequest: 1
-      GetProcessId: 1
-      GetThreadId: 1
-      GetResourceLimit: 1
-      GetResourceLimitLimitValues: 1
-      GetResourceLimitCurrentValues: 1
-      GetThreadContext: 1
-      Break: 1
-      OutputDebugString: 1
-      CreateSharedMemory: 1
-      MapMemoryBlock: 1
-      UnmapMemoryBlock: 1
-      CreateTimer: 1
-      SetTimer: 1
-      CancelTimer: 1
-      ClearTimer: 1
-      CreatePort: 1
-      CreateSessionToPort: 1
-      CreateSession: 1
-      AcceptSession: 1
-      ReplyAndReceive: 1
-    InterruptNumbers:
-    HandleTableSize: 0x200
-    ReleaseKernelVersion: 0x233
+  SystemCallAccess:
+    ControlMemory: 1
+    QueryMemory: 2
+    ExitProcess: 3
+    GetProcessAffinityMask: 4
+    SetProcessAffinityMask: 5
+    GetProcessIdealProcessor: 6
+    SetProcessIdealProcessor: 7
+    CreateThread: 8
+    ExitThread: 9
+    SleepThread: 10
+    GetThreadPriority: 11
+    SetThreadPriority: 12
+    GetThreadAffinityMask: 13
+    SetThreadAffinityMask: 14
+    GetThreadIdealProcessor: 15
+    SetThreadIdealProcessor: 16
+    GetCurrentProcessorNumber: 17
+    Run: 18
+    CreateMutex: 19
+    ReleaseMutex: 20
+    CreateSemaphore: 21
+    ReleaseSemaphore: 22
+    CreateEvent: 23
+    SignalEvent: 24
+    ClearEvent: 25
+    CreateTimer: 26
+    SetTimer: 27
+    CancelTimer: 28
+    ClearTimer: 29
+    CreateMemoryBlock: 30
+    MapMemoryBlock: 31
+    UnmapMemoryBlock: 32
+    CreateAddressArbiter: 33
+    ArbitrateAddress: 34
+    CloseHandle: 35
+    WaitSynchronization1: 36
+    WaitSynchronizationN: 37
+    DuplicateHandle: 39
+    GetSystemTick: 40
+    GetHandleInfo: 41
+    GetSystemInfo: 42
+    GetProcessInfo: 43
+    GetThreadInfo: 44
+    ConnectToPort: 45
+    SendSyncRequest: 50
+    GetProcessId: 53
+    GetThreadId: 55
+    GetResourceLimit: 56
+    GetResourceLimitLimitValues: 57
+    GetResourceLimitCurrentValues: 58
+    GetThreadContext: 59
+    Break: 60
+    OutputDebugString: 61
+  InterruptNumbers:
+  HandleTableSize: 0x200
 SystemControlInfo:
   SaveDataSize: 0KB
   RemasterVersion: 0
