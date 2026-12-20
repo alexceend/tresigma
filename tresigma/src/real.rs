@@ -621,6 +621,7 @@ impl Backend for RealBackend {
                 let t0 = Instant::now();
                 changed |= self.media.tick(Some(&mut **e));
                 changed |= self.voice.tick(Some(&mut **e));
+                if let VoiceState::Err(m) = self.voice.status() { if !e.warn.ends_with(&m) { e.warn = format!("voz: {m}"); } } // the diag must say why a voice note failed
                 slow(1, t0);
                 // at most one diag line per 2 s: a FAT open+append per received frame was itself a stall
                 if self.last_diag_at.elapsed() >= Duration::from_secs(2) {

@@ -240,6 +240,8 @@ pub struct Engine<S: Storage, N: Net> {
     gt_ms: [u32; 3], // last credential verification / presentation / whole download+decode (ms), diagnostics only
     /// Last frame (or connect): the real server never sends queue-empty while a held group frame stays unacked, so 4 s of silence counts as "backlog through".
     pub(crate) rx_at: Instant,
+    /// Anything at all from the server (keepalive replies included): a half-open socket (wifi gone to sleep, NAT timeout) looks "up" forever otherwise.
+    heard: Instant,
     pub(crate) synced: bool,    // the server said "queue empty" on this connection: the initial backlog is through
     busy_at: Instant,
     pstat: [u32; 8], // names ok, no profile (404), fetch failed, avatars ok, avatar unusable, receipts sent, receipts got, contacts named (diagnostics only)
@@ -259,7 +261,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         let mut e = Engine {
             quiet: false, busy: false, key_chunks: 0, rcpt_delivery, rcpt_read, prof_gap: Duration::from_secs(1), prof, prof_todo, av_todo: VecDeque::new(), ct_todo: None, prof_scanned: false,
-            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
+            prof_next: now, bg: None, rq: vec![], held: vec![], clock_bad: false, gstat: [0; 3], replay_held: false, held_guids: Default::default(), unseals: 0, acks: vec![], rx_at: now, heard: now, dirty_n: 0, io_last: String::new(), dl_seen: now, slow_path: (0, String::new()), retry_q: vec![], retry_n: 0, slow: [0; 3], replay_q: VecDeque::new(), pstat: [0; 8], titles: Default::default(), gt_todo: Default::default(), gt_tried: Default::default(), gt_job: None, gt_cred: None, gt_params: None, gt_pni: None, gt_dead: false, gt_next: now, gt_gap: Duration::from_secs(1), gt_ev: String::new(), gt_ms: [0; 3], synced: false, busy_at: now - GT_QUIET, sweep_at: 0, next_sweep: now, expired: vec![],
             net, acct, db: MessageDb::new(store.shared()), store, warn: String::new(), auto_decline, min_backoff: Duration::from_secs(1),
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
@@ -414,6 +416,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 Err(e) => { self.drop_conn(e.clone()); return Err(e); }
                 Ok(None) => {}
                 Ok(Some(f)) => {
+                    self.heard = Instant::now();
                     let r = WebSocketMessage::decode(&*f).ok().filter(|m| m.r#type == Some(web_socket_message::Type::Response as i32)).and_then(|m| m.response);
                     match r {
                         Some(r) if r.id == Some(id) => return Ok((r.status.unwrap_or(0) as u16, r.body.unwrap_or_default())),
@@ -991,7 +994,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             let cr = self.net.connect();
             self.lap(0, tc);
             match cr {
-                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.rx_at = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
+                Ok(()) => { self.up = true; self.clock_bad = false; self.fails = 0; self.last_err.clear(); self.last_ka = now; self.rx_at = now; self.heard = now; self.want_keys = false; self.key_chunks = 0; self.probe_pending = true; self.synced = false; }
                 Err(e) => self.drop_conn(e),
             }
             n.push(Notice::Changed);
@@ -1006,9 +1009,11 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 None => match self.net.poll(if i == 0 { poll_ms } else { 0 }) { Ok(f) => f, Err(e) => { self.drop_conn(e); n.push(Notice::Changed); return n; } },
             };
             let Some(f) = f else { break };
+            self.heard = Instant::now();
             self.handle(rng, &f, &mut n);
             if !self.up { n.push(Notice::Changed); return n; }
         }
+        if self.up && self.heard.elapsed() > KEEPALIVE + Duration::from_secs(20) { self.drop_conn("sin respuesta del servidor".into()); n.push(Notice::Changed); return n; }
         if self.last_ka.elapsed() > KEEPALIVE {
             self.last_ka = Instant::now();
             self.next_id += 1;
