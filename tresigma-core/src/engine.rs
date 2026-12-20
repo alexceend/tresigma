@@ -145,7 +145,7 @@ pub fn ws_auth(a: &Account) -> zeroize::Zeroizing<String> {
     zeroize::Zeroizing::new(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(cred.as_bytes())))
 }
 
-const REQ_TIMEOUT: Duration = Duration::from_secs(20);
+const REQ_TIMEOUT: Duration = Duration::from_secs(10); // diag: answers take 0.2 s, or never (20 s freezes of the whole UI)
 const KEEPALIVE: Duration = Duration::from_secs(30);
 const MAX_TRIES: u32 = 3;
 fn es<E: std::fmt::Display>(e: E) -> String { e.to_string() }
@@ -269,6 +269,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
             roots: { let mut r = receive::default_trust_roots(); #[cfg(feature = "sim-primary")] r.push(crate::sim_net::sim_root().public_key); r }, up: false, connecting: false, fails: 0, next_try: now, last_err: String::new(), stat: [0; 5], av_ev: String::new(), last_ev: String::new(), probe_pending: false, probe: String::new(),
             last_ka: now, next_id: 1000, backlog: VecDeque::new(), outbox: VecDeque::new(), want_keys: false, unseen: 0, dl: None, dl_t: now,
         };
+        e.load_held();
         for (t, r) in crate::gtitle::all(&e.store.shared()) {
             if !r.title.is_empty() { e.titles.insert(t.clone(), r.title.clone()); }
             if r.wants_fetch() || (r.state != 2 && crate::gtitle::load_members(&e.store.shared(), &t).is_none()) { e.gt_todo.push_back(t); }
@@ -382,9 +383,8 @@ impl<S: Storage, N: Net> Engine<S, N> {
         self.up = false;
         self.net.close();
         // frames of the dead socket: their request ids mean nothing on the next one (an ack would hit another message); the server redelivers
-        self.held.clear();
         self.acks.clear(); // their frames come back on the next socket
-        self.replay_q.clear(); // held_guids survive on purpose: the redelivery after reconnect is what they are for
+        // held frames stay: they were acked and live on the SD (`held`), the server will not send them again
         self.backlog.clear();
         self.fails += 1;
         self.last_err = why;
@@ -434,6 +434,24 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
     }
 
+    /// Frames waiting for a sender key (queued for replay or still held), length-prefixed, in the encrypted store.
+    fn persist_held(&mut self) {
+        let mut b = vec![];
+        for f in self.held.iter().chain(self.replay_q.iter()) { b.extend((f.len() as u32).to_be_bytes()); b.extend(f); }
+        if crate::store::put(&self.store.shared(), "held", &b).is_err() { self.warn = "disco: held".into(); }
+    }
+    fn load_held(&mut self) {
+        let Some(b) = crate::store::get(&self.store.shared(), "held").ok().flatten() else { return };
+        let mut r = &b[..];
+        while r.len() >= 4 {
+            let l = u32::from_be_bytes([r[0], r[1], r[2], r[3]]) as usize;
+            if r.len() < 4 + l || self.held.len() >= MAX_HELD { break; }
+            self.held.push(r[4..4 + l].to_vec());
+            r = &r[4 + l..];
+        }
+        self.replay_held = !self.held.is_empty(); // a key may have arrived while we were off
+    }
+
     fn handle<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>) { self.handle_ex(rng, f, n, false) }
 
     fn handle_ex<R: rand::Rng + rand::CryptoRng>(&mut self, rng: &mut R, f: &[u8], n: &mut Vec<Notice>, replay: bool) {
@@ -448,15 +466,9 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 // known to lack its sender key: count the delivery (the age/count rule still ends it) but do not pay for another unseal
                 self.rx_at = Instant::now(); self.stat[0] += 1; self.stat[4] += 1;
                 let now_s = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                match crate::group::defer_bump(&self.store.shared(), guid, now_s) {
-                    Ok((c, age)) if c >= crate::group::MAX_DEFERRALS && age >= crate::group::MAX_DEFER_AGE_S => {
-                        self.held_guids.remove(guid);
-                        self.last_ev = "senderkey: no key after 3 deliveries over hours: acked and dropped".into();
-                        self.acks.push(receive::ack(*id, 200));
-                    }
-                    Ok(_) => { self.last_ev = "senderkey: still held (not unsealed again)".into(); if self.held.len() < MAX_HELD { self.held.push(f.to_vec()); } }
-                    Err(e) => self.warn = format!("recepcion: {e}"),
-                }
+                let _ = now_s;
+                self.last_ev = "senderkey: already held (acked)".into();
+                self.acks.push(receive::ack(*id, 200));
                 return;
             }
         }
@@ -485,7 +497,13 @@ impl<S: Storage, N: Net> Engine<S, N> {
                 // phone number from the sealed-sender certificate: last-resort display name (stored encrypted, never logged)
                 if let Some((aci, num)) = &h.number { if self.prof.update(aci, |c| if c.number != *num { c.number = num.clone(); }).unwrap_or(false) { n.push(Notice::Changed); } }
                 // a replay that still has no key stays held (an unrelated distribution message must not empty the list)
-                if h.event == Event::SenderKeyHeld && self.held.len() < MAX_HELD { self.held.push(f.to_vec()); }
+                if h.event == Event::SenderKeyHeld {
+                    // The server delivers its queue in order and waits for every answer (queue-empty never came in any diag while frames stayed unanswered):
+                    // keep the frame on the SD, answer it, and replay it when the sender key arrives.
+                    if !self.held.iter().any(|x| x == f) { if self.held.len() >= MAX_HELD { self.held.remove(0); } self.held.push(f.to_vec()); }
+                    if !replay { if let Some((id, _)) = receive::peek_guid(f) { self.acks.push(receive::ack(id, 200)); } }
+                    self.persist_held();
+                }
                 if h.event == Event::SenderKeyHeld { if let Some((_, g)) = receive::peek_guid(f) { if self.held_guids.len() < 256 { self.held_guids.insert(g); } } }
                 if let Some(r) = h.retry { if self.retry_q.len() < MAX_RETRY_REQ as usize && !self.store.is_blocked(&r.to) { self.retry_q.push(r); } }
                 if h.skdm { self.held_guids.clear(); } // a new sender key: every held frame is worth one more try
@@ -1187,7 +1205,7 @@ impl<S: Storage, N: Net> Engine<S, N> {
         }
         if self.replay_held { self.replay_held = false; self.replay_q.extend(std::mem::take(&mut self.held)); }
         if !self.busy && self.up {
-            if let Some(f) = self.replay_q.pop_front() { self.handle_ex(rng, &f, &mut n, true); }
+            if let Some(f) = self.replay_q.pop_front() { self.handle_ex(rng, &f, &mut n, true); self.persist_held(); }
         }
         if !self.busy { self.retry_flush(); }
         if !self.quiet && !self.busy { self.rcpt_flush(); self.bg_start(); }

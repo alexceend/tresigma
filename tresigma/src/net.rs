@@ -151,6 +151,10 @@ impl Net for TlsNet {
             _ => { let e = tls_err(); if e == "connection closed" { Ok(Some(vec![])) } else { Err(e) } }
         }
     }
+    fn dl_write(&mut self, data: &[u8]) -> R<()> {
+        if !pump() { return Err("saliendo".into()); }
+        if unsafe { tc_write(1, data.as_ptr(), data.len() as c_int) } != 0 { Err(tls_err()) } else { Ok(()) }
+    }
     fn dl_close(&mut self) { unsafe { tc_close(1) } }
 }
 

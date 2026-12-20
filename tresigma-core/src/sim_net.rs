@@ -1594,7 +1594,7 @@ mod tests {
     }
 
 
-    /// A frame that lacks its sender key is unsealed once; its redeliveries (reconnects) cost no decrypt and are not acked,
+    /// A frame that lacks its sender key is unsealed once; its redeliveries cost no decrypt and are acked (the server's queue waits for every answer),
     #[test]
     fn redelivered_held_frames_are_not_unsealed_again() {
         let mut rng = StdRng::from_os_rng();
@@ -1610,9 +1610,12 @@ mod tests {
         for _ in 0..3 { e.net.out.push_back((Instant::now(), carla_msg.1.clone())); } // three redeliveries
         for _ in 0..30 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
         assert_eq!(e.unseals, base, "no extra unseal: {}", e.diag());
-        assert_eq!(e.net.acks.len(), acks, "not acked");
+        assert_eq!(e.net.acks.len(), acks + 3, "each redelivery acked");
+        assert!(crate::store::get(&e.store.shared(), "held").unwrap().is_some_and(|b| b.len() > 100), "the held frame lives on the SD");
         e.net.out.push_back((Instant::now(), skdm_carla.1));
         run_until(&mut e, &mut rng, |e| group_rows(e).iter().any(|r| r.0 == "Yo llevo las bebidas"));
+        for _ in 0..5 { e.tick(&mut rng, 0); }
+        assert_eq!(crate::store::get(&e.store.shared(), "held").unwrap().map_or(0, |b| b.len()), 0, "opened: nothing left on the SD");
     }
 
     /// The console clock is a day ahead: sealed-sender certificates look expired. Not acked, flagged in the status line and diag.
@@ -1756,7 +1759,7 @@ mod tests {
         let mut a: Vec<u64> = e.net.acks.iter().copied().filter(|i| *i > 2).collect(); // ids 1-2 collide with Bob's first message / queue-empty
         a.sort();
         a.dedup();
-        assert_eq!((a.len(), e.net.acks.len() >= 6), (e.net.acks.iter().filter(|i| **i > 2).count(), true), "{:?}", e.net.acks);
+        assert_eq!((a.len() >= 5, e.net.acks.len() >= 6), (true, true), "{:?}", e.net.acks); // the held frame is acked at once (the server waits for it) and kept on the SD
     }
 
     fn carla_rows(e: &Engine<MemStorage, FakeNet>) -> Vec<String> { group_rows(e).into_iter().map(|r| r.0).collect() }
@@ -1776,9 +1779,9 @@ mod tests {
         assert!(e.diag().contains("retry=1"), "{}", e.diag());
     }
 
-    /// Redeliveries of the same frame (reconnects) never produce a second request, and the frame stays un-acked while the phone is silent.
+    /// Redeliveries of the same frame (reconnects) never produce a second request; the frame is acked and kept while the phone is silent.
     #[test]
-    fn redelivery_does_not_request_again_and_an_answerless_frame_stays_unacked() {
+    fn redelivery_does_not_request_again_and_an_answerless_frame_is_kept() {
         let mut rng = StdRng::from_os_rng();
         let mut e = engine(&mut rng);
         e.net.retry_deaf = true;
@@ -1788,7 +1791,7 @@ mod tests {
         let acks = e.net.acks.len();
         for _ in 0..3 { e.net.out.push_back((Instant::now(), frame.clone())); }
         for _ in 0..40 { e.tick(&mut rng, 0); std::thread::sleep(Duration::from_millis(2)); }
-        assert_eq!((e.net.plain_puts.len(), e.net.acks.len(), carla_rows(&e).len()), (1, acks, 0), "{}", e.diag());
+        assert_eq!((e.net.plain_puts.len(), e.net.acks.len() > acks, carla_rows(&e).len()), (1, true, 0), "{}", e.diag());
     }
 
     /// Per run at most 5 requests, whatever arrives; a busy UI delays them instead of dropping them.
