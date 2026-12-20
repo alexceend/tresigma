@@ -31,7 +31,7 @@ struct ReadCache {
     /// io stats: (count, total ms) of real SD operations: write+rename, remove, read miss.
     io: [(u32, u64); 3],
 }
-const CACHE_CAP: usize = 1 << 20;
+const CACHE_CAP: usize = 4 << 20; // diag: a list refresh took 1.7 s whenever the old 1 MiB cap overflowed and every thread was re-read from the SD
 fn cacheable(p: &str) -> bool { !p.ends_with(".tmp") && !p.starts_with("thumb") }
 impl ReadCache {
     fn drop_path(&mut self, p: &str) { self.none.remove(p); if let Some(v) = self.m.remove(p) { self.bytes -= v.len(); } }
